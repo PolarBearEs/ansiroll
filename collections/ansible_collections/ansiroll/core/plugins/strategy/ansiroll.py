@@ -1100,8 +1100,9 @@ class StrategyModule(StrategyBase):
 
     def _restore_private_result(self, packed, *, wrap_result=False):
         from ansiroll.loader import _core_version
+        from ansiroll.runtime import _restore_rescue_scalars
 
-        value = packed["value"]
+        value = _restore_rescue_scalars(packed)
         if _core_version() < (2, 19):
             from ansible.utils.unsafe_proxy import wrap_var
 
@@ -1531,17 +1532,20 @@ class StrategyModule(StrategyBase):
     def _var_header(self, host, hv, become_pass=None):
         """Inject this host's vars (extra-vars, inventory, group_vars) plus the
         resolved become password into the streamed run (stdin only -- never on disk)."""
-        from ansiroll.runtime import _pack_include_value
+        from ansiroll.runtime import _iter_datetimes, _pack_include_value
 
         mapping_keys = {"host": [], "extra": [], "overrides": []}
-        blob = _json_blob(hv, mapping_keys["host"])
+        datetimes = {"host": [], "overrides": []}
+        fact_cache = getattr(self._variable_manager, "_nonpersistent_fact_cache", {})
+        fact_datetime_ids = {id(value) for facts in fact_cache.values() for _, value in _iter_datetimes(facts)}
+        blob = _json_blob(hv, mapping_keys["host"], datetimes=datetimes["host"],
+                          fact_datetime_ids=fact_datetime_ids)
         extra_blob = _json_blob(_extra_vars(self._variable_manager), mapping_keys["extra"])
-        nonpersistent = getattr(
-            self._variable_manager, "_nonpersistent_fact_cache", {}
-        ).get(host.name, {})
+        nonpersistent = fact_cache.get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
         override_blob = _json_blob(
-            {key: value for key, value in nonpersistent.items() if key not in rescue}, mapping_keys["overrides"])
+            {key: value for key, value in nonpersistent.items() if key not in rescue}, mapping_keys["overrides"],
+            datetimes=datetimes["overrides"], fact_datetime_ids=fact_datetime_ids)
         rescue_blob = json.dumps(_pack_include_value(rescue, preserve_scalars=True)) if rescue else "null"
         return (
             "_INJECTED_HOST = %r\n"
@@ -1550,8 +1554,10 @@ class StrategyModule(StrategyBase):
             "_INJECTED_HOST_VAR_OVERRIDES = __import__('json').loads(%r)\n"
             "_INJECTED_RESCUE_FACTS = __import__('json').loads(%r)\n"
             "_INJECTED_VAR_MAPPING_KEYS = __import__('json').loads(%r)\n"
+            "_INJECTED_VAR_DATETIMES = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
-            % (host.name, blob, extra_blob, override_blob, rescue_blob, json.dumps(mapping_keys), become_pass)
+            % (host.name, blob, extra_blob, override_blob, rescue_blob,
+               json.dumps(mapping_keys), json.dumps(datetimes), become_pass)
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -1732,6 +1738,13 @@ class StrategyModule(StrategyBase):
             if "private_result" in frame:
                 state = self._restore_private_result(frame["private_result"],
                                                      wrap_result=action not in ("set_fact", "include_vars"))
+            elif action == "set_fact" and "fact_datetimes" in frame:
+                from copy import deepcopy
+
+                from ansiroll.runtime import _restore_delegated_scalars
+
+                facts = _restore_delegated_scalars(deepcopy(state["ansible_facts"]), frame["fact_datetimes"])
+                state = dict(state, ansible_facts=facts)
             registered_result = state
             if registers and not frame.get("is_item"):
                 if action in ("include_tasks", "include_role") and "include_register" in frame:
@@ -2297,26 +2310,40 @@ def _extra_vars(variable_manager):
     return {}
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=()):
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), datetimes=None, fact_datetime_ids=()):
     from ansiroll.loader import _tag_untrusted
-    from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
+    from ansiroll.runtime import _contains_typed_mapping_keys, _encode_json_datetimes, _iter_datetimes, _pack_delegated_value
 
     # hostvars/vars are live controller objects that stringify uselessly; the
     # agent synthesizes ``vars``. Materialize hostvars without their recursive
     # magic members so cross-host templates remain available to delegated
     # controller actions.
+    is_fact_datetime = None
     if isinstance(values, dict):
         hostvars = values.get("hostvars")
         values = {k: v for k, v in values.items() if k not in ("hostvars", "vars")}
         snapshot = _hostvars_snapshot(hostvars, preserve_keys=mapping_keys is not None)
         if snapshot:
             values["hostvars"] = snapshot
+        if datetimes is not None:
+            # The persistent layer can outlive an override and can load
+            # distinct objects. Use only namespaces already in this snapshot.
+            eligible_ids = set(fact_datetime_ids)
+            eligible_ids.update(id(stamp) for scope in (values, *snapshot.values())
+                                for _, stamp in _iter_datetimes(scope.get("ansible_facts")))
+
+            if eligible_ids:
+                def is_fact_datetime(value):
+                    return id(value) in eligible_ids
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
     try:
         tagged = _tag_untrusted(values, template_syntax_only=True)
         if mapping_keys is None or not _contains_typed_mapping_keys(tagged):
-            return json.dumps(tagged, default=str)
+            blob = json.dumps(tagged, default=str)
+            if is_fact_datetime is not None:
+                datetimes.extend(_encode_json_datetimes(tagged, include=is_fact_datetime))
+            return blob
     except Exception:
         pass
     safe = {}
@@ -2324,13 +2351,18 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
         try:
             v = _tag_untrusted(v, template_syntax_only=True)
             if mapping_keys is not None and _contains_typed_mapping_keys(v):
-                packed = _pack_delegated_value(v)
+                packed = _pack_delegated_value(v, preserve_scalars=is_fact_datetime)
                 if packed["undefined"] or packed.get("errors") or not packed.get("mapping_keys"):
                     raise ValueError("mapping keys could not be serialized")
                 mapping_keys.extend(([k, *path], keys) for path, keys in packed["mapping_keys"])
+                if is_fact_datetime is not None:
+                    datetimes.extend(([k, *path], scalar) for path, scalar in packed.get("scalars", ()))
                 v = packed["value"]
             else:
                 json.dumps(v, default=str)
+                if is_fact_datetime is not None:
+                    datetimes.extend(([k, *path], scalar)
+                                     for path, scalar in _encode_json_datetimes(v, include=is_fact_datetime))
         except Exception as ex:
             if k in strict_keys:
                 raise AnsibleError("could not serialize selected vars file value for %r" % k) from ex

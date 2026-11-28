@@ -4774,6 +4774,8 @@ class Runtime:
         emitted_result = result
         include_register = None
         private_result = None
+        controller_transport = getattr(self, "_controller_result_transport", False)
+        set_fact = (node.get("action") or "").rsplit(".", 1)[-1] == "set_fact"
         include = node.get("type") == "include"
         send_register = self.on_result and include and node.get("register") and not is_item
         if no_log is None:
@@ -4788,12 +4790,13 @@ class Runtime:
                 emitted_result["_ansible_item_label"] = item
             if send_register:
                 include_register = _pack_include_value(result, preserve_unsafe=True)
-            if getattr(self, "_controller_result_transport", False) and not include:
+            if controller_transport and not include:
+                scalars = _is_datetime if set_fact and isinstance(result.get("ansible_facts"), dict) else False
                 if node.get("register") and not is_item:
-                    private_result = _pack_include_value(result, preserve_unsafe=True)
+                    private_result = _pack_include_value(result, preserve_scalars=scalars, preserve_unsafe=True)
                 elif isinstance(result.get("ansible_facts"), dict):
                     state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                    private_result = _pack_include_value(state, preserve_unsafe=True)
+                    private_result = _pack_include_value(state, preserve_scalars=scalars, preserve_unsafe=True)
         elif include and _contains_typed_mapping_keys((result, item)):
             # Leave presentation JSON-safe and keep the original keys for register.
             packed = _pack_include_value(result, preserve_unsafe=bool(send_register))
@@ -4831,6 +4834,14 @@ class Runtime:
                 frame["include_register"] = include_register
             if private_result is not None:
                 frame["private_result"] = private_result
+            if controller_transport and set_fact and not no_log and private_result is None:
+                facts = emitted_result.get("ansible_facts")
+                if isinstance(facts, dict):
+                    # Use the same mapping paths as the callback JSON. Only
+                    # the datetime type metadata is private to the strategy.
+                    datetimes = _encode_json_datetimes(facts)
+                    if datetimes:
+                        frame["fact_datetimes"] = datetimes
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]
@@ -8840,9 +8851,11 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
                                           (*path, index), scalars, unsafe_paths)
                 for index in range(len(value))]
     value = _fail_on_undef(value)
-    if scalars is not None and isinstance(value, (_dt.date, bytes, range)):
-        scalars.append((path, _encode_delegated_key(value)))
-        return None
+    if scalars is not None:
+        preserve_scalar, encoded = scalars
+        if preserve_scalar(value):
+            encoded.append((path, _encode_delegated_key(value)))
+            return None
     if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value):
         unsafe_paths.append(path)
     return value
@@ -8885,11 +8898,19 @@ def _encode_delegated_key(key):
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
+def _is_delegated_scalar(value):
+    return isinstance(value, (_dt.date, bytes, range))
+
+
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False):
     undefined, errors, mapping_keys = [], [], []
-    scalars = [] if preserve_scalars else None
+    if preserve_scalars is True:
+        preserve_scalars = _is_delegated_scalar
+    scalars = []
     unsafe_paths = [] if preserve_unsafe else None
-    value = _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=scalars, unsafe_paths=unsafe_paths)
+    value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
+                                     scalars=(preserve_scalars, scalars) if preserve_scalars else None,
+                                     unsafe_paths=unsafe_paths)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -8916,6 +8937,33 @@ def _contains_typed_mapping_keys(value):
             else:
                 pending.extend(member)
     return False
+
+
+def _is_datetime(value):
+    return isinstance(value, _dt.datetime)
+
+
+def _iter_datetimes(value, path=(), ancestors=frozenset(), *, json_keys=False):
+    if _is_datetime(value):
+        yield path, value
+    elif isinstance(value, (dict, list, tuple)) and id(value) not in ancestors:
+        if isinstance(value, dict) and json_keys:
+            # JSON coerces non-text keys. Follow the last value written
+            # at any path that collides after that coercion.
+            members = {key if isinstance(key, str) else json.dumps(key): member
+                       for key, member in value.items()}.items()
+        elif isinstance(value, dict):
+            members = value.items()
+        else:
+            members = enumerate(value)
+        ancestors = ancestors | {id(value)}
+        for key, member in members:
+            yield from _iter_datetimes(member, (*path, key), ancestors, json_keys=json_keys)
+
+
+def _encode_json_datetimes(value, *, include=None):
+    return [(path, _encode_delegated_key(member))
+            for path, member in _iter_datetimes(value, json_keys=True) if include is None or include(member)]
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False):
@@ -9007,9 +9055,12 @@ def _replace_delegated_values(value, replacements):
 
 
 def _restore_rescue_scalars(packed):
+    return _restore_delegated_scalars(packed["value"], packed.get("scalars", ()))
+
+
+def _restore_delegated_scalars(value, scalars):
     return _replace_delegated_values(
-        packed["value"], ((path, _decode_delegated_key(scalar, mapping_key=False))
-                          for path, scalar in packed.get("scalars", ())))
+        value, ((path, _decode_delegated_key(scalar, mapping_key=False)) for path, scalar in scalars))
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys):
@@ -9119,6 +9170,9 @@ def agent_main():
     injected_vars = g.get("_INJECTED_VARS") or {}
     host_var_overrides = g.get("_INJECTED_HOST_VAR_OVERRIDES") or {}
     mapping_keys = g.get("_INJECTED_VAR_MAPPING_KEYS") or {}
+    datetimes = g.get("_INJECTED_VAR_DATETIMES") or {}
+    _restore_delegated_scalars(injected_vars, datetimes.get("host", ()))
+    _restore_delegated_scalars(host_var_overrides, datetimes.get("overrides", ()))
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
     host_vars.update(injected_vars)

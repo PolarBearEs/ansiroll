@@ -5589,6 +5589,29 @@ def test_strategy_extra_vars_helper_preserves_json_booleans():
     assert json.loads(blob)["report_to_slack"] is False
 
 
+def test_strategy_header_keeps_typed_fact_keys_and_limits_datetime_metadata_to_facts():
+    from datetime import date, datetime
+
+    strategy = _load_strategy_module()
+    plugin = strategy.StrategyModule.__new__(strategy.StrategyModule)
+    stamp = datetime(2024, 1, 1)
+    day = date(2024, 1, 1)
+    facts = {"schedule": {day: stamp}}
+    plugin._variable_manager = SimpleNamespace(_nonpersistent_fact_cache={"localhost": facts})
+    header = plugin._var_header(
+        SimpleNamespace(name="localhost"), {**facts, "inventory_stamp": datetime(2024, 1, 1)},
+    )
+    injected = {}
+    exec(header, injected)
+
+    for scope in ("host", "overrides"):
+        assert injected["_INJECTED_VAR_MAPPING_KEYS"][scope] == [[["schedule"], [{"date": "2024-01-01"}]]]
+        assert injected["_INJECTED_VAR_DATETIMES"][scope] == [
+            [["schedule", "0"], {"datetime": "2024-01-01T00:00:00"}],
+        ]
+    assert injected["_INJECTED_VARS"]["inventory_stamp"] == "2024-01-01 00:00:00"
+
+
 @pytest.mark.parametrize("link", [None, "file", "directory"])
 def test_strategy_reads_runtime_created_controller_source_losslessly(tmp_path, link):
     strategy = _load_strategy_module()
@@ -7538,6 +7561,65 @@ def test_strategy_preserves_set_fact_precedence_across_plays(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "failed=0" in proc.stdout
+
+
+@pytest.mark.parametrize("no_log", ["false", "true"])
+@pytest.mark.parametrize("cache_plugin", ["memory", "jsonfile"])
+def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_plugin):
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        stamp: "{{ now().replace(2024, 1, 1, 0, 0, 0, 123456) }}"
+        cacheable: true
+      register: saved
+      no_log: NO_LOG
+    - set_fact:
+        nested:
+          - stamp: "{{ stamp }}"
+            text: "2024-01-01 00:00:00.123456"
+      loop: [first, second]
+      no_log: NO_LOG
+    - set_fact:
+        shadowed: "{{ now().replace(2025, 1, 1, 0, 0, 0, 123456) }}"
+        cacheable: true
+      no_log: NO_LOG
+    - set_fact:
+        shadowed: ordinary text
+    - assert:
+        that: nested[0].stamp.year == 2024
+
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - stamp.year == 2024
+          - stamp.microsecond == 123456
+          - nested[0].stamp == stamp
+          - nested[0].text == '2024-01-01 00:00:00.123456'
+          - ansible_facts.stamp == stamp
+          - hostvars.localhost.stamp == stamp
+          - hostvars.localhost.ansible_facts.stamp == stamp
+          - saved.ansible_facts.stamp == stamp
+          - shadowed == 'ordinary text'
+          - ansible_facts.shadowed.year == 2025
+          - hostvars.localhost.ansible_facts.shadowed.year == 2025
+""".replace("NO_LOG", no_log)
+    cache_dir = tmp_path / "fact-cache"
+    cache_dir.mkdir()
+    proc = _run_strategy_play(
+        tmp_path, playbook, environment={
+            "ANSIBLE_JINJA2_NATIVE": "true",
+            "ANSIBLE_CACHE_PLUGIN": cache_plugin,
+            "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache_dir),
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    if cache_plugin == "jsonfile":
+        assert list(cache_dir.iterdir())
 
 
 @pytest.mark.parametrize("strategy", ["linear", "ansiroll.core.ansiroll"])

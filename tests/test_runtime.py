@@ -170,6 +170,19 @@ runtime.agent_main()
     assert frames["delegate_play_var_result"]["fallback"]["value"] == run_date + "|" + mtime
 
 
+def test_fact_datetime_metadata_follows_the_existing_json_shape():
+    from ansiroll import runtime
+
+    stamp = datetime.datetime(2024, 1, 1)
+    facts = {"mixed": {1: stamp, "1": "text", "date": stamp, 2: stamp}}
+    datetimes = runtime._encode_json_datetimes(facts)
+    wire_facts = json.loads(json.dumps(facts, default=str))
+
+    restored = runtime._restore_delegated_scalars(wire_facts, datetimes)
+
+    assert restored == {"mixed": {"1": "text", "date": stamp, "2": stamp}}
+
+
 def test_lookup_followed_by_another_template_segment_renders_as_text():
     templater = Runtime({}, "", {}).templater
     calls = []
