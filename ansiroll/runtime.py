@@ -662,10 +662,12 @@ def _selector_alias_value(source, variables, aliases):
         return unknown
     value = _selector_vars_key(expressions[0], variables, aliases)
     if len(parts) > 1:
-        if not isinstance(value, str) or isinstance(value, _Omit):
+        if not isinstance(value, str) and type(value) not in (bool, int, float, type(None)):
             return unknown
-        value = "".join(part.data if isinstance(part, jinja2.nodes.TemplateData) else value for part in parts)
-        if _legacy_templating():
+        legacy = _legacy_templating()
+        segment = _finalize_text_segment(variables, value) if legacy else _finalize_padded_inline_segment(value)
+        value = "".join(part.data if isinstance(part, jinja2.nodes.TemplateData) else str(segment) for part in parts)
+        if legacy:
             value = _legacy_padded_expression_value(value, variables)
     else:
         value = _rendered_number(value, source, variables)

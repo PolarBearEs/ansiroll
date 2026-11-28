@@ -3429,6 +3429,24 @@ def test_selector_input_paths_respect_inline_alias_whitespace(alias, path, expec
     assert runtime.templater.render_string(source, context) == expected
 
 
+def test_legacy_native_selector_input_paths_preserve_padded_integer_keys(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    runtime = Runtime({}, "", {})
+    context = {
+        "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True},
+        "profile": "{{ 0 }} ",
+        "settings": [23, "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}"],
+    }
+    source = "{{ settings[profile] }}"
+    paths = set()
+
+    assert runtime._pre_setup_template_inputs(source, context, paths=paths, selector=True) is not None
+    assert paths == {("profile", ()), ("settings", (0,))}
+    assert runtime.templater.render_string(source, context) == 23
+
+
 @pytest.mark.parametrize("profile", [" {{- 'fast' -}} ", "{{ 'fast' }}\n", "{{ 'fast' }}\n\n"])
 def test_standalone_gather_timeout_ignores_unused_member_with_whitespace_alias(tmp_path, monkeypatch, profile):
     playbook = tmp_path / "play.yml"
