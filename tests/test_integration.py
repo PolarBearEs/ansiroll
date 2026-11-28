@@ -7114,7 +7114,7 @@ def test_strategy_keeps_module_attempts_when_executor_retries(tmp_path):
         assert '"attempts": 42' in result.stdout
 
 
-def test_linear_fallback_injects_private_rescue_facts_only_for_direct_tasks():
+def test_linear_injects_private_rescue_facts_only_for_direct_tasks(tmp_path):
     strategy = _load_strategy_module()
     plugin = strategy.StrategyModule.__new__(strategy.StrategyModule)
 
@@ -7137,20 +7137,67 @@ def test_linear_fallback_injects_private_rescue_facts_only_for_direct_tasks():
     plugin._save_rescue_facts(host.name, private, private.keys())
     assert not manager._nonpersistent_fact_cache
 
-    def run(iterator, play_context):
-        assert manager.get_vars(host=host, task={}) == private
-        assert manager.get_vars(host=host, task=public) == public
-        assert manager.get_vars(host=host, include_hostvars=False) == {}
-        assert manager.get_vars(host=other, task={}) == {}
-        manager.set_nonpersistent_facts(host.name, public)
-        assert manager.get_vars(host=host, task={}) == public
-        return 0
-
-    plugin.run = run
-    assert plugin._run_linear_with_rescue_facts(None, None) == 0
-    assert "get_vars" not in vars(manager)
+    assert manager.get_vars(host=host, task={}) == private
+    assert manager.get_vars(host=host, task=public) == public
+    assert manager.get_vars(host=host, include_hostvars=False) == {}
+    assert manager.get_vars(host=other, task={}) == {}
+    manager.set_nonpersistent_facts(host.name, public)
+    assert manager.get_vars(host=host, task={}) == public
     assert "set_nonpersistent_facts" not in vars(manager)
     assert not strategy._private_rescue_facts(manager, host.name)
+
+    result = _run_strategy_play(tmp_path, """- hosts: origin
+  gather_facts: false
+  tasks:
+    - block:
+        - fail: {msg: synthetic-rescue-value}
+          no_log: true
+      rescue:
+        - debug: {msg: rescued}
+- hosts: all
+  strategy: linear
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - ansible_failed_result.msg == 'synthetic-rescue-value'
+          - ansible_failed_task.args.msg == 'synthetic-rescue-value'
+      when: inventory_hostname == 'origin'
+      no_log: true
+    - assert:
+        that:
+          - hostvars.origin.ansible_failed_result is undefined
+          - hostvars.origin.ansible_failed_task is undefined
+      when: inventory_hostname == 'recipient'
+""", inventory="origin,recipient,")
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "synthetic-rescue-value" not in output
+
+
+def test_strategy_keeps_modern_loop_labels_separate_from_bindings(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 21):
+        pytest.skip("uses Core 2.21 structured loop results")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: recorded}
+      loop: [one, two, three]
+      loop_control:
+        index_var: _ansible_item_label
+        label: display-{{ item }}
+        break_when: _ansible_item_label == 1
+      register: saved
+    - assert:
+        that:
+          - saved.results | map(attribute='_ansible_item_label') | list == [0, 1]
+          - saved.results | map(attribute='break_when_result') | list == [false, true]
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_standalone_set_fact_fails_when_no_assignments_remain(tmp_path):

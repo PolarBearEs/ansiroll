@@ -1121,6 +1121,18 @@ def _public_loop_result(result):
     ]}
 
 
+def _public_include_loop_result(result):
+    extended = result.get("ansible_loop")
+    if isinstance(extended, dict) and extended.keys() & {"allitems", "nextitem", "previtem"}:
+        return {**result, "ansible_loop": _public_loop_metadata(extended)}
+    entries = result.get("results")
+    if isinstance(entries, list):
+        safe = [_public_include_loop_result(entry) if isinstance(entry, dict) else entry for entry in entries]
+        if any(original is not projected for original, projected in zip(entries, safe)):
+            return {**result, "results": safe}
+    return result
+
+
 def _with_high_vars(overlay, values):
     out = dict(overlay)
     out.update(values)
@@ -4881,7 +4893,7 @@ class Runtime:
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
     def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
-             *, loop_item=None):
+             *, loop_item=None, loop_label=None):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
         emitted_result = _result_with_module_fields(result)
@@ -4904,18 +4916,21 @@ class Runtime:
                 emitted_result["_ansible_item_label"] = item
             if send_register:
                 include_register = _pack_include_value(result, preserve_unsafe=True)
-        elif include and _contains_typed_mapping_keys((result, item)):
-            # Leave presentation JSON-safe and keep the original keys for register.
-            packed = _pack_include_value(result, preserve_unsafe=bool(send_register))
-            emitted_result = packed["value"]
-            item = _pack_include_value(item)["value"] if item is not None else None
-            if send_register:
-                include_register = packed
+        elif include:
+            if node.get("loop") is not None:
+                emitted_result = _public_include_loop_result(result)
+            if _contains_typed_mapping_keys((emitted_result, item)):
+                emitted_result = _pack_include_value(emitted_result)["value"]
+                item = _pack_include_value(item)["value"] if item is not None else None
+            if send_register and emitted_result is not result:
+                include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True)
         if not no_log and not include:
             if loop_item is not None:
                 public_loop_item = loop_item.public()
                 if not controller_transport:
                     emitted_result = _loop_item_result(result, public_loop_item)
+                    if loop_label is not None:
+                        emitted_result.setdefault("_ansible_item_label", loop_label)
                 elif _core_at_least(2, 21) and getattr(result, "executor_fields", None):
                     executor_fields = {key: result[key] for key in sorted(result.executor_fields)}
                     emitted_result = {key: value for key, value in result.items() if key not in executor_fields}
@@ -4963,6 +4978,9 @@ class Runtime:
         }
         if item is not None:
             frame["item"] = item
+        if not no_log and loop_label is not None:
+            frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
+                                   else loop_label)
         if self.on_result:
             if public_loop_item is not None and controller_transport:
                 frame["loop"] = {
@@ -5015,7 +5033,7 @@ class Runtime:
         res = frame.get("result") if isinstance(frame.get("result"), dict) else {}
         suffix = ""
         if frame.get("is_item"):
-            label = res.get("_ansible_item_label", frame.get("item"))
+            label = frame.get("item_label", res.get("_ansible_item_label", frame.get("item")))
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
@@ -6185,6 +6203,7 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
+                loop_label = None
                 if task.get("loop_label") is not None:
                     label_ctx = dict(ctx)
                     if task.get("register"):
@@ -6193,7 +6212,10 @@ class Runtime:
                         label = self.template(task["loop_label"], label_ctx)
                         if _is_undef(label):
                             label._fail_with_undefined_error()
-                        res["_ansible_item_label"] = label
+                        if _core_at_least(2, 21):
+                            loop_label = label
+                        else:
+                            res["_ansible_item_label"] = label
                     except Exception as ex:
                         res = {"failed": True, "changed": False,
                                "msg": "Failed to template loop_control.label: %s" % ex}
@@ -6218,6 +6240,11 @@ class Runtime:
                             res = _ExecutorResult(res)
                         res.set_executor_field("break_when_result", str(ex))
                         stop = True
+                    else:
+                        if _core_at_least(2, 21):
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("break_when_result", stop)
                 tally_changed = res.pop(
                     "_ansiroll_tally_changed", res.get("changed", False)
                 )
@@ -6240,7 +6267,7 @@ class Runtime:
                 if fact_host is not None:
                     pending_facts.append((fact_host, res, no_log))
                 self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log,
-                          loop_item=loop_item)
+                          loop_item=loop_item, loop_label=loop_label)
                 if stop:
                     break
             loop_succeeded = not (agg["failed"] or agg.get("unreachable"))

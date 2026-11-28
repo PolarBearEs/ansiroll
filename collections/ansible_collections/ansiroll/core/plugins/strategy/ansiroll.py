@@ -35,7 +35,6 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
-from contextlib import contextmanager
 from itertools import count
 
 DOCUMENTATION = """
@@ -401,9 +400,8 @@ class StrategyModule(StrategyBase):
             # Linear still needs the raw flag to identify quoted false values.
             # Dynamic roles can introduce delegated set_fact after compilation.
             routed_facts = self._requires_linear_fallback or bool(delegated_fact_tasks)
-            run_with_rescue_facts = self._run_linear_with_rescue_facts
             self.__class__ = _SetFactLinearStrategy if routed_facts else _LinearStrategy
-            return run_with_rescue_facts(iterator, play_context)
+            return self.run(iterator, play_context)
         self._emit_provenance({
             "scope": "play",
             "play": play.name or play.get_name(),
@@ -724,39 +722,6 @@ class StrategyModule(StrategyBase):
             last_frame = now
         return host_failed
 
-    def _run_linear_with_rescue_facts(self, iterator, play_context):
-        manager = self._variable_manager
-        if not getattr(manager, "_ansiroll_private_rescue_facts", None):
-            return self.run(iterator, play_context)
-        get_vars = manager.get_vars
-        set_facts = manager.set_nonpersistent_facts
-        controller_pid = os.getpid()
-
-        def task_vars(play=None, host=None, task=None, include_hostvars=True, *args, **kwargs):
-            resolve = get_vars
-            if host is not None and task is not None and include_hostvars and os.getpid() == controller_pid:
-                private = _private_rescue_facts(manager, host.name)
-                if private:
-                    # Resolve at normal set_fact precedence on a copy. Native
-                    # hostvars and delegated lookups use the original cache.
-                    local = object.__new__(type(manager))
-                    vars(local).update(vars(manager))
-                    local.get_vars = get_vars
-                    local._nonpersistent_fact_cache = manager._nonpersistent_fact_cache.copy()
-                    local._nonpersistent_fact_cache[host.name] = {
-                        **manager._nonpersistent_fact_cache.get(host.name, {}), **private,
-                    }
-                    resolve = get_vars.__func__.__get__(local)
-            return resolve(play, host, task, include_hostvars, *args, **kwargs)
-
-        def public_facts(host_name, facts):
-            set_facts(host_name, facts)
-            _discard_private_rescue_facts(manager, host_name, facts)
-
-        with _temporary_manager_method(manager, "get_vars", task_vars):
-            with _temporary_manager_method(manager, "set_nonpersistent_facts", public_facts):
-                return self.run(iterator, play_context)
-
     def _restore_rescue_value(self, packed):
         from ansiroll.runtime import _restore_loop_allitems, _restore_rescue_scalars
 
@@ -805,6 +770,7 @@ class StrategyModule(StrategyBase):
                 cache[host_name] = {key: value for key, value in previous.items() if key not in private_names}
             private = vars(manager).setdefault("_ansiroll_private_rescue_facts", {})
             private.setdefault(host_name, {}).update({key: facts[key] for key in private_names})
+            _enable_private_rescue_task_vars(manager)
 
     def _publish_nonpersistent_facts(self, host_name, facts):
         manager = self._variable_manager
@@ -1977,7 +1943,8 @@ class StrategyModule(StrategyBase):
             task.no_log = frame["no_log"]
         is_item = frame.get("is_item")
         tr = self._make_result(host, task, result_data, loop=frame.get("loop"),
-                               item=frame.get("item"), executor_fields=frame.get("executor_fields"))
+                               item=frame.get("item"), item_label=frame.get("item_label"),
+                               executor_fields=frame.get("executor_fields"))
         ignored = frame.get("ignored")
         if status == "unreachable" and is_item:
             # Ansible emits the task-level unreachable callback for the loop.
@@ -1992,9 +1959,9 @@ class StrategyModule(StrategyBase):
         self._tqm.send_callback(method, tr)
         return False
 
-    def _make_result(self, host, task, result_data, *, loop=None, item=None, executor_fields=None):
+    def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None):
         result_data = dict(result_data)
-        if loop is not None:
+        if loop is not None and _UnifiedTaskResult is None:
             result_data.setdefault("_ansible_item_label", item)
         # 2.19+ callbacks expect a structured error summary. Reconstruct one
         # from the agent's plain result so native-style diagnostics (including
@@ -2059,6 +2026,7 @@ class StrategyModule(StrategyBase):
                     setattr(unified, field, value)
                 unified.loop_var = loop["name"]
                 unified.loop_item = item
+                unified.loop_item_label = item if item_label is None else item_label
                 unified.loop_index_var = loop["index_name"]
                 unified.loop_index = loop["index"] if unified.loop_index_var else None
                 unified.loop_extended = loop["extended"]
@@ -2547,18 +2515,32 @@ def _discard_private_rescue_facts(manager, host_name, facts):
             del private[host_name]
 
 
-@contextmanager
-def _temporary_manager_method(manager, name, method):
-    attributes = vars(manager)
-    original = attributes.get(name)
-    attributes[name] = method
-    try:
-        yield
-    finally:
-        if original is None:
-            del attributes[name]
-        else:
-            attributes[name] = original
+def _enable_private_rescue_task_vars(manager):
+    if getattr(manager, "_ansiroll_private_task_vars", False):
+        return
+    get_vars = manager.get_vars
+    controller_pid = os.getpid()
+
+    def task_vars(play=None, host=None, task=None, include_hostvars=True, *args, **kwargs):
+        resolve = get_vars
+        if (host is not None and task is not None and include_hostvars
+                and not getattr(task, "delegate_to", None) and os.getpid() == controller_pid):
+            private = _private_rescue_facts(manager, host.name)
+            if private:
+                # Apply normal set_fact precedence for this task while keeping
+                # the live inventory's cache public for hostvars and delegation.
+                local = object.__new__(type(manager))
+                vars(local).update(vars(manager))
+                local.get_vars = get_vars
+                local._nonpersistent_fact_cache = manager._nonpersistent_fact_cache.copy()
+                local._nonpersistent_fact_cache[host.name] = {
+                    **manager._nonpersistent_fact_cache.get(host.name, {}), **private,
+                }
+                resolve = get_vars.__func__.__get__(local)
+        return resolve(play, host, task, include_hostvars, *args, **kwargs)
+
+    manager.get_vars = task_vars
+    manager._ansiroll_private_task_vars = True
 
 
 def _hostvars_snapshot(hostvars, *, preserve_keys=False):
