@@ -5,6 +5,7 @@ standalone script; debug messages and the recap must match.
 """
 
 import json
+import locale
 import os
 import re
 import shlex
@@ -122,6 +123,46 @@ def test_to_datetime_filter_propagates_undefined_arguments(tmp_path, use_strateg
         msg: "{{ '2024-02-29 01:02:03' | ansible.builtin.to_datetime(format=missing_format) | default('missing format') }}"
 """, use_strategy=use_strategy)
     assert messages == ["missing input", "missing format"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="checks legacy non-native rendering")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_finalizes_legacy_non_native_results(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: '2024-02-29 01:02:03'
+    stamp: "{{ value | to_datetime }}"
+    stamps: "{{ [value | to_datetime] }}"
+  tasks:
+    - debug:
+        msg: "strings={{ stamp is string }},{{ stamps is string }}"
+""", use_strategy=use_strategy)
+    assert messages == ["strings=True,True"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="Core 2.14+ initializes the CLI locale")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_uses_environment_time_locale(tmp_path, monkeypatch, use_strategy):
+    previous = locale.setlocale(locale.LC_TIME)
+    locale_name = "es_ES.UTF-8"
+    try:
+        locale.setlocale(locale.LC_TIME, locale_name)
+    except locale.Error:
+        pytest.skip("Spanish time locale unavailable")
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
+    monkeypatch.setenv("LC_ALL", locale_name)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "month={{ ('29 febrero 2024' | to_datetime('%d %B %Y')).month }}"
+""", use_strategy=use_strategy)
+    assert messages == ["month=2"]
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])

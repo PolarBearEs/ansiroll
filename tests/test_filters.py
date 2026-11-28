@@ -1,9 +1,11 @@
 """Unit tests for the runtime's vendored Jinja2 filters and tests. No Ansible needed."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
+from ansiroll import runtime
 from ansiroll.runtime import _Templater, _UnsafeTemplate, _f_to_yaml, _yaml_module, _yaml_plain
 
 
@@ -90,6 +92,29 @@ def test_to_datetime_returns_native_values(t):
         "'29/02/2024 01:02:03.456 +0200' | ansible.builtin.to_datetime(format='%d/%m/%Y %H:%M:%S.%f %z')",
         {},
     ) == datetime(2024, 2, 29, 1, 2, 3, 456000, timezone(timedelta(hours=2)))
+
+
+@pytest.mark.parametrize("offset,hours", [("+02:00", 2), ("Z", 0)])
+def test_to_datetime_parses_iso_offsets(t, offset, hours):
+    result = t.evaluate("stamp | to_datetime('%Y-%m-%dT%H:%M:%S%z')", {
+        "stamp": "2024-02-29T01:02:03" + offset,
+    })
+    assert result.utcoffset() == timedelta(hours=hours)
+
+
+@pytest.mark.parametrize("offset,compact", [("+02:00", "+0200"), ("Z", "+0000")])
+def test_to_datetime_retries_compact_offsets_on_legacy_python(monkeypatch, offset, compact):
+    def compact_strptime(value, pattern):
+        if not value.startswith(compact):
+            raise ValueError("legacy parser requires a compact numeric offset")
+        return datetime.strptime(value, pattern)
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    monkeypatch.setattr(runtime, "_dt", SimpleNamespace(datetime=SimpleNamespace(strptime=compact_strptime)))
+    pattern = "%z %Y-%m-%dT%H:%M:%S"
+    assert runtime._f_to_datetime(offset + " 2024-02-29T01:02:03", pattern) == datetime.strptime(
+        compact + " 2024-02-29T01:02:03", pattern,
+    )
 
 
 @pytest.mark.parametrize("expr,ctx,expected", [

@@ -1389,7 +1389,32 @@ def _f_to_uuid(v, namespace="361E6D51-FAEC-444A-9079-341386DA8E2E"):
 def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
     if (_is_undef(string) or _is_undef(format)) and _core_at_least(2, 19):
         return string if _is_undef(string) else format
-    return _dt.datetime.strptime(string, format)
+    try:
+        return _dt.datetime.strptime(string, format)
+    except ValueError:
+        # Python < 3.7 recognizes only a compact numeric offset for %z.
+        if sys.version_info < (3, 7) and re.search(r"(?:^|[^%])(?:%%)*%z", format):
+            for match in re.finditer(r"Z|[+-][0-9]{2}:[0-9]{2}", string):
+                token = match.group()
+                compact = "+0000" if token == "Z" else token.replace(":", "")
+                candidate = string[:match.start()] + compact + string[match.end():]
+                try:
+                    return _dt.datetime.strptime(candidate, format)
+                except ValueError:
+                    continue
+        raise
+
+
+def _initialize_time_locale():
+    if not _core_at_least(2, 14):
+        return
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_TIME, "")
+    except locale.Error:
+        # The target may not have the locale installed.
+        pass
 
 
 def _f_unique(seq):
@@ -3077,6 +3102,23 @@ def _concretize(value):
     return value
 
 
+def _contains_datetime(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, _dt.datetime):
+            return True
+        if type(item) in (dict, list, tuple) and id(item) not in seen:
+            seen.add(id(item))
+            if type(item) is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            else:
+                pending.extend(item)
+    return False
+
+
 class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
@@ -4237,6 +4279,8 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if _legacy_non_native(ctx) and _contains_datetime(result):
+                result = str(result)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -8525,6 +8569,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
          extra_vars=None, pretty=False, profile=False, module_bundle=None,
          resource_reader=None, engine_bootstrap=None, native_only=False):
     runtime_started = time.monotonic()
+    _initialize_time_locale()
     host_vars = dict(host_vars or {})
     host = host_vars.get("inventory_hostname") or _hostname()
     inventory_defaults = {
@@ -9114,6 +9159,7 @@ def agent_main():
     Reads PLAYS / MODULES / ANSIBALLZ_CODE / _INJECTED_* from the module globals
     (baked into the shipped source), runs the play streaming results, and services
     delegated tasks by asking the controller."""
+    _initialize_time_locale()
     g = globals()
     plays = g["PLAYS"]
     modules = g["MODULES"]
