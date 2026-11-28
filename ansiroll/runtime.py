@@ -6589,13 +6589,14 @@ class Runtime:
         return res
 
     @staticmethod
-    def _omitted_role_directory(path):
-        return "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+    def _omitted_role_directory(path, linked=False):
+        marker = "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        return marker + ":link" if linked else marker
 
     @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
-        for part in parts[:-1]:
+        for index, part in enumerate(parts[:-1]):
             if part in ("", "."):
                 continue
             if part == "..":
@@ -6614,8 +6615,17 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
-                    if part.startswith(".") and Runtime._omitted_role_directory(directory) in directories:
-                        return "\0live"
+                    if part.startswith("."):
+                        marker = Runtime._omitted_role_directory(directory)
+                        if marker in directories:
+                            next_step = next((step for step in parts[index + 1:-1] if step not in ("", ".")), None)
+                            # A simple cancellation never enters the omitted
+                            # subtree. Keep checking this root's raw endpoint.
+                            if next_step == "..":
+                                continue
+                            return "\0live"
+                        if marker + ":link" in directories:
+                            return "\0live"
                     return None
         return "/".join(prefix + [parts[-1]])
 

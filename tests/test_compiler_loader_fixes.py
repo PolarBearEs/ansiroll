@@ -603,28 +603,56 @@ def test_role_skipped_root_retains_visible_routes_that_can_select_a_file(tmp_pat
     assert "skipped" not in task["_baked"].values()
 
 
-@pytest.mark.parametrize("skipped_dir", [".scratch", ".unrelated"])
+@pytest.mark.parametrize(("skipped_dir", "has_early_source"), [
+    (".scratch", True), (".unrelated", True), (".scratch", False),
+])
 def test_role_skipped_root_revalidates_a_hidden_cancellation_without_saving_names(
-        tmp_path, monkeypatch, skipped_dir):
+        tmp_path, monkeypatch, skipped_dir, has_early_source):
     from types import SimpleNamespace
 
     from ansiroll import loader
     from ansiroll.runtime import Runtime
 
     bare, templates = tmp_path / "bare", tmp_path / "templates"
-    _write(bare, {"app.j2": "skipped"})
+    if has_early_source:
+        _write(bare, {"app.j2": "skipped"})
     _write(templates, {"app.j2": "later"})
-    (bare / skipped_dir).mkdir()
+    (bare / skipped_dir).mkdir(parents=True)
     (templates / ".scratch").mkdir()
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
     task = {"action": "template"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates", "{{ name }}.j2")
     key = Runtime._baked_source_key(task, ".scratch/../app.j2")
-    if skipped_dir == ".scratch":
+    if has_early_source and skipped_dir == ".scratch":
         assert key == "\0live"
     else:
         assert task["_baked"][key] == "later"
     assert skipped_dir not in task["_baked_tree_traversal"][0][1]
+
+
+@pytest.mark.parametrize("has_matching_directory", [False, True])
+def test_skipped_role_root_keeps_routes_only_when_a_fixed_head_can_enter_them(
+        tmp_path, monkeypatch, has_matching_directory):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    bare, templates = tmp_path / "bare", tmp_path / "templates"
+    _write(bare, {"prod-app.j2": "first", "unrelated/nested/note.txt": "unrelated"})
+    _write(templates, {"prod-app.j2": "later"})
+    if has_matching_directory:
+        (bare / "prod-entry").mkdir()
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                    "prod-{{ name }}.j2")
+    _, directories, _, _, files, _, _ = task["_baked_tree_traversal"][0]
+    assert files == {"prod-app.j2": None}
+    assert ("unrelated/nested" in directories) is has_matching_directory
+    if has_matching_directory:
+        raw = "prod-entry/../unrelated/nested/../../prod-app.j2"
+        assert Runtime._baked_source_key(task, raw) == "\0live"
 
 
 @pytest.mark.parametrize("case", ["skipped_directory", "skipped_shared_directory", "bare_regular",

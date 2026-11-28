@@ -4040,15 +4040,19 @@ def _visible_role_directory(path, cache):
     key = ("linked-directory", path)
     if key in cache:
         return cache[key]
-    directories, links, files, hidden_dirs = [], set(), [], []
+    directories, links, files, hidden_dirs = [], set(), [], {}
     try:
         with os.scandir(path) as entries:
             for entry in entries:
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    is_directory = False
                 if entry.name.startswith("."):
-                    if entry.is_dir():
-                        hidden_dirs.append(entry.name)
+                    if is_directory:
+                        hidden_dirs[entry.name] = entry.is_symlink()
                     continue
-                if entry.is_dir():
+                if is_directory:
                     directories.append(entry.name)
                     if entry.is_symlink():
                         links.add(entry.name)
@@ -4084,8 +4088,8 @@ def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walke
                         boundaries.add(parent)
                         listing = _visible_role_directory(parent, cache)
                         if omitted_dirs is not None and listing:
-                            omitted_dirs.update(os.path.relpath(os.path.join(parent, name), real_base)
-                                                for name in listing[3])
+                            omitted_dirs.update((os.path.relpath(os.path.join(parent, name), real_base), linked)
+                                                for name, linked in listing[3].items())
                         for name in listing[0] if listing else ():
                             yield os.path.relpath(os.path.join(parent, name), real_base)
                     break
@@ -4115,7 +4119,8 @@ def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walke
                 continue
             names, links, files, hidden_dirs = listing
             if omitted_dirs is not None:
-                omitted_dirs.update(os.path.normpath(os.path.join(relative, name)) for name in hidden_dirs)
+                omitted_dirs.update((os.path.normpath(os.path.join(relative, name)), linked)
+                                    for name, linked in hidden_dirs.items())
             walk.append((root, names, files))
             pending_dirs.extend(os.path.join(root, name) for name in reversed(names) if name not in links)
         found_dirs, found_aliases = _role_source_layout(base, walk)
@@ -4147,10 +4152,12 @@ def _skipped_role_source_layout(base, visible_roots, cache):
         return cache[key]
     if base not in cache:
         entries = []
-        omitted_hidden_dirs = set()
+        omitted_hidden_dirs = {}
         for directory, names, filenames in os.walk(base):
-            omitted_hidden_dirs.update(os.path.relpath(os.path.join(directory, name), base)
-                                       for name in names if name.startswith("."))
+            for name in names:
+                if name.startswith("."):
+                    path = os.path.join(directory, name)
+                    omitted_hidden_dirs[os.path.relpath(path, base)] = os.path.islink(path)
             names[:] = sorted(name for name in names if not name.startswith("."))
             entries.append((directory, names, filenames))
         cache[base] = entries, _role_source_layout(base, entries), omitted_hidden_dirs
@@ -4623,7 +4630,16 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
         root_dirs, root_aliases, root_blocks, root_files = source_roots[root_index]
         directories, aliases, by_name, omitted_hidden_dirs = _skipped_role_source_layout(
             base, visible_roots, source_walk_cache)
-        if aliases:
+        matching_start = not basename_head or any(
+            relative.startswith(basename_head) and os.sep not in relative
+            for relative in directories | aliases.keys() | omitted_hidden_dirs.keys()
+        )
+        if not matching_start:
+            # A fixed basename head with no matching initial directory can
+            # only select an immediate file. No parent route can start here.
+            relative_paths = {relative for relative in wanted_paths
+                              if relative.startswith(basename_head) and os.sep not in relative}
+        elif aliases:
             raw_paths = {os.path.relpath(os.path.join(directory, name), base) for name in wanted & by_name.keys()
                          for directory in by_name[name]}
             relative_paths = {raw for _, raw in _role_traversal_matches(
@@ -4634,10 +4650,10 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             directory, name = os.path.split(relative)
             if (directory or ".") in directories:
                 _collect_role_traversal_entries(base, os.path.join(base, directory), (name,), root_blocks, root_files)
-        if root_blocks or root_files:
+        if matching_start and (root_blocks or root_files):
             root_dirs.update(directories)
             root_aliases.update(aliases)
-        if omitted_hidden_dirs:
+        if matching_start and omitted_hidden_dirs:
             from .runtime import Runtime
 
             # Mark omitted directories without putting their names or
@@ -4648,7 +4664,8 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 if target in hidden_parents:
                     root_aliases[path] = target
                     root_dirs.update(_role_directory_parents(path))
-            root_dirs.update(Runtime._omitted_role_directory(path) for path in omitted_hidden_dirs)
+            root_dirs.update(Runtime._omitted_role_directory(path, linked)
+                             for path, linked in omitted_hidden_dirs.items())
         for rel in (root_blocks.keys() | root_files.keys()) & claimed:
             later_roots = {index for index in range(root_index + 1, len(source_roots))
                            if rel in source_roots[index][3]}
