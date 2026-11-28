@@ -104,7 +104,7 @@ class _DelegatedMemberError(StrictUndefined):
         self._fail_with_undefined_error()
 
 
-def _wrap_legacy_rescue_value(value):
+def _wrap_legacy_task_value(value):
     from ansible.utils.unsafe_proxy import wrap_var
 
     def wrap(member):
@@ -727,7 +727,7 @@ class StrategyModule(StrategyBase):
 
         value = _restore_rescue_scalars(packed)
         if _UnifiedTaskResult is None:
-            value = _wrap_legacy_rescue_value(value)
+            value = _wrap_legacy_task_value(value)
         return self._restore_play_fallback(
             value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()))
 
@@ -740,7 +740,7 @@ class StrategyModule(StrategyBase):
         if args is not None:
             failed_task["args"] = self._restore_rescue_value(args)
         if _UnifiedTaskResult is None:
-            failed_task = _wrap_legacy_rescue_value(failed_task)
+            failed_task = _wrap_legacy_task_value(failed_task)
         facts = {
             "ansible_failed_task": failed_task,
             "ansible_failed_result": self._restore_rescue_value(result),
@@ -947,6 +947,7 @@ class StrategyModule(StrategyBase):
             from ansiroll.loader import _core_version
             from ansiroll.runtime import _pack_include_value, _restore_rescue_scalars, _vars_snapshot
 
+            wrap_data = _wrap_legacy_task_value if use_original_args and _core_version() < (2, 19) else wrap_var
             concrete = task.copy()
             original_args = concrete.args if use_original_args else None
             if ignore_delegation:
@@ -982,9 +983,9 @@ class StrategyModule(StrategyBase):
             # templates for deferred aliases below.
             if var_metadata:
                 self._restore_archive_vars(agent_vars, var_metadata)
-            job_vars.update(wrap_var(agent_vars) if use_original_args else agent_vars)
+            job_vars.update(wrap_data(agent_vars) if use_original_args else agent_vars)
             if use_original_args and "hostvars" in job_vars and frame.get("host_updates"):
-                job_vars["hostvars"] = self._native_archive_hostvars(frame, host, job_vars["hostvars"])
+                job_vars["hostvars"] = self._native_archive_hostvars(frame, host, job_vars["hostvars"], wrap_data)
             if deferred := frame.get("deferred_vars"):
                 from ansiroll.loader import _role_params, _role_vars, _tag_untrusted
 
@@ -1008,7 +1009,7 @@ class StrategyModule(StrategyBase):
                         raise AnsibleError("unable to resolve delegated play variable %r" % name)
                     if "error" in resolved:
                         raise AnsibleError("delegated play variable %r: %s" % (name, resolved["error"]))
-                    return self._restore_play_fallback(wrap_var(_restore_rescue_scalars(resolved)),
+                    return self._restore_play_fallback(wrap_data(_restore_rescue_scalars(resolved)),
                                                        resolved["undefined"],
                                                        resolved.get("errors", ()),
                                                        wrap_var(resolved.get("mapping_keys", ())))
@@ -1043,10 +1044,10 @@ class StrategyModule(StrategyBase):
                             job_vars[name] = expression
                             legacy_aliases[name] = _LegacyDelegatedValue(bridge, index)
                     elif scope == "play" and name in play_fallbacks:
-                        job_vars[name] = self._restore_play_fallback(wrap_var(play_fallbacks[name]),
+                        job_vars[name] = self._restore_play_fallback(wrap_data(play_fallbacks[name]),
                                                                     play_undefined.get(name, ()))
                     else:
-                        job_vars[name] = wrap_var(value)
+                        job_vars[name] = wrap_data(value)
                 if bridge.names:
                     job_vars["__ansiroll_delegated_play_vars"] = bridge
                 if legacy_aliases:
@@ -1114,9 +1115,7 @@ class StrategyModule(StrategyBase):
                        % (frame.get("action"), ex),
             }
 
-    def _native_archive_hostvars(self, frame, host, hostvars):
-        from ansible.utils.unsafe_proxy import wrap_var
-
+    def _native_archive_hostvars(self, frame, host, hostvars, wrap_data):
         # The controller already mirrors module facts and include_vars into
         # their native caches. Only overlay the agent's set_fact values here.
         original_manager = hostvars._variable_manager
@@ -1126,7 +1125,7 @@ class StrategyModule(StrategyBase):
         values = frame["host_updates"]
         self._restore_archive_vars(values, frame.get("host_metadata") or {})
         manager._nonpersistent_fact_cache[host.name] = {
-            **manager._nonpersistent_fact_cache.get(host.name, {}), **wrap_var(values),
+            **manager._nonpersistent_fact_cache.get(host.name, {}), **wrap_data(values),
         }
         return type(hostvars)(hostvars._inventory, manager, self._loader)
 

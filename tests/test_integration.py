@@ -6133,6 +6133,29 @@ def test_strategy_unarchive_fallback_preserves_typed_guard_vars(tmp_path):
         assert output.count("skipped, since %s exists" % marker) == 2, output
 
 
+def test_strategy_unarchive_fallback_accepts_legacy_ranges(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if not (2, 12) <= _core_version() < (2, 19):
+        pytest.skip("checks legacy native range values")
+    marker = tmp_path / "marker"
+    marker.touch()
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        archive_numbers: '{{ range(3) }}'
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: '{{ playbook_dir }}'
+        creates: '{{ playbook_dir }}/marker'
+""", "-v", environment={"ANSIBLE_JINJA2_NATIVE": "true"})
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "skipped, since %s exists" % marker in output, output
+
+
 def test_strategy_unarchive_fallback_preserves_rendered_rescue_args(tmp_path):
     result = _run_strategy_play(tmp_path, """- hosts: localhost
   connection: local
