@@ -3097,6 +3097,14 @@ def _keyword_omit_value(value, ctx):
     return _KEYWORD_OMIT if isinstance(value, _Omit) and ctx.get(_CHECK_MODE_TEMPLATE) is True else value
 
 
+def _string_filter(value):
+    if isinstance(value, _Omit):
+        # Jinja's string filter preserves str subclasses, but Core's modern
+        # omit sentinel becomes ordinary text when explicitly converted.
+        return "<<Omit>>"
+    return jinja2.filters.FILTERS["string"](value)
+
+
 def _concat_keyword_segments(nodes):
     preserve_none = not _core_at_least(2, 19, 1)
     parts = [_KEYWORD_OMIT if isinstance(part, _Omit) else part
@@ -3653,6 +3661,9 @@ class _Templater:
         self.env.filters = filters
         eval_context_filter = getattr(jinja2, "pass_eval_context", None) or jinja2.evalcontextfilter
         self.env.filters["tojson"] = eval_context_filter(_jinja_tojson)
+        if _core_at_least(2, 19):
+            self.env.filters["string"] = _string_filter
+            self.env.filters["ansible.builtin.string"] = _string_filter
         tests = _PluginDict("test", self._plugin_errors["test"])
         tests.update(self.env.tests)
         self.env.tests = tests
@@ -4472,6 +4483,7 @@ class Runtime:
         self._module_source_bytes = None  # baked unarchive input for the next worker call
         self._errors_cleared = False  # set by `meta: clear_host_errors`
         self.delegate_fn = None      # agent mode: run delegated/controller tasks via the channel
+        self.unarchive_fallback_fn = None  # resolve a missing controller archive through the native action
         self.gather_setup_fn = None  # resolve implicit setup options using controller task scope
         self.delegate_on_target = False
         self.controller_source_fn = None  # fetch runtime-created controller files in agent mode
@@ -5735,7 +5747,8 @@ class Runtime:
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or lazy_template_vars or include_aliases or check_mode_aliases))
+                                      or lazy_template_vars or include_aliases or check_mode_aliases
+                                      or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -6465,8 +6478,10 @@ class Runtime:
                 if isinstance(become_user, str):
                     become_user = self.template(become_user, ctx)
                 self.become_user = _as_text(become_user)
-            delegated = self.delegate_fn and (task.get("delegate_to") or task.get("fallback"))
-            if delegated and task["action"].rsplit(".", 1)[-1] == "synchronize":
+            missing_archive = task.get("_missing_literal_unarchive_source")
+            delegate_fn = self.unarchive_fallback_fn if missing_archive else self.delegate_fn
+            delegated = delegate_fn and (task.get("delegate_to") or task.get("fallback"))
+            if delegated and (missing_archive or task["action"].rsplit(".", 1)[-1] == "synchronize"):
                 self._module_env = None  # TaskExecutor has the delegated inventory context.
             else:
                 self._module_env = self._task_environment(task, ctx)
@@ -6475,8 +6490,7 @@ class Runtime:
                             or not (self.delegate_fn and task.get("delegate_to"))):
                 res = self._run_special(special, task, ctx, become, args_cache)
             elif delegated:
-                # Run on the controller (or delegated host): template args here where
-                # the vars live, then hand the concrete call to the controller.
+                # Forward the call to the controller or delegated host.
                 reason = (
                     "delegate_to %s" % task.get("delegate_to")
                     if task.get("delegate_to")
@@ -6496,13 +6510,17 @@ class Runtime:
                         ),
                     }
                 else:
-                    args = _fail_on_undef(_strip_omit(
-                        self._render_action_args(task.get("args") or {}, ctx, args_cache)
-                    ))
-                    if self._is_builtin_unarchive(task):
-                        self._normalize_unarchive_options(args)
-                    self._executed_task_args = args
-                    res = self.delegate_fn(task, args, become, ctx)
+                    # Native unarchive needs its original arguments so Ansible can
+                    # resolve delegated vars and apply defaults before removing omit.
+                    args = None
+                    if not missing_archive:
+                        args = _fail_on_undef(_strip_omit(
+                            self._render_action_args(task.get("args") or {}, ctx, args_cache)
+                        ))
+                        if self._is_builtin_unarchive(task):
+                            self._normalize_unarchive_options(args)
+                        self._executed_task_args = args
+                    res = delegate_fn(task, args, become, ctx)
                     action = task["action"].rsplit(".", 1)[-1]
                     if action == "group_by":
                         # Preserve trust only for controller inventory metadata.
@@ -9033,6 +9051,16 @@ def _restore_rescue_scalars(packed):
                           for path, scalar in packed.get("scalars", ())))
 
 
+def _restore_agent_rescue_value(packed):
+    restored = _restore_rescue_scalars(packed)
+    missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
+    replacements = [(path, missing) for path in packed.get("undefined", ())]
+    replacements.extend((path, _captured(message)) for path, message in packed.get("errors", ()))
+    restored = _replace_delegated_values(restored, replacements)
+    _restore_delegated_mapping_keys(restored, packed.get("mapping_keys", ()))
+    return _mark_unsafe(restored)
+
+
 def _restore_delegated_mapping_keys(value, mapping_keys):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
@@ -9045,7 +9073,7 @@ def _restore_delegated_mapping_keys(value, mapping_keys):
     return value
 
 
-def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None):
+def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None, preserve_scalars=False):
     """Materialize an agent-only alias after the controller asks for it."""
     try:
         if member is not None:
@@ -9069,7 +9097,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
             slots = None
         if members is not None and _core_at_least(2, 19) and isinstance(rendered, _Omit):
             return {"value": None, "undefined": [], "omit_paths": [[]]}
-        result = _pack_delegated_value(rendered if slots is None else slots)
+        result = _pack_delegated_value(rendered if slots is None else slots, preserve_scalars=preserve_scalars)
         if slots is not None:
             result["lazy_members"] = True
             if isinstance(rendered, _HostVarView):
@@ -9114,14 +9142,16 @@ def _is_inline_template_data(value):
     return True
 
 
-def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, lazy_play=None, controller_vars=None,
-                   inline_literals=False):
+def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
+        if metadata is not None and key == "hostvars":
+            continue  # The native executor retains the inventory's host scope.
         if key == "omit" and deferred is not None and key not in resolve_keys:
             continue
         try:
@@ -9137,6 +9167,10 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, laz
                 elif isinstance(value, _RegisteredResult) or (
                         isinstance(value, _NO_TEMPLATE) and _looks_templated(value)):
                     deferred[key] = "data"
+                elif metadata is not None and value == _delegate_template_value(value):
+                    # The controller can reuse an identical authored value, provided
+                    # serialization is not erasing runtime template-data markers.
+                    deferred[key] = "original"
                 if (lazy_play is not None and deferred.get(key) == "play"
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
@@ -9152,7 +9186,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, laz
                         value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            safe[key] = json.loads(json.dumps(value, default=str))
+            if metadata is not None:
+                packed = _pack_delegated_value(value, preserve_scalars=True)
+                safe[key] = packed.pop("value")
+                if any(packed.values()):
+                    metadata[key] = packed
+            else:
+                safe[key] = json.loads(json.dumps(value, default=str))
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
             continue
     return safe
@@ -9179,13 +9219,7 @@ def agent_main():
     host_vars.update(injected_vars)
     rescue = g.get("_INJECTED_RESCUE_FACTS")
     if rescue:
-        restored = _restore_rescue_scalars(rescue)
-        missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
-        replacements = [(path, missing) for path in rescue.get("undefined", ())]
-        replacements.extend((path, _captured(message)) for path, message in rescue.get("errors", ()))
-        restored = _replace_delegated_values(restored, replacements)
-        _restore_delegated_mapping_keys(restored, rescue.get("mapping_keys", ()))
-        host_var_overrides.update(_mark_unsafe(restored))
+        host_var_overrides.update(_restore_agent_rescue_value(rescue))
     extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
@@ -9257,99 +9291,117 @@ def agent_main():
 
     rt.gather_setup_fn = _gather_setup
     rt.delegate_on_target = delegate_on_target
-    if not delegate_on_target:
-        def _delegate(task, args, become, ctx):
-            # Only the agent has the play's bundled filters and lookup plugins.
-            # Synchronize also reads connection and executable vars directly.
-            action = (task.get("action") or "").rsplit(".", 1)[-1]
-            modern_template = action == "template" and _core_at_least(2, 19)
-            if action == "template":
-                ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
-            templater = rt.templater if action in ("template", "synchronize") else None
-            resolve_keys = _SYNCHRONIZE_VARS if action == "synchronize" else None
-            block_template = action == "template" and any(_is_deferred_block_var(value) for value in ctx.values())
-            # Modern rendering can read one member without resolving its siblings.
-            defer_template = action == "template" and (
-                modern_template or ctx.get(_DEFER_LOOKUP_NAMES) or block_template
-            )
-            if defer_template:
-                resolve_keys = {"omit"}
-            deferred = {} if resolve_keys is not None else None
-            lazy_play = set() if action == "synchronize" else None
-            scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
-            frame = {
-                "t": "delegate", "uuid": task.get("uuid"),
-                "runtime_id": task.get("runtime_id"),
-                "action": task.get("action"), "args": args,
-                "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
-                                       controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                       inline_literals=modern_template),
-                "become": become, "to": task.get("delegate_to"),
-                "become_user": rt.become_user,
-                "check_mode": bool(rt.check_mode),
-                "diff_mode": bool(rt.diff_mode),
-                "no_log": bool(task.get("no_log")),
-                "fallback": bool(task.get("fallback")),
-                "search_dirs": task.get("search_dirs"),
-                "name": task.get("name"),
-            }
-            if action == "template" and rt._copy_transfer_check_mode is not None:
-                frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
-            if lazy_play is not None and deferred:
-                frame["deferred_vars"] = deferred
-            if lazy_play:
-                frame["lazy_play_vars"] = sorted(lazy_play)
-            requested_names = lazy_play or set()
-            members = [] if defer_template else None
-            if defer_template:
-                requested_names = {name for name, kind in deferred.items() if kind in ("task", "play")}
-                if _legacy_non_native(ctx) and not ctx.get(_DEFER_LOOKUP_NAMES):
-                    # Legacy scalar block aliases were sent as template source.
-                    # Let the controller evaluate that source when the file uses it.
-                    requested_names.difference_update(
-                        name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
-                    )
-                current = ctx.get("hostvars", {}).get(rt.host)
-                if isinstance(current, _TaskHostVars):
-                    requested_names.add("hostvars")
-                    if modern_template and "hostvars" in frame["vars"]:
-                        inline = [name for name, binding in current.task_bindings.items()
-                                  if ctx.get(name) is binding and name not in deferred
-                                  and isinstance(frame["vars"].get(name), (dict, list))]
-                        if inline:
-                            frame["inline_hostvars"] = {
-                                "host": rt.host,
-                                "keys": [key for key in current.key_order
-                                         if key in current or key in current.task_bindings],
-                                "inline": inline,
-                            }
-                frame["lazy_template_vars"] = sorted(requested_names)
-                # Existing block aliases can perform lookups when Jinja binds names.
-                frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES) or (
-                    modern_template and not block_template
-                ))
-            _chan_send(resp_fd, frame)
+
+    def _delegate(task, args, become, ctx):
+        # Only the agent has the play's bundled filters and lookup plugins.
+        # Synchronize also reads connection and executable vars directly.
+        action = (task.get("action") or "").rsplit(".", 1)[-1]
+        missing_archive = bool(task.get("_missing_literal_unarchive_source"))
+        if missing_archive:
+            rt._executed_task_args = None
+        native_action = action == "synchronize" or missing_archive
+        modern_template = action == "template" and _core_at_least(2, 19)
+        if action == "template":
+            ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
+        templater = rt.templater if action == "template" or native_action else None
+        resolve_keys = None
+        if native_action:
+            resolve_keys = _SYNCHRONIZE_VARS if action == "synchronize" else set()
+        block_template = action == "template" and any(_is_deferred_block_var(value) for value in ctx.values())
+        # Modern rendering can read one member without resolving its siblings.
+        defer_template = action == "template" and (
+            modern_template or ctx.get(_DEFER_LOOKUP_NAMES) or block_template
+        )
+        if defer_template:
+            resolve_keys = {"omit"}
+        deferred = {} if resolve_keys is not None else None
+        lazy_play = set() if native_action else None
+        scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+        var_metadata = {} if missing_archive else None
+        frame = {
+            "t": "delegate", "uuid": task.get("uuid"),
+            "runtime_id": task.get("runtime_id"),
+            "action": task.get("action"), "args": args,
+            "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
+                                   controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
+                                   inline_literals=modern_template, metadata=var_metadata),
+            "become": become, "to": task.get("delegate_to"),
+            "become_user": rt.become_user,
+            "check_mode": bool(rt.check_mode),
+            "diff_mode": bool(rt.diff_mode),
+            "no_log": bool(task.get("no_log")),
+            "fallback": bool(task.get("fallback")),
+            "search_dirs": task.get("search_dirs"),
+            "name": task.get("name"),
+        }
+        if missing_archive:
+            frame["var_metadata"] = var_metadata
+            host_metadata = {}
+            frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, metadata=host_metadata)
+            frame["host_metadata"] = host_metadata
+        if action == "template" and rt._copy_transfer_check_mode is not None:
+            frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+        if lazy_play is not None and deferred:
+            frame["deferred_vars"] = deferred
+        if lazy_play:
+            frame["lazy_play_vars"] = sorted(lazy_play)
+        requested_names = lazy_play or set()
+        members = [] if defer_template else None
+        if defer_template:
+            requested_names = {name for name, kind in deferred.items() if kind in ("task", "play")}
+            if _legacy_non_native(ctx) and not ctx.get(_DEFER_LOOKUP_NAMES):
+                # Legacy scalar block aliases were sent as template source.
+                # Let the controller evaluate that source when the file uses it.
+                requested_names.difference_update(
+                    name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
+                )
+            current = ctx.get("hostvars", {}).get(rt.host)
+            if isinstance(current, _TaskHostVars):
+                requested_names.add("hostvars")
+                if modern_template and "hostvars" in frame["vars"]:
+                    inline = [name for name, binding in current.task_bindings.items()
+                              if ctx.get(name) is binding and name not in deferred
+                              and isinstance(frame["vars"].get(name), (dict, list))]
+                    if inline:
+                        frame["inline_hostvars"] = {
+                            "host": rt.host,
+                            "keys": [key for key in current.key_order
+                                     if key in current or key in current.task_bindings],
+                            "inline": inline,
+                        }
+            frame["lazy_template_vars"] = sorted(requested_names)
+            # Existing block aliases can perform lookups when Jinja binds names.
+            frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES) or (
+                modern_template and not block_template
+            ))
+        _chan_send(resp_fd, frame)
+        reply = _chan_recv()
+        while reply and reply.get("t") == "delegate_play_var":
+            name = reply.get("name")
+            member = reply.get("member")
+            fallback = None
+            if member is None and isinstance(name, str) and name in requested_names:
+                template_vars = reply.get("template_vars") if defer_template else None
+                if template_vars:
+                    for key in ("template_mtime", "template_run_date"):
+                        if template_vars.get(key) is not None:
+                            template_vars[key] = _decode_iso_datetime(template_vars[key])
+                    scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
+                fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
+                                                       preserve_scalars=missing_archive)
+            elif members is not None and type(member) is int and 0 <= member < len(members):
+                fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
+            _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()
-            while reply and reply.get("t") == "delegate_play_var":
-                name = reply.get("name")
-                member = reply.get("member")
-                fallback = None
-                if member is None and isinstance(name, str) and name in requested_names:
-                    template_vars = reply.get("template_vars") if defer_template else None
-                    if template_vars:
-                        for key in ("template_mtime", "template_run_date"):
-                            if template_vars.get(key) is not None:
-                                template_vars[key] = _decode_iso_datetime(template_vars[key])
-                        scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
-                    fallback = _resolve_delegated_play_var(name, scope, templater, members=members)
-                elif members is not None and type(member) is int and 0 <= member < len(members):
-                    fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
-                _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
-                reply = _chan_recv()
-            if not reply or reply.get("t") != "delegate_result":
-                return {"failed": True, "changed": False,
-                        "msg": "ansiroll: controller did not return a delegate result"}
-            return reply.get("result", {})
+        if not reply or reply.get("t") != "delegate_result":
+            return {"failed": True, "changed": False,
+                    "msg": "ansiroll: controller did not return a delegate result"}
+        if missing_archive and reply.get("executed_args") is not None:
+            rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
+        return reply.get("result", {})
+
+    rt.unarchive_fallback_fn = _delegate
+    if not delegate_on_target:
         rt.delegate_fn = _delegate
 
         def _controller_source(path, lookup_task_id=None):
