@@ -1207,14 +1207,13 @@ class StrategyModule(StrategyBase):
         from ansiroll.runtime import _restore_wire_scalars
 
         value = packed["value"]
-        if _core_version() < (2, 19):
+        legacy = _core_version() < (2, 19)
+        if legacy:
             from ansible.utils.unsafe_proxy import wrap_var
 
             if packed.get("scalars"):
                 value = _restore_wire_scalars(value, packed["scalars"], native_text=_controller_native_text)
-            if wrap_result:
-                value = _wrap_legacy_task_value(value)
-            else:
+            if not wrap_result:
                 for path in packed.get("unsafe_paths", ()):
                     if not path:
                         value = wrap_var(value)
@@ -1223,8 +1222,9 @@ class StrategyModule(StrategyBase):
                     for key in path[:-1]:
                         container = container[key]
                     container[path[-1]] = wrap_var(container[path[-1]])
-        return self._restore_play_fallback(value, packed["undefined"], packed.get("errors", ()),
-                                           packed.get("mapping_keys", ()), native_text=_controller_native_text)
+        value = self._restore_play_fallback(value, packed["undefined"], packed.get("errors", ()),
+                                            packed.get("mapping_keys", ()), native_text=_controller_native_text)
+        return _wrap_legacy_task_value(value) if wrap_result and legacy else value
 
     def _run_local_template(self, frame, become_pass, resolve_play_var=None, *, source_task=None):
         """Resolve and render the controller's template through the in-memory runtime."""

@@ -5054,7 +5054,7 @@ class Runtime:
                         on_unsupported=self.on_warning)
                 facts = result.get("ansible_facts")
                 if (_contains_typed_mapping_keys(facts)
-                        or _contains_wire_types(facts, (native_text,) + _WIRE_SCALAR_TYPES)):
+                        or _contains_wire_types(facts, (native_text,) + _WIRE_SCALAR_TYPES + _NO_TEMPLATE)):
                     frame["typed_facts"] = _pack_include_value(
                         facts, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                         on_unsupported=self.on_warning)
@@ -7202,10 +7202,12 @@ class Runtime:
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)
             if normalized is not _OMIT:
-                if (isinstance(normalized, (dict, list, tuple)) and type(value) is str
+                if (type(value) is str
                         and _legacy_templating()
                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
-                        and _contains_wire_types(normalized, _UnsafeText)):
+                        and ((type(normalized) is _LegacyNativeText and _looks_templated(normalized))
+                             or (isinstance(normalized, (dict, list, tuple))
+                                 and _contains_wire_types(normalized, _UnsafeText)))):
                     normalized = self._preserve_authored_native_fact(value, normalized)
                 args[_FactKeyTemplate(key) if key in explicit_templates else key] = normalized
         return _mark_unsafe(args)
@@ -7221,7 +7223,17 @@ class Runtime:
         if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
             return value
         output = parsed.body[0].nodes
-        if len(output) != 1 or not isinstance(output[0], nodes.Const) or not isinstance(output[0].value, str):
+        if len(output) != 1:
+            return value
+        expression = output[0]
+        if type(value) is _LegacyNativeText:
+            if (isinstance(expression, nodes.Filter) and expression.name == "string"
+                    and not expression.args and not expression.kwargs
+                    and expression.dyn_args is None and expression.dyn_kwargs is None
+                    and isinstance(expression.node, nodes.Const) and expression.node.value == value):
+                return _AuthoredNativeFactText(value)
+            return value
+        if not isinstance(expression, nodes.Const) or not isinstance(expression.value, str):
             return value
 
         def restore(member):
@@ -9078,9 +9090,10 @@ _SYNCHRONIZE_VARS = frozenset((
 ))
 
 
-def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths):
+def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths, on_bad_key):
     try:
-        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths)
+        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
+                                        on_bad_key)
     except _CapturedTemplateError as error:
         errors.append((path, str(error)))
     except jinja2.UndefinedError as error:
@@ -9094,7 +9107,8 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
     return None
 
 
-def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None):
+def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
+                             on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
@@ -9104,14 +9118,28 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
             wire_keys = keys
         else:
             # Index this mapping on the wire so 8080 and '8080' never collide.
+            encoded_keys = []
+            supported_keys = []
+            for key in keys:
+                try:
+                    encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
+                except (TypeError, ValueError):
+                    if on_bad_key is None:
+                        raise
+                    on_bad_key()
+                    continue
+                encoded_keys.append(encoded)
+                supported_keys.append(key)
+            keys = supported_keys
             wire_keys = [str(index) for index in range(len(keys))]
-            mapping_keys.append((path, [_wire_mapping_key(key, native_text_type) for key in keys]))
+            if keys:
+                mapping_keys.append((path, encoded_keys))
         return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
-                                                    (*path, wire_key), scalars, unsafe_paths)
+                                                    (*path, wire_key), scalars, unsafe_paths, on_bad_key)
                 for wire_key, key in zip(wire_keys, keys)}
     if isinstance(value, (list, tuple, _HostVarEntries, _RawSnapshotList)):
         return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
-                                          (*path, index), scalars, unsafe_paths)
+                                          (*path, index), scalars, unsafe_paths, on_bad_key)
                 for index in range(len(value))]
     value = _fail_on_undef(value)
     if scalars is not None:
@@ -9172,25 +9200,28 @@ def _encode_delegated_key(key):
 _WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis))
 
 
-def _wire_mapping_key(key, native_text_type):
+def _wire_mapping_key(key, native_text_type, *, encode=False):
     if isinstance(key, tuple):
-        return [_wire_mapping_key(part, native_text_type) for part in key]
+        return [_wire_mapping_key(part, native_text_type, encode=encode) for part in key]
     if isinstance(key, _FactKeyTemplate):
         return {"fact_template": str(key)}
     if native_text_type is not None and isinstance(key, native_text_type):
         unsafe = isinstance(key, _LegacyNativeUnsafeText) or getattr(key, "__UNSAFE__", False)
         return {"native_text": [str.__str__(key), unsafe]}
+    if encode and key is not None and not isinstance(key, (str, int, float)):
+        return _encode_delegated_key(key)
     return key
 
 
-def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None):
+def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                          on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
-                                     scalars=scalar_pack, unsafe_paths=unsafe_paths)
+                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -9240,15 +9271,21 @@ def _contains_wire_types(value, scalar_types):
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
                         on_unsupported=None):
+    skipped_key = False
+
+    def skip_key():
+        nonlocal skipped_key
+        skipped_key = True
+
     try:
-        return _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
-                                     native_text_type=native_text_type)
+        packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
+                                       native_text_type=native_text_type, on_bad_key=skip_key)
     except (TypeError, ValueError):
-        # A plugin can return arbitrary hashable objects. Such keys cannot
-        # cross the wire, but should not abort callbacks for an include.
-        if on_unsupported is not None:
-            on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
-        return {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+        skip_key()
+        packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+    if skipped_key and on_unsupported is not None:
+        on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
+    return packed
 
 
 def _decode_delegated_key(key, *, mapping_key=True, native_text=_legacy_native_text):

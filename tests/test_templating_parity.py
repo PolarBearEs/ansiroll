@@ -3223,6 +3223,51 @@ def test_bare_inline_authored_fact_members_stay_templatable(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_formatted_authored_fact_resolves_in_next_play(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    literal_data: !unsafe '{{ sample }}'
+  tasks:
+    - set_fact:
+        authored: "{{ '{{ sample }}' | string }}"
+        untrusted: "{{ literal_data | string }}"
+- hosts: localhost
+  gather_facts: false
+  vars:
+    sample: authored-value
+  tasks:
+    - debug: {msg: "{{ authored }}"}
+    - debug: {msg: "{{ untrusted }}"}
+""", use_strategy=True)
+    assert messages == ["authored-value", "{{ sample }}"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_censored_register_wraps_native_mapping_keys(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 11):
+        pytest.skip("Core 2.10 wraps formatted keys as ordinary unsafe text")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "{{ {(42 | string): 'fixture'} }}"}
+      register: saved
+      no_log: true
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "{{ saved.msg.keys() | list | first | type_debug }}"}
+""", use_strategy=True)
+    assert messages == ["NativeJinjaUnsafeText"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
 def test_bare_inline_native_text_retains_input_provenance(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     _assert_parity(tmp_path, """

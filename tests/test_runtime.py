@@ -30,14 +30,20 @@ def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
     rt._controller_result_transport = True
     rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
     task = {"name": "typed fact", "action": "set_fact", "register": "saved"}
-    facts = {"payload": {object(): "unsupported", "valid": "retained"}}
+    facts = {"payload": {object(): "unsupported", (1, 2): "retained"},
+             "formatted": runtime._LegacyNativeText("42")}
     result = {"ansible_facts": facts}
     rt._store_register(task, result)
     rt.emit(task, "ok", result)
 
     frame, = frames
-    assert frame["typed_facts"]["value"] == {"payload": {"valid": "retained"}}
-    assert frame["typed_register"]["value"] == {"ansible_facts": {"payload": {"valid": "retained"}}}
+    for packed, wrapped in ((frame["typed_facts"], False), (frame["typed_register"], True)):
+        restored = runtime._restore_rescue_scalars(packed)
+        restored = runtime._restore_delegated_mapping_keys(restored, packed["mapping_keys"])
+        if wrapped:
+            restored = restored["ansible_facts"]
+        assert restored["payload"] == {(1, 2): "retained"}
+        assert type(restored["formatted"]) is runtime._LegacyNativeText
     assert len(warnings) == 2
     assert all("unsupported mapping keys" in warning for warning in warnings)
 
