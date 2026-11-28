@@ -4033,7 +4033,7 @@ def test_set_fact_string_filter_on_omit(tmp_path, use_strategy):
     - set_fact:
         marker: "{{ '__omit_place_holder__ansiroll' | string }}"
         label: '<<Omit>>'
-        nested: ['{{ omit }}', '{{ omit | string }}']
+        nested: ['{{ omit }}', '{{ omit | ansible.builtin.string }}']
     - assert:
         quiet: true
         that:
