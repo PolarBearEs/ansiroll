@@ -1543,6 +1543,9 @@ def test_delegated_template_alias_uses_file_text_mode(tmp_path, monkeypatch):
     ("alias.missing | default('fallback')", "value=fallback\n"),
     ("alias.values() | first", None),
     ("alias.items() | first", None),
+    ("alias | pprint", None),
+    ("alias.values() | pprint", None),
+    ("alias.items() | pprint", None),
     ("alias.values() | default('fallback')", "value=fallback\n"),
     ("alias.items() | default('fallback')", "value=fallback\n"),
 ])
@@ -1599,6 +1602,34 @@ def test_delegated_template_does_not_write_omit_alias(tmp_path):
     assert output.read_text() == "existing\n"
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == native[1]
     assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("alias", "{'available': 'ready'}"),
+    ("alias.values() | list", "['ready']"),
+])
+def test_delegated_template_drops_nested_omit(tmp_path, expression, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      available: ready
+      omitted: "{{ omit }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="ordinary task alias deferral requires modern Ansible")

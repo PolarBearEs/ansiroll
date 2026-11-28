@@ -3729,7 +3729,16 @@ def _concat_file_output(nodes):
 def _native_file_text(value):
     if value is None:
         return ""
-    return str(_fail_on_undef(_mark_unsafe(value)))
+    return str(_finalize_file_value(_mark_unsafe(value)))
+
+
+def _finalize_file_value(value):
+    if isinstance(value, dict):
+        return {_fail_on_undef(key): _finalize_file_value(member) for key, member in value.items()
+                if not isinstance(member, _Omit)}
+    if isinstance(value, (list, tuple)):
+        return [_finalize_file_value(member) for member in value if not isinstance(member, _Omit)]
+    return _fail_on_undef(value)
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -3923,6 +3932,9 @@ class _Templater:
         if _core_at_least(2, 19):
             self.env.filters["string"] = _string_filter
             self.env.filters["ansible.builtin.string"] = _string_filter
+            pprint_filter = self.env.filters["pprint"]
+            self.env.filters["pprint"] = _wrap_filter(
+                lambda value: pprint_filter(_fail_on_undef(_mark_unsafe(_concretize(value)))))
         tests = _PluginDict("test", self._plugin_errors["test"])
         tests.update(self.env.tests)
         self.env.tests = tests
