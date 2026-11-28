@@ -104,12 +104,12 @@ class _DelegatedMemberError(StrictUndefined):
         self._fail_with_undefined_error()
 
 
-def _wrap_legacy_rescue_value(value):
+def _wrap_legacy_rescue_value(value, *, native_text_type=None):
     from ansible.utils.unsafe_proxy import wrap_var
 
     def wrap(member):
         # Legacy wrap_var rebuilds ranges from a generator, which range does not accept.
-        if isinstance(member, range):
+        if isinstance(member, range) or (native_text_type is not None and isinstance(member, native_text_type)):
             return member
         if isinstance(member, Mapping):
             return {wrap(key): wrap(item) for key, item in member.items()}
@@ -717,12 +717,16 @@ class StrategyModule(StrategyBase):
             last_frame = now
         return host_failed
 
-    def _restore_rescue_value(self, packed):
-        from ansiroll.runtime import _restore_rescue_scalars
+    def _restore_rescue_value(self, packed, *, preserve_native_text=False):
+        from ansiroll.runtime import _restore_wire_scalars
 
-        value = _restore_rescue_scalars(packed)
+        scalars = packed.get("scalars", ())
+        value = _restore_wire_scalars(packed["value"], scalars, native_text=_controller_native_text)
         if _UnifiedTaskResult is None:
-            value = _wrap_legacy_rescue_value(value)
+            native_text_type = (_native_jinja_text_type()
+                                if preserve_native_text and any("native_text" in scalar for _, scalar in scalars)
+                                else None)
+            value = _wrap_legacy_rescue_value(value, native_text_type=native_text_type)
         return self._restore_play_fallback(
             value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()))
 
@@ -748,7 +752,7 @@ class StrategyModule(StrategyBase):
         # Apply accepted writes in item order. A public item must not stop a
         # later censored item updating a fact that was private before the loop.
         for packed, no_log, cacheable in writes:
-            facts = self._restore_rescue_value(packed)
+            facts = self._restore_rescue_value(packed, preserve_native_text=True)
             if no_log:
                 accepted = {name: value for name, value in facts.items() if name in previously_private}
                 if accepted:
@@ -1100,11 +1104,14 @@ class StrategyModule(StrategyBase):
 
     def _restore_private_result(self, packed, *, wrap_result=False):
         from ansiroll.loader import _core_version
+        from ansiroll.runtime import _restore_wire_scalars
 
         value = packed["value"]
         if _core_version() < (2, 19):
             from ansible.utils.unsafe_proxy import wrap_var
 
+            if packed.get("scalars"):
+                value = _restore_wire_scalars(value, packed["scalars"], native_text=_controller_native_text)
             if wrap_result:
                 value = wrap_var(value)
             else:
@@ -1531,18 +1538,28 @@ class StrategyModule(StrategyBase):
     def _var_header(self, host, hv, become_pass=None):
         """Inject this host's vars (extra-vars, inventory, group_vars) plus the
         resolved become password into the streamed run (stdin only -- never on disk)."""
+        from ansiroll.loader import _core_version
         from ansiroll.runtime import _pack_include_value
 
         mapping_keys = {"host": [], "extra": [], "overrides": []}
-        blob = _json_blob(hv, mapping_keys["host"])
-        extra_blob = _json_blob(_extra_vars(self._variable_manager), mapping_keys["extra"])
+        scalars = {}
+        native_text_type = (_native_jinja_text_type()
+                            if getattr(C, "DEFAULT_JINJA2_NATIVE", False) and _core_version() < (2, 19)
+                            else None)
+
+        def snapshot(values, scope):
+            return _json_blob(values, mapping_keys[scope],
+                              scalars=scalars.setdefault(scope, []) if native_text_type else None)
+
+        blob = snapshot(hv, "host")
+        extra_blob = snapshot(_extra_vars(self._variable_manager), "extra")
         nonpersistent = getattr(
             self._variable_manager, "_nonpersistent_fact_cache", {}
         ).get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
-        override_blob = _json_blob(
-            {key: value for key, value in nonpersistent.items() if key not in rescue}, mapping_keys["overrides"])
-        rescue_blob = json.dumps(_pack_include_value(rescue, preserve_scalars=True)) if rescue else "null"
+        override_blob = snapshot({key: value for key, value in nonpersistent.items() if key not in rescue}, "overrides")
+        rescue_blob = (json.dumps(_pack_include_value(
+            rescue, preserve_scalars=True, native_text_type=native_text_type)) if rescue else "null")
         return (
             "_INJECTED_HOST = %r\n"
             "_INJECTED_VARS = __import__('json').loads(%r)\n"
@@ -1550,8 +1567,10 @@ class StrategyModule(StrategyBase):
             "_INJECTED_HOST_VAR_OVERRIDES = __import__('json').loads(%r)\n"
             "_INJECTED_RESCUE_FACTS = __import__('json').loads(%r)\n"
             "_INJECTED_VAR_MAPPING_KEYS = __import__('json').loads(%r)\n"
+            "_INJECTED_VAR_SCALARS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
-            % (host.name, blob, extra_blob, override_blob, rescue_blob, json.dumps(mapping_keys), become_pass)
+            % (host.name, blob, extra_blob, override_blob, rescue_blob,
+               json.dumps(mapping_keys), json.dumps(scalars), become_pass)
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -1734,7 +1753,9 @@ class StrategyModule(StrategyBase):
                                                      wrap_result=action not in ("set_fact", "include_vars"))
             registered_result = state
             if registers and not frame.get("is_item"):
-                if action in ("include_tasks", "include_role") and "include_register" in frame:
+                if "typed_register" in frame:
+                    registered_result = self._restore_private_result(frame["typed_register"])
+                elif action in ("include_tasks", "include_role") and "include_register" in frame:
                     registered_result = self._restore_private_result(frame["include_register"])
                 if action == "synchronize":
                     from ansiroll.runtime import _without_delegated_metadata
@@ -1746,7 +1767,8 @@ class StrategyModule(StrategyBase):
                 self._variable_manager.set_nonpersistent_facts(
                     host.name, {reg: dict(registered_result) for reg in registers}
                 )
-            facts = state.get("ansible_facts")
+            facts = (self._restore_private_result(frame["typed_facts"]) if "typed_facts" in frame
+                     else state.get("ansible_facts"))
             if (action == "set_fact" and isinstance(facts, dict)
                     and ("private_result" in frame or frame.get("is_item"))):
                 # Commit rescue-name writes in item order after the task,
@@ -2297,9 +2319,24 @@ def _extra_vars(variable_manager):
     return {}
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=()):
+def _native_jinja_text_type():
+    try:
+        from ansible.utils.native_jinja import NativeJinjaText
+    except ImportError:  # Ansible 2.10
+        from ansible.template.native_helpers import NativeJinjaText
+    return NativeJinjaText
+
+
+def _controller_native_text(text, unsafe):
+    from ansible.utils.unsafe_proxy import wrap_var
+
+    value = _native_jinja_text_type()(text)
+    return wrap_var(value) if unsafe else value
+
+
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None):
     from ansiroll.loader import _tag_untrusted
-    from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
+    from ansiroll.runtime import _contains_legacy_native_text, _contains_typed_mapping_keys, _pack_delegated_value
 
     # hostvars/vars are live controller objects that stringify uselessly; the
     # agent synthesizes ``vars``. Materialize hostvars without their recursive
@@ -2313,21 +2350,28 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
             values["hostvars"] = snapshot
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
+    native_text_type = _native_jinja_text_type() if scalars is not None else None
     try:
-        tagged = _tag_untrusted(values, template_syntax_only=True)
-        if mapping_keys is None or not _contains_typed_mapping_keys(tagged):
+        tagged = _tag_untrusted(values, template_syntax_only=True, native_text_type=native_text_type)
+        if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
+                and (native_text_type is None or not _contains_legacy_native_text(tagged, native_text_type))):
             return json.dumps(tagged, default=str)
     except Exception:
         pass
     safe = {}
     for k, v in (values or {}).items():
         try:
-            v = _tag_untrusted(v, template_syntax_only=True)
-            if mapping_keys is not None and _contains_typed_mapping_keys(v):
-                packed = _pack_delegated_value(v)
-                if packed["undefined"] or packed.get("errors") or not packed.get("mapping_keys"):
-                    raise ValueError("mapping keys could not be serialized")
-                mapping_keys.extend(([k, *path], keys) for path, keys in packed["mapping_keys"])
+            v = _tag_untrusted(v, template_syntax_only=True, native_text_type=native_text_type)
+            typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
+            typed_text = native_text_type is not None and _contains_legacy_native_text(v, native_text_type)
+            if typed_keys or typed_text:
+                packed = _pack_delegated_value(v, native_text_type=native_text_type if typed_text else None)
+                if packed["undefined"] or packed.get("errors"):
+                    raise ValueError("typed values could not be serialized")
+                if typed_keys:
+                    mapping_keys.extend(([k, *path], keys) for path, keys in packed["mapping_keys"])
+                if typed_text:
+                    scalars.extend(([k, *path], scalar) for path, scalar in packed["scalars"])
                 v = packed["value"]
             else:
                 json.dumps(v, default=str)

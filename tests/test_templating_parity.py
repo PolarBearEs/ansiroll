@@ -2828,6 +2828,229 @@ def test_legacy_boolean_strings_in_inline_conditions(tmp_path, use_strategy):
     assert recap == ("1", "0", "0", "0", "1", "0", "0")
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_bare_inline_string_finalization(tmp_path, monkeypatch, native, use_strategy):
+    if MODERN_TEMPLATING and not native:
+        pytest.skip("modern Core always uses native types")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    legacy_native = native and not MODERN_TEMPLATING
+    # The authored-newline cases exercise legacy native conversion. General
+    # inline whitespace handling has its own coverage.
+    source_newline = r"\n" if legacy_native else ""
+    messages, _ = _assert_parity(tmp_path, r"""
+- hosts: localhost
+  gather_facts: false
+  vars:
+    numeric_text: '42'
+  tasks:
+    - set_fact:
+        plain: "{{ '42' }}"
+        from_var: "{{ numeric_text }}"
+        number_with_newline: "{{ '42' }}NEWLINE"
+        explicit: "{{ (42 | string) if true else '0' }}"
+        explicit_with_newline: "{{ 42 | string }}NEWLINE"
+        filtered_again: "{{ 42 | string | trim }}"
+        encoded: "{{ 42 | to_json }}"
+        plain_text: "{{ 'ordinary text' }}NEWLINE"
+        leading_space: "{{ ' 42' }}"
+        tuple_text: "{{ '(1, 2)' }}"
+        quoted: >-
+          {{ "'a' 'b'" }}
+
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        alias: "{{ explicit }}"
+    - debug:
+        msg: "{{ [plain, from_var, number_with_newline, explicit, explicit_with_newline, filtered_again,
+                  encoded, plain_text, leading_space, tuple_text, quoted, alias] | to_json }}"
+""".replace("NEWLINE", source_newline), use_strategy=use_strategy)
+    number = 42 if legacy_native else "42"
+    newline = "\n" if legacy_native else ""
+    quoted = "'a' 'b'"
+    if legacy_native:
+        quoted = "'ab'" if Version(__version__) >= Version("2.14.1") else "ab"
+    assert [json.loads(message) for message in messages] == [[
+        number, number, number, "42", "42" + newline, number,
+        "42", "ordinary text" + newline, " 42", [1, 2] if legacy_native else "(1, 2)", quoted, "42",
+    ]]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_bare_inline_string_markers_survive_registration(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, r"""
+- hosts: localhost
+  gather_facts: false
+  vars:
+    unsafe_number: !unsafe '42'
+    unsafe_padded: !unsafe ' 42 '
+    formatted_list: ["{{ 42 | string }}"]
+  tasks:
+    - debug:
+        msg: "{{ formatted_list }}"
+      register: rendered
+    - set_fact:
+        same_play: "{{ rendered.msg[0] }}"
+        unsafe_formatted: "{{ unsafe_number | string }}"
+        formatted_fact: "{{ 42 | string }}"
+        unsafe_stored: "{{ unsafe_padded | string }}"
+        converted_in_one_pass: "{{ unsafe_padded | string | trim }}"
+      register: facts
+    - set_fact:
+        unsafe_kind: "{{ unsafe_formatted | type_debug }}"
+        fact_kind: "{{ facts.ansible_facts.formatted_fact | type_debug }}"
+        published_kind: "{{ formatted_fact | type_debug }}"
+        unsafe_lines: "{{ unsafe_number | string }}\n"
+
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        next_play: "{{ rendered.msg[0] }}"
+        unsafe_alias: "{{ unsafe_formatted }}"
+        fact_alias: "{{ facts.ansible_facts.formatted_fact }}"
+        unsafe_line_alias: "{{ unsafe_lines }}"
+        trimmed: "{{ unsafe_stored | trim }}"
+        sliced: "{{ unsafe_stored[1:-1] }}"
+        replaced: "{{ unsafe_stored | replace(' ', '') }}"
+    - debug:
+        msg: "{{ [same_play, next_play, unsafe_kind, unsafe_alias,
+                  fact_kind, published_kind, fact_alias, unsafe_line_alias,
+                  trimmed, sliced, replaced, converted_in_one_pass] | to_json }}"
+""", use_strategy=use_strategy)
+    version = Version(__version__)
+    registered_value = 42 if version < Version("2.11") else "42"
+    formatted_type = "AnsibleUnsafeText" if isinstance(registered_value, int) else "NativeJinjaUnsafeText"
+    clean_fact_type = "NativeJinjaText" if version >= Version("2.12") else formatted_type
+    retains_unsafe_type = version >= Version({14: "2.14.12", 15: "2.15.7", 16: "2.16.1"}.get(version.minor, "2.17"))
+    transformed = "42" if retains_unsafe_type else 42
+    assert json.loads(messages[-1]) == [
+        registered_value, registered_value, formatted_type, registered_value,
+        clean_fact_type, clean_fact_type, registered_value, "42\n" if retains_unsafe_type else 42,
+        transformed, transformed, transformed, 42,
+    ]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_string_marker_survives_censored_rescue_fact(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - block:
+        - fail:
+            msg: expected
+      rescue:
+        - set_fact:
+            ansible_failed_result: "{{ 42 | string }}"
+          no_log: true
+
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        alias: "{{ ansible_failed_result }}"
+    - debug:
+        msg: "{{ [alias, alias | type_debug] | to_json }}"
+""", use_strategy=True)
+    assert [json.loads(message) for message in messages] == [["42", "NativeJinjaText"]]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_bare_inline_string_marker_survives_include_registration(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: included.yml
+      loop: "{{ [42 | string] }}"
+      register: included
+
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        alias: "{{ included.results[0].item }}"
+    - debug:
+        msg: "{{ [alias, alias | type_debug] | to_json }}"
+""", {"included.yml": "- debug: {msg: included}\n"}, use_strategy=use_strategy)
+    assert json.loads(messages[-1]) == ["42", "NativeJinjaText"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_configured_string_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIBLE_STRING_TYPE_FILTERS", "to_json,lower")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        protected: "{{ '42' | lower }}"
+        converted: "{{ 42 | string }}"
+    - debug:
+        msg: "{{ [protected, converted] | to_json }}"
+""")
+    assert [json.loads(message) for message in messages] == [["42", 42]]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_frozen_string_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    formatted: "{{ 42 | string }}"
+  tasks:
+    - set_fact:
+        alias: "{{ formatted }}"
+    - debug:
+        msg: "{{ alias | to_json }}"
+""")
+    expected = _ansible(path, tmp_path)
+    source, _ = compile_playbook(str(path), freeze_vars=["formatted"])
+    script = tmp_path / "frozen.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env=_env(),
+        capture_output=True, text=True, timeout=120,
+    )
+    assert _summary(proc.stdout, proc.stderr) == expected
+    assert expected[0] == ['"42"']
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_bare_inline_range_finalization(tmp_path, monkeypatch, native, use_strategy):
+    if MODERN_TEMPLATING and not native:
+        pytest.skip("modern Core always uses native types")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ item | to_json }}"
+      loop: "{{ range(1, 5, 2) }}"
+      ignore_errors: true
+    - debug:
+        msg: "{{ item | to_json }}"
+      loop: "{{ range(2) | list }}"
+    - debug:
+        msg: "{{ range(2) | type_debug }}"
+""", use_strategy=use_strategy)
+    assert messages == (["0", "1", "range"] if MODERN_TEMPLATING else ["1", "3", "0", "1", "range"])
+    assert recap[-1] == ("1" if MODERN_TEMPLATING else "0")
+
+
 def test_lazy_container_operations_resolve_nested_values_once(tmp_path):
     msgs, _ = _assert_parity(tmp_path, """
 - hosts: localhost

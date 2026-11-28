@@ -29,6 +29,7 @@ import time
 import hashlib
 import re
 import shlex
+from collections import ChainMap
 from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
@@ -244,6 +245,68 @@ class _UntrustedConditionValue(str):
 
 class _TrustedAsTemplateValue(str):
     """A string produced by set_fact and trusted for later templating."""
+
+
+class _LegacyNativeText(str):
+    """Legacy Core string filter output protected from native conversion."""
+
+
+class _LegacyNativeUnsafeText(_LegacyNativeText, _UntrustedConditionValue):
+    """String filter output retaining legacy unsafe provenance."""
+
+
+class _TypePreservingLegacyNativeUnsafeText(_LegacyNativeUnsafeText):
+    """Finalized unsafe output whose string operations retain the marker."""
+
+    def __str__(self):
+        return self
+
+    def __iter__(self):
+        return (type(self)(character) for character in str.__iter__(self))
+
+    def __reversed__(self):
+        return self[::-1]
+
+    def __radd__(self, other):
+        if not isinstance(other, str):
+            return NotImplemented
+        return type(self)(str.__add__(other, self))
+
+    def __rmod__(self, other):
+        if not isinstance(other, str):
+            return NotImplemented
+        return type(self)(str.__mod__(other, self))
+
+
+def _preserve_legacy_unsafe_string_type(method):
+    @wraps(method)
+    def call(value, *args, **kwargs):
+        result = method(value, *args, **kwargs)
+        if isinstance(result, str):
+            return type(value)(result)
+        if isinstance(result, (list, tuple)):
+            return type(result)(type(value)(part) for part in result)
+        return result
+    return call
+
+
+for _legacy_string_method in (
+        "__add__", "__format__", "__getitem__", "__mod__", "__mul__", "__repr__", "__rmul__",
+        "capitalize", "casefold", "center", "expandtabs", "format", "format_map", "join", "ljust",
+        "lower", "lstrip", "partition", "removeprefix", "removesuffix", "replace", "rjust", "rpartition",
+        "rsplit", "rstrip", "split", "splitlines", "strip", "swapcase", "title", "translate", "upper", "zfill",
+):
+    if hasattr(str, _legacy_string_method):
+        setattr(_TypePreservingLegacyNativeUnsafeText, _legacy_string_method,
+                _preserve_legacy_unsafe_string_type(getattr(str, _legacy_string_method)))
+
+
+def _legacy_native_text(value, unsafe=False):
+    if not unsafe:
+        return _LegacyNativeText(value)
+    if _legacy_unsafe_preserves_type():
+        return _TypePreservingLegacyNativeUnsafeText(value)
+    return (_LegacyNativeUnsafeText if _core_at_least(2, 11) else _UntrustedConditionValue)(value)
 
 
 class _UnsafeText(str):
@@ -912,7 +975,8 @@ def _mark_unsafe_key(key, **options):
 
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
-                 preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False):
+                 preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False,
+                 preserve_native_text=False):
     """Deep-copy `value`, marking template-looking strings as never-templated."""
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
         return value
@@ -922,6 +986,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         return value
     if reject_vault and isinstance(value, dict) and dict.keys(value) == {"__ansiroll_vault__"}:
         raise ValueError("The variable contains an undecryptable variable")
+    if isinstance(value, _LegacyNativeText):
+        return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
             return _UntrustedConditionValue(value)
@@ -947,19 +1013,20 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
                 items = dict.items(value)
             for key, item in items:
                 marked_key = _mark_unsafe_key(
-                    key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views, reject_vault=reject_vault)
+                    key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views,
+                    reject_vault=reject_vault, preserve_native_text=preserve_native_text)
                 out[marked_key] = _mark_unsafe(item, _seen, preserve_included_vars, condition_text, preserve_views,
-                                               preserve_lookup_hostvars, reject_vault)
+                                               preserve_lookup_hostvars, reject_vault, preserve_native_text)
             return out
         if isinstance(value, (list, _HostVarEntries, _RawSnapshotList)):
             out = []
             _seen[id(value)] = (value, out)
             items = iter(value) if isinstance(value, (_LazyTplList, _HostVarEntries, _RawSnapshotList)) else list.__iter__(value)
             out.extend(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                    preserve_lookup_hostvars, reject_vault) for v in items)
+                                    preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in items)
             return out
         return tuple(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                  preserve_lookup_hostvars, reject_vault) for v in value)
+                                  preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in value)
     return value
 
 
@@ -968,7 +1035,9 @@ def _registered_result(task, result, current=True):
     if action == "synchronize":
         result = _without_delegated_metadata(result)
     return _RegisteredResult(
-        _mark_unsafe(result, preserve_included_vars=action == "include_vars", condition_text=True), current)
+        _mark_unsafe(result, preserve_included_vars=action == "include_vars", condition_text=True,
+                     preserve_native_text=action in ("set_fact", "include_vars", "include_tasks", "include_role")),
+        current)
 
 
 def _without_delegated_metadata(result):
@@ -982,6 +1051,8 @@ def _without_delegated_metadata(result):
 def _decode_frozen_value(value):
     """Decode a value from the compiler's frozen-vars section."""
     if isinstance(value, dict):
+        if "native_text" in value:
+            return _legacy_native_text(*value["native_text"])
         if "mapping" in value:
             return {_decode_frozen_value(k): _decode_frozen_value(v)
                     for k, v in value["mapping"]}
@@ -997,7 +1068,9 @@ def _decode_frozen_value(value):
 
 
 def _trust_set_fact_value(value):
-    if isinstance(value, (_FactKeyTemplate,) + _NO_TEMPLATE):
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return _legacy_native_text(value, unsafe=True)
+    if isinstance(value, (_FactKeyTemplate, _LegacyNativeText) + _NO_TEMPLATE):
         return value
     if isinstance(value, str):
         return _TrustedAsTemplateValue(value)
@@ -3046,6 +3119,10 @@ def _type_name(value):
                            (_DeferredVarItems, "ItemsView"), (_DeferredVarValues, "ValuesView")):
         if isinstance(value, internal):
             return name
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return "NativeJinjaUnsafeText"
+    if isinstance(value, _LegacyNativeText):
+        return "NativeJinjaText"
     if type(value) in (_FactKeyTemplate, _UnsafeText, _UnsafeTemplate, _UntrustedConditionValue,
                        _TrustedAsTemplateValue):
         return "str"
@@ -3053,7 +3130,8 @@ def _type_name(value):
 
 
 def _type_debug(value):
-    if (isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
+    if (not isinstance(value, _LegacyNativeUnsafeText)
+            and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
         return "AnsibleUnsafeText"
     return _type_name(value)
@@ -3066,6 +3144,44 @@ def _concretize(value):
     if isinstance(value, (types.GeneratorType, map, filter)) or type(value) in (
             ItemsView, ValuesView, _DeferredVarItems, _DeferredVarValues, _HostVarEntries):
         return list(value)
+    return value
+
+
+def _legacy_unsafe_preserves_type():
+    # These releases made unsafe text retain its type across string operations.
+    return (_core_at_least(2, 16, 1)
+            or (_core_at_least(2, 15, 7) and not _core_at_least(2, 16))
+            or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
+
+
+def _finalize_legacy_native_text(value, source):
+    import ast
+
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
+    if not isinstance(value, _LegacyNativeText):
+        try:
+            parsed = ast.literal_eval(ast.parse(value, mode="eval"))
+        except (ValueError, SyntaxError, MemoryError):
+            pass
+        else:
+            if not isinstance(parsed, str):
+                return _mark_unsafe(parsed, condition_text=isinstance(value, _UntrustedConditionValue))
+            # Starting with Core 2.14.1, native concatenation restores quotes
+            # when a Python literal evaluates to text.
+            if _core_at_least(2, 14, 1):
+                parsed = value[0] + parsed + value[0]
+            value = type(value)(parsed)
+    missing = (len(source) - len(source.rstrip("\n"))) - (len(value) - len(value.rstrip("\n")))
+    if missing > 0:
+        padded = value + "\n" * missing
+        if isinstance(value, _LegacyNativeUnsafeText):
+            if _legacy_unsafe_preserves_type():
+                return _TypePreservingLegacyNativeUnsafeText(padded)
+            return _UntrustedConditionValue(padded)
+        return type(value)(padded) if isinstance(value, _NO_TEMPLATE) else padded
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return _legacy_native_text(value, unsafe=True)
     return value
 
 
@@ -3563,6 +3679,31 @@ class _PluginDict(dict):
         return dict.__getitem__(self, name)
 
 
+_LEGACY_STRING_FILTERS = ("string", "to_json", "to_nice_json", "to_yaml", "to_nice_yaml", "ppretty", "json")
+
+
+class _LegacyNativeFilters(ChainMap):
+    def __init__(self, filters, string_filters):
+        super().__init__(filters)
+        self._string_filters = string_filters
+
+    def __getitem__(self, name):
+        fn = self.maps[0][name]
+        if name not in self._string_filters:
+            return fn
+
+        @wraps(fn)
+        def preserve_text(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            if isinstance(result, _Omit) or _is_undef(result):
+                return result
+            unsafe = isinstance(result, _NO_TEMPLATE) or any(
+                isinstance(arg, _NO_TEMPLATE) for arg in (*args, *kwargs.values()))
+            return (_LegacyNativeUnsafeText if unsafe else _LegacyNativeText)(result)
+
+        return preserve_text
+
+
 def _captured_jinja_error(error, syntax=False):
     """Return an Ansible-shaped lazy error for a Jinja compile/render failure."""
     message = str(error)
@@ -3609,6 +3750,7 @@ class _Templater:
 
     def __init__(self):
         self._expr_cache = {}
+        self._legacy_native_expression_environments = {}
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
@@ -3896,7 +4038,7 @@ class _Templater:
         return ctx
 
     def render_string(self, text, ctx, _depth=0, strict=False, *, file_newline=None, file_options=(), file_header=False):
-        if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE):
+        if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
             templated = _looks_templated(text) or (ctx.get(_CHECK_MODE_TEMPLATE) is not None and "{#" in text)
@@ -3944,7 +4086,7 @@ class _Templater:
             # A nested render (a lazily templated variable, a lookup term)
             # must not leave its context behind for the outer template.
             self._current_ctx = previous
-        if isinstance(result, _UntrustedConditionValue):
+        if isinstance(result, (_UntrustedConditionValue, _LegacyNativeText)):
             return result
         if isinstance(result, str):
             # Rendered output is data: like Ansible, it is never templated
@@ -4190,13 +4332,31 @@ class _Templater:
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
+        legacy_bare = native_bare = False
         if expr is not None:
-            expr_key = (expr, *template_options)
+            legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
+            if legacy_bare and text != stripped:
+                tokens = list(env.lex(text))
+                # Core's lexer drops one final newline before concatenation.
+                if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
+                    tokens.pop()
+                legacy_bare = all(kind != "data" for _, kind, _ in tokens)
+            config = ctx.get("__ansiroll_controller_config") or {}
+            native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
             try:
                 if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
                     sequence = self._conditional_list(text.strip(), env, ctx, strict)
                     if sequence is not _NO_CONDITIONAL_LIST:
                         return sequence
+                if native_bare:
+                    string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+                    key = (env, string_filters)
+                    if key not in self._legacy_native_expression_environments:
+                        native_env = env.overlay()
+                        native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
+                        self._legacy_native_expression_environments[key] = native_env
+                    env = self._legacy_native_expression_environments[key]
+                expr_key = (expr, env, *template_options)
                 compiled = self._expr_cache.get(expr_key)
                 if compiled is None:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
@@ -4229,6 +4389,10 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if legacy_bare and isinstance(result, range):
+                result = list(result)
+            if native_bare:
+                result = _finalize_legacy_native_text(result, text)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -4787,20 +4951,25 @@ class Runtime:
                 item = "(censored due to no_log)"
                 emitted_result["_ansible_item_label"] = item
             if send_register:
-                include_register = _pack_include_value(result, preserve_unsafe=True)
+                include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
             if getattr(self, "_controller_result_transport", False) and not include:
                 if node.get("register") and not is_item:
-                    private_result = _pack_include_value(result, preserve_unsafe=True)
+                    private_result = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
                 elif isinstance(result.get("ansible_facts"), dict):
                     state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                    private_result = _pack_include_value(state, preserve_unsafe=True)
+                    private_result = _pack_include_value(state, preserve_unsafe=True, native_text_type=_LegacyNativeText)
         elif include and _contains_typed_mapping_keys((result, item)):
             # Leave presentation JSON-safe and keep the original keys for register.
-            packed = _pack_include_value(result, preserve_unsafe=bool(send_register))
+            packed = _pack_include_value(result, preserve_unsafe=bool(send_register),
+                                         native_text_type=_LegacyNativeText if send_register else None)
             emitted_result = packed["value"]
             item = _pack_include_value(item)["value"] if item is not None else None
             if send_register:
                 include_register = packed
+        if (send_register and include_register is None
+                and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                and _legacy_templating() and _contains_legacy_native_text(result)):
+            include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -4831,6 +5000,19 @@ class Runtime:
                 frame["include_register"] = include_register
             if private_result is not None:
                 frame["private_result"] = private_result
+            elif (not no_log and not include and getattr(self, "_controller_result_transport", False)
+                  and (node.get("register") and not is_item or "ansible_facts" in result)
+                  and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                  and _legacy_templating()):
+                # Read the stored register to avoid resolving a rendered
+                # container again just to recover its text markers.
+                registered = self.vars.get(node.get("register")) if not is_item else None
+                if isinstance(registered, _RegisteredResult) and _contains_legacy_native_text(registered):
+                    frame["typed_register"] = _pack_include_value(
+                        registered, preserve_unsafe=True, native_text_type=_LegacyNativeText)
+                facts = result.get("ansible_facts")
+                if _contains_legacy_native_text(facts):
+                    frame["typed_facts"] = _pack_include_value(facts, preserve_unsafe=True, native_text_type=_LegacyNativeText)
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]
@@ -6901,6 +7083,10 @@ class Runtime:
             if is_reserved or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
                 return {"failed": True, "changed": False, "msg": "Invalid variable name '%s'" % key}
             facts[_trust_set_fact_value(key)] = _trust_set_fact_value(value)
+        if task.get("register") and not _core_at_least(2, 12) and _contains_legacy_native_text(facts):
+            # Core 2.10 and 2.11 wrap a registered set_fact result before
+            # publishing both the register and the fact values.
+            facts = _mark_unsafe(facts, condition_text=True)
         return {"changed": False, "ansible_facts": facts, "_ansible_facts_cacheable": cacheable}
 
     def _set_fact_args(self, task, ctx):
@@ -8840,9 +9026,16 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
                                           (*path, index), scalars, unsafe_paths)
                 for index in range(len(value))]
     value = _fail_on_undef(value)
-    if scalars is not None and isinstance(value, (_dt.date, bytes, range)):
-        scalars.append((path, _encode_delegated_key(value)))
-        return None
+    if scalars is not None:
+        paths, scalar_types, native_text_type = scalars
+        if native_text_type is not None and isinstance(value, native_text_type):
+            unsafe = isinstance(value, _LegacyNativeUnsafeText) or getattr(value, "__UNSAFE__", False)
+            text = str.__str__(value)
+            paths.append((path, {"native_text": [text, unsafe]}))
+            return text
+        if isinstance(value, scalar_types):
+            paths.append((path, _encode_delegated_key(value)))
+            return None
     if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value):
         unsafe_paths.append(path)
     return value
@@ -8885,11 +9078,14 @@ def _encode_delegated_key(key):
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
-def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False):
+def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None):
     undefined, errors, mapping_keys = [], [], []
-    scalars = [] if preserve_scalars else None
+    scalar_types = (_dt.date, bytes, range) if preserve_scalars else ()
+    scalars = []
     unsafe_paths = [] if preserve_unsafe else None
-    value = _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=scalars, unsafe_paths=unsafe_paths)
+    scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
+    value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
+                                     scalars=scalar_pack, unsafe_paths=unsafe_paths)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -8918,9 +9114,28 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False):
+def _contains_legacy_native_text(value, text_type=_LegacyNativeText):
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if isinstance(member, text_type):
+            return True
+        if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
+            seen.add(id(member))
+            if isinstance(member, dict):
+                pending.extend(dict.values(member))
+            elif isinstance(member, list):
+                pending.extend(list.__iter__(member))
+            else:
+                pending.extend(member)
+    return False
+
+
+def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None):
     try:
-        return _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe)
+        return _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
+                                     native_text_type=native_text_type)
     except (TypeError, ValueError):
         # A plugin can return arbitrary hashable objects. Such keys cannot
         # cross the wire, but should not abort callbacks for an include.
@@ -9006,10 +9221,18 @@ def _replace_delegated_values(value, replacements):
     return value
 
 
-def _restore_rescue_scalars(packed):
+def _restore_wire_scalars(value, scalars, *, native_text=_legacy_native_text):
+    def decode(scalar):
+        if "native_text" in scalar:
+            return native_text(*scalar["native_text"])
+        return _decode_delegated_key(scalar, mapping_key=False)
+
     return _replace_delegated_values(
-        packed["value"], ((path, _decode_delegated_key(scalar, mapping_key=False))
-                          for path, scalar in packed.get("scalars", ())))
+        value, ((path, decode(scalar)) for path, scalar in scalars))
+
+
+def _restore_rescue_scalars(packed):
+    return _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys):
@@ -9118,7 +9341,13 @@ def agent_main():
     host_vars.update(g.get("_BAKED_GROUP_VARS") or {})
     injected_vars = g.get("_INJECTED_VARS") or {}
     host_var_overrides = g.get("_INJECTED_HOST_VAR_OVERRIDES") or {}
+    extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     mapping_keys = g.get("_INJECTED_VAR_MAPPING_KEYS") or {}
+    var_scalars = g.get("_INJECTED_VAR_SCALARS")
+    if var_scalars:
+        _restore_wire_scalars(injected_vars, var_scalars.get("host", ()))
+        _restore_wire_scalars(host_var_overrides, var_scalars.get("overrides", ()))
+        _restore_wire_scalars(extra_vars, var_scalars.get("extra", ()))
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
     host_vars.update(injected_vars)
@@ -9131,7 +9360,6 @@ def agent_main():
         restored = _replace_delegated_values(restored, replacements)
         _restore_delegated_mapping_keys(restored, rescue.get("mapping_keys", ()))
         host_var_overrides.update(_mark_unsafe(restored))
-    extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
     specialized_vars.update(g.get("_FROZEN_VARS") or {})
@@ -9183,12 +9411,13 @@ def agent_main():
         "t": "rescue",
         "task": task.get("runtime_id") or task.get("uuid"),
         "name": task.get("name"),
-        "result": _pack_include_value(result, preserve_scalars=True),
-        "args": _pack_include_value(args, preserve_scalars=True) if args is not None else None,
+        "result": _pack_include_value(result, preserve_scalars=True, native_text_type=_LegacyNativeText),
+        "args": (_pack_include_value(args, preserve_scalars=True, native_text_type=_LegacyNativeText)
+                 if args is not None else None),
     })
     rt.on_rescue_overrides = lambda writes: _chan_send(resp_fd, {
         "t": "rescue_overrides",
-        "writes": [(_pack_include_value(facts, preserve_scalars=True), no_log, cacheable)
+        "writes": [(_pack_include_value(facts, preserve_scalars=True, native_text_type=_LegacyNativeText), no_log, cacheable)
                    for facts, no_log, cacheable in writes],
     })
     rt.on_warning = lambda message: _chan_send(resp_fd, {"t": "warning", "message": message})

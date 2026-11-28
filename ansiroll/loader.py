@@ -960,6 +960,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     config_names = _controller_config_names(lookup_sources)
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
+    if core_version < (2, 19):
+        config_names.add("STRING_TYPE_FILTERS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
@@ -1605,7 +1607,7 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False):
+def _tag_untrusted(value, template_syntax_only=False, *, native_text_type=None):
     """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
     from .runtime import _FactKeyTemplate
 
@@ -1619,6 +1621,8 @@ def _tag_untrusted(value, template_syntax_only=False):
             return not TrustedAsTemplate.is_tagged_on(v)
 
     def walk(v):
+        if native_text_type is not None and isinstance(v, native_text_type):
+            return v
         if isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v:
                 return {"__ansiroll_unsafe__": str(v)}

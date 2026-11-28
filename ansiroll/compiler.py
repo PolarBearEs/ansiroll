@@ -215,8 +215,10 @@ def _contains_undefined(value):
 
 def _encode_rendered(value):
     """Wire form of a rendered value, including literal string provenance."""
-    from .runtime import _UntrustedConditionValue
+    from .runtime import _LegacyNativeText, _UntrustedConditionValue
 
+    if isinstance(value, _LegacyNativeText):
+        return {"native_text": [str(value), isinstance(value, _UntrustedConditionValue)]}
     if isinstance(value, _UntrustedConditionValue):
         return {"untrusted": str(value)}
     if isinstance(value, str):
@@ -297,6 +299,8 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
     so a name is only frozen when it resolves to the same value in every play:
     a play that does not define it must still see it undefined, as in Ansible.
     """
+    from .runtime import _contains_legacy_native_text, _legacy_templating
+
     group_vars = group_vars or {}
     extra_vars = extra_vars or {}
     sources = {}
@@ -347,6 +351,9 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                                 or dependency in runtime_inventory):
                 reason = "shadowed dependency"
                 break
+            config = play.get("controller_config") or {}
+            if config.get("DEFAULT_JINJA2_NATIVE") is True and _legacy_templating():
+                context["__ansiroll_controller_config"] = config
             value, known = _freeze_value(raw, context)
             if not known:
                 reason = "unresolved"
@@ -355,6 +362,10 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
             origins.append(origin)
         if reason is None and any(v != values[0] for v in values[1:]):
             reason = "conflicting"
+        if reason is None and len(values) > 1 and any(map(_contains_legacy_native_text, values)):
+            first = _encode_rendered(values[0])
+            if any(_encode_rendered(value) != first for value in values[1:]):
+                reason = "conflicting"
         if reason is None and not values:
             reason = "undefined"
         if reason is not None:
