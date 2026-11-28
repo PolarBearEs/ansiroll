@@ -3928,6 +3928,10 @@ class _Templater:
             with self._plugin_arg_scope(None):
                 result = self._render_string(
                     text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+            if file_newline is None and isinstance(result, _dt.datetime) and _legacy_non_native(ctx):
+                # Legacy Ansible stringifies the output, but Jinja must still
+                # see the datetime while evaluating the source expression.
+                result = str(result)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
