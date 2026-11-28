@@ -5757,6 +5757,26 @@ def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
         assert "outside its task's source directories" in result["error"]
 
 
+@pytest.mark.parametrize("requested_path", ["files/unlisted.zip", "./files/first.zip"])
+def test_strategy_denies_archive_outside_literal_loop_before_lookup(monkeypatch, requested_path):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(
+        _vault=SimpleNamespace(secrets=[object()]),
+        path_dwim_relative_stack=lambda *_: pytest.fail("denied archive reached source lookup"),
+    ))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip", "files/second.zip"], "loop_var": "archive_path"}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    patterns = node["_live_archive_source_patterns"]
+    assert patterns == node["loop"]
+
+    result = _load_strategy_module().StrategyModule._read_controller_source(
+        requested_path, role_task=task, archive_decrypt=True, archive_patterns=patterns)
+    assert "does not match the task's src" in result["error"]
+
+
 @pytest.mark.parametrize("action", ["copy", "template"])
 def test_strategy_preserves_runtime_created_source_mode(tmp_path, action):
     delegation = "      delegate_to: localhost" if action == "template" else ""

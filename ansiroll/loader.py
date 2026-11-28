@@ -3709,18 +3709,15 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                     and (unknown_defaults or _contains_dynamic_value(decrypt) or bool(decrypt)))
     archive_patterns = []
     if live_archive:
-        if item_sources is not None and not _contains_dynamic_value(loop):
-            archive_patterns = [_linked_role_source_pattern(path) for path in item_sources
-                                if "\0" not in path and ".." not in path.split(os.sep)]
-        else:
-            parsed = _linked_role_source_patterns(src, allow_absolute=True)
-            archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
+        literal_loop = (node["loop_var"], loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
+        parsed = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=literal_loop)
+        archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
     live_archive = bool(archive_patterns)
     if live_archive:
         # A prior task can create an archive after baking has finished.
         node["_live_archive_source"] = True
         node["_live_archive_source_patterns"] = archive_patterns
-        if not _JINJA_RE.search(src):
+        if not _JINJA_RE.search(src) or (item_sources is not None and "{%" in src):
             return  # A Jinja statement must select the complete path at runtime.
 
     candidates = []
@@ -4415,7 +4412,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False):
     return dirs if tagged else [d for d, _ in dirs]
 
 
-def _linked_role_source_patterns(src, *, allow_absolute=False):
+def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4434,10 +4431,14 @@ def _linked_role_source_patterns(src, *, allow_absolute=False):
         return ""
 
     head = literal(output_nodes[0], 0)
-    if (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
-            and not literal(output_nodes[-1], -1)):
+    complete_statement = (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
+                          and not literal(output_nodes[-1], -1))
+    if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
+    bound_loop = literal_loop is not None and isinstance(literal_loop[0], str) and literal_loop[0] in referenced
+    exact_only = complete_statement or bound_loop or (
+        literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
 
     def expand(sequence, bindings):
         paths = [("", bindings)]
@@ -4473,6 +4474,34 @@ def _linked_role_source_patterns(src, *, allow_absolute=False):
                     pass
         return [("", {**bindings, target.name: value}) for value, _ in values]
 
+    def test_truth(test, bindings):
+        if isinstance(test, nodes.Const):
+            return bool(test.value)
+        if not exact_only or not bindings:
+            return None
+        if isinstance(test, nodes.Name):
+            if test.name not in bindings:
+                return None
+            value = bindings[test.name]
+            if "\0" not in value:
+                return bool(value)
+            raise ValueError("unsupported exact source condition")
+        if isinstance(test, nodes.Not):
+            truth = test_truth(test.node, bindings)
+            return None if truth is None else not truth
+        if isinstance(test, nodes.Compare) and len(test.ops) == 1:
+            left, right = test.expr, test.ops[0].expr
+            if isinstance(left, nodes.Const):
+                left, right = right, left
+            op = test.ops[0].op
+            if (isinstance(left, nodes.Name) and left.name in bindings and "\0" not in bindings[left.name]
+                    and isinstance(right, nodes.Const) and op in ("eq", "ne")):
+                equal = bindings[left.name] == right.value
+                return equal if op == "eq" else not equal
+        if any(node.name in bindings for node in test.find_all(nodes.Name)):
+            raise ValueError("unsupported exact source condition")
+        return None
+
     def expand_node(node, bindings):
         if node is None:
             # An inline conditional without an else emits an empty string
@@ -4481,10 +4510,14 @@ def _linked_role_source_patterns(src, *, allow_absolute=False):
         if isinstance(node, nodes.TemplateData):
             return [(node.data, bindings)]
         if isinstance(node, nodes.Const) and isinstance(node.value, str):
+            if allow_absolute and "\0" in node.value:
+                raise ValueError("NUL in linked source literal")
             return [(node.value, bindings)]
         if isinstance(node, nodes.Name):
             return [(bindings.get(node.name, "\0"), bindings)]
         if isinstance(node, nodes.Add):
+            if exact_only:
+                return [("\0", bindings)]
             # When an operand is a string, a successful addition preserves its
             # literal text even if the other operand is dynamic.
             return expand((node.left, node.right), bindings)
@@ -4495,32 +4528,46 @@ def _linked_role_source_patterns(src, *, allow_absolute=False):
         if isinstance(node, nodes.If):
             choices = []
             for branch in (node, *node.elif_):
-                if not isinstance(branch.test, nodes.Const) or branch.test.value:
+                truth = test_truth(branch.test, bindings)
+                if truth is not False:
                     choices.extend(expand(branch.body, bindings))
-                if isinstance(branch.test, nodes.Const) and branch.test.value:
+                if truth is True:
                     return choices
             return choices + expand(node.else_, bindings)
         if isinstance(node, nodes.CondExpr):
-            branches = (node.expr1, node.expr2)
-            if isinstance(node.test, nodes.Const):
-                branches = (node.expr1 if node.test.value else node.expr2,)
+            truth = test_truth(node.test, bindings)
+            branches = (node.expr1, node.expr2) if truth is None else (node.expr1 if truth else node.expr2,)
             return [path for branch in branches for path in expand_node(branch, bindings)]
         if isinstance(node, nodes.Expr):
             return [("\0", bindings)]
         raise ValueError("unsupported linked source statement")
 
+    bindings = ({},)
+    if bound_loop:
+        name, values = literal_loop
+        scalar_interpolation = (len(body) == 1 and isinstance(body[0], nodes.Output)
+                                and all(isinstance(node, (nodes.TemplateData, nodes.Name)) for node in body[0].nodes))
+        types = (str, int, float) if scalar_interpolation else (str,)
+        texts = dict.fromkeys(str(value) for value in values if isinstance(value, types))
+        bindings = ({name: text} for text in texts if "\0" not in text)
     try:
-        candidates = expand(body, {})
+        candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
         return None
     patterns = []
-    for candidate in dict.fromkeys(path for path, _ in candidates):
+    for candidate in candidates:
         if not candidate or (not allow_absolute and os.path.isabs(candidate)) or ".." in candidate.split(os.sep):
+            continue
+        # Complete statement paths and finite loop selections must resolve to
+        # exact names. Unsupported output expressions cannot authorize a wildcard.
+        if exact_only and "\0" in candidate:
             continue
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate)))
+        # Ansible's search order can depend on the spelling before normalization.
+        pattern = candidate if exact_only else _linked_role_source_pattern(candidate)
+        patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 
 

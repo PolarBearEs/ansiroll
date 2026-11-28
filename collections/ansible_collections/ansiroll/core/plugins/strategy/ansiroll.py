@@ -788,7 +788,9 @@ class StrategyModule(StrategyBase):
             from ansiroll.loader import _linked_role_source_matches
 
             if role_task is None or not isinstance(path, str) or ".." in path.split(os.sep) or not any(
-                    _linked_role_source_matches(pattern, os.path.normpath(path)) for pattern in archive_patterns):
+                    (pattern == path if isinstance(pattern, str)
+                     else _linked_role_source_matches(pattern, os.path.normpath(path)))
+                    for pattern in archive_patterns):
                 return {"error": "controller archive %r does not match the task's src" % path}
         try:
             if role_task is None:

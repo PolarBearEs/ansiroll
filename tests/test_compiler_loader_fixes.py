@@ -1580,6 +1580,7 @@ def test_selected_vault_source_honors_decrypt_option(tmp_path, action, decrypt, 
 
 @pytest.mark.parametrize("source_kind", [
     "vault-with-seed", "vault-without-seed", "vault-block", "vault-literal-loop",
+    "vault-custom-loop", "vault-loop-block", "vault-complete-block",
     "plaintext", "remote", "templated-remote",
 ])
 def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path, source_kind):
@@ -1617,9 +1618,16 @@ def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path
                 else "{{ source_name }}")
     source = "{{ playbook_dir }}/files/" + selector + ".zip"
     loop = ""
-    if source_kind == "vault-literal-loop":
-        source = "{{ item }}"
+    if source_kind in ("vault-literal-loop", "vault-custom-loop"):
+        source = "{{ archive_path }}" if source_kind == "vault-custom-loop" else "{{ item }}"
         loop = "\n      loop: " + json.dumps([str(live)])
+        if source_kind == "vault-custom-loop":
+            loop += "\n      loop_control: {loop_var: archive_path}"
+    elif source_kind == "vault-loop-block":
+        source = "{{ playbook_dir }}/files/{% if item == 'live' %}{{ item }}{% else %}seed{% endif %}.zip"
+        loop = "\n      loop: [live]"
+    elif source_kind == "vault-complete-block":
+        source = "{% if source_name == 'live' %}files/live.zip{% else %}files/seed.zip{% endif %}"
     remote_option = '"{{ use_remote }}"' if source_kind == "templated-remote" else str(remote).lower()
     playbook.write_text("""- hosts: localhost
   gather_facts: false
@@ -3153,6 +3161,32 @@ def test_dynamic_role_template_bounds_expansion_of_assigned_path_parts():
     path = "sites/{{ prefix }}-{{ name }}.j2"
     assert _linked_role_source_patterns(setup + doubling * 4 + path) is not None
     assert _linked_role_source_patterns(setup + doubling * 14 + path) is None
+
+
+def test_complete_statement_source_patterns_keep_existing_role_restriction():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "{% if selected %}files/selected.zip{% else %}files/alternate.zip{% endif %}"
+    assert _linked_role_source_patterns(src) is None
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True)
+    assert [prefix for prefix, _ in patterns] == ["files/selected.zip", "files/alternate.zip"]
+
+
+def test_literal_loop_archive_patterns_require_exact_output():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns("files/{{ archive_name | lower }}.zip", allow_absolute=True,
+                                        literal_loop=("archive_name", ["selected"])) is None
+    assert _linked_role_source_patterns("{{ item }}", allow_absolute=True,
+                                        literal_loop=("archive_name", ["files/selected.zip"])) is None
+
+
+def test_literal_loop_archive_patterns_follow_known_conditions():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "files/{% if archive_name == 'first' %}{{ archive_name }}-a{% else %}{{ archive_name }}-b{% endif %}.zip"
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("archive_name", ["first", "second"]))
+    assert [prefix for prefix, _ in patterns] == ["files/first-a.zip", "files/second-b.zip"]
 
 
 @pytest.mark.parametrize(("literal_directory", "prefix"), [("", "alias/"), ("alias", "/")])
