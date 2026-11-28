@@ -2310,7 +2310,7 @@ class _LazyTplDict(dict):
     def __repr__(self):
         # str()/repr() inside a template shows the rendered values.
         value = {key: self[key] for key in self}
-        return repr(_finalize_file_value(value) if self._check_materialized_members else value)
+        return repr(_finalize_file_value(value, preserve_omit=True) if self._check_materialized_members else value)
 
     __str__ = __repr__
 
@@ -3219,7 +3219,8 @@ class _LazyTplList(list):
 
     def __repr__(self):
         value = list(self)
-        return repr(_finalize_file_value(value) if self._delegated and _core_at_least(2, 19) else value)
+        return repr(_finalize_file_value(value, preserve_omit=True)
+                    if self._delegated and _core_at_least(2, 19) else value)
 
     __str__ = __repr__
 
@@ -3850,12 +3851,19 @@ def _native_file_text(value):
     return str(_finalize_file_value(_mark_unsafe(value)))
 
 
-def _finalize_file_value(value):
+def _finalize_file_value(value, *, preserve_omit=False):
     if isinstance(value, dict):
-        return {_fail_on_undef(key): _finalize_file_value(member) for key, member in value.items()
-                if not isinstance(member, _Omit)}
+        out = {}
+        for key, member in value.items():
+            if preserve_omit or not isinstance(member, _Omit):
+                key = _KEYWORD_OMIT if preserve_omit and isinstance(key, _Omit) else _fail_on_undef(key)
+                out[key] = _finalize_file_value(member, preserve_omit=preserve_omit)
+        return out
     if isinstance(value, (list, tuple)):
-        return [_finalize_file_value(member) for member in value if not isinstance(member, _Omit)]
+        return [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
+                if preserve_omit or not isinstance(member, _Omit)]
+    if preserve_omit and isinstance(value, _Omit):
+        return _KEYWORD_OMIT
     return _fail_on_undef(value)
 
 

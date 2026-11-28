@@ -1726,8 +1726,10 @@ def test_delegated_template_does_not_write_omit_alias(tmp_path):
 @pytest.mark.parametrize(("expression", "expected"), [
     ("alias", "{'available': 'ready'}"),
     ("alias.values() | list", "['ready']"),
+    ("alias | string", "{'available': 'ready', 'omitted': <<Omit>>}"),
+    ("alias ~ ''", "{'available': 'ready', 'omitted': <<Omit>>}"),
 ])
-def test_delegated_template_drops_nested_omit(tmp_path, expression, expected):
+def test_delegated_template_handles_nested_omit(tmp_path, expression, expected):
     path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
