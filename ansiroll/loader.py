@@ -1814,7 +1814,8 @@ def _convert_node(node, actions, basedir,
                                         skip_tags, includes)
             if inc is not None:
                 return inc
-        return _convert_task(node, actions, basedir, controller_execution=includes.controller_execution)
+        return _convert_task(node, actions, basedir, controller_execution=includes.controller_execution,
+                             source_walk_cache=includes.source_walk_cache)
     return None
 
 
@@ -1946,6 +1947,7 @@ class _IncludeVariables:
         self.all_vars = all_vars
         self.runtime_writes = runtime_writes
         self.controller_execution = controller_execution
+        self.source_walk_cache = {}
         self.variant_writes = set()
         self.resolved_template = False
         # Replay of a known vars file can only redefine keys found in its candidates.
@@ -2201,6 +2203,7 @@ def _include_variant_branch(includes, base_scope, candidates):
     branch = _IncludeVariables(
         _native_include_values(base_scope), includes.all_vars, includes.runtime_writes | includes.variant_writes,
         controller_execution=includes.controller_execution)
+    branch.source_walk_cache = includes.source_walk_cache
     branch.vars_file_scopes = candidates
     branch.vars_file_writes = {
         key for scope in candidates for key in scope.keys() | base_scope.keys()
@@ -2273,6 +2276,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
         default = _IncludeVariables(
             includes.compile_selected_vars, includes.all_vars, includes.runtime_writes | includes.variant_writes,
             controller_execution=includes.controller_execution)
+        default.source_walk_cache = includes.source_walk_cache
         default_key = _include_variant_key(task, sources, default)
         if default_key is not None and (default_key not in variants or
                                         _include_variant_key(task, sources, default, portable=True) != default_key):
@@ -3223,7 +3227,7 @@ def _matches_tags(task, only_tags=None, skip_tags=None, all_vars=None):
         return True
 
 
-def _convert_task(task, actions, basedir, *, controller_execution=False):
+def _convert_task(task, actions, basedir, *, controller_execution=False, source_walk_cache=None):
     action = task.action
 
     if action in ("meta", "ansible.builtin.meta"):
@@ -3349,17 +3353,21 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
                 node["fallback"] = True
                 node["fallback_reason"] = "templated file source arguments require controller selection"
         _bake_sources(node, task, basedir, controller_execution=controller_execution,
-                      unknown_defaults=unknown_defaults or bool(argument_layers))
+                      unknown_defaults=unknown_defaults or bool(argument_layers), source_walk_cache=source_walk_cache)
         decrypt = node["args"].get("decrypt", True)
         # With Vault secrets available, a live dynamic source may need decryption.
         # Let Core select the source on the controller in that case.
-        live_copy = (controller_execution and source_action == "copy" and task._loader._vault.secrets
-                     and (node.get("_baked_tree") or node.get("_baked_absolute_tree")))
+        live_copy = source_action == "copy" and (node.get("_baked_tree") or node.get("_baked_absolute_tree"))
+        live_archive = source_action == "unarchive" and (
+            "\0live" in (node.get("_baked_direct_sources") or {}).values()
+            or any(None in root[4].values() for root in node.get("_baked_tree_traversal", ()))
+        )
+        live_source = controller_execution and (live_copy or live_archive) and task._loader._vault.secrets
         if (source_action in ("copy", "unarchive") and not node.get("_vault_plaintext")
                 and (unknown_defaults or argument_layers or _contains_dynamic_value(decrypt)
                      or (_source_flag(decrypt) if source_action == "copy" else bool(decrypt)))
-                and (live_copy or any(isinstance(value, str) and value.startswith("$ANSIBLE_VAULT;")
-                                      for value in (node.get("_baked") or {}).values()))):
+                and (live_source or any(isinstance(value, str) and value.startswith("$ANSIBLE_VAULT;")
+                                        for value in (node.get("_baked") or {}).values()))):
             node["_deferred_vault_source"] = True
             node["_vault_source_inputs"] = [
                 key for key in ("src", "remote_src", "copy", "decrypt", "content")
@@ -3655,7 +3663,8 @@ def _apply_file_source_defaults(task, action, node):
     return False
 
 
-def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_defaults=False):
+def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_defaults=False,
+                  source_walk_cache=None):
     """Bake controller-side src file(s) for template/copy/unarchive.
 
     Stores node['_baked'] = {rendered_src: text}. Resolves src using Ansible's
@@ -3712,7 +3721,7 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         # Baked search trees are keyed relative to a search dir, so they can never match a src that renders to an
         # absolute path, which a leading Jinja dir (e.g. "{{ some_dir }}/x") may well do.
         elif (not (os.path.isabs(src) or _USES_PLAYBOOK_DIR_RE.search(src) or _starts_with_jinja_dir(src))
-              and _bake_search_tree(node, task, basedir, subdir, src)):
+              and _bake_search_tree(node, task, basedir, subdir, src, source_walk_cache=source_walk_cache)):
             # src is dynamic (e.g. "services/{{ item.name }}.service.j2") and the loop is a runtime var; bake every
             # file it could resolve to.
             return
@@ -3821,12 +3830,18 @@ def _source_flag(value):
 def _find_needle(task, subdir, rel):
     """ActionBase._find_needle: the controller-side file a copy/template src
     names, or None when it is missing or not a regular file."""
+    path = _find_role_source_path(task, subdir, rel)
+    return path if path and os.path.isfile(path) else None
+
+
+def _find_role_source_path(task, subdir, rel):
+    """Keep Ansible's first lookup result even when it is currently nonregular."""
     try:
         path = task._loader.path_dwim_relative_stack(
             task.get_search_path(), subdir, rel)
     except Exception:
         return None
-    return path if os.path.isfile(path) else None
+    return path
 
 
 class _RoleSourceLeaseError(ValueError):
@@ -4021,31 +4036,92 @@ def _role_source_mode(path):
         return None
 
 
-def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walked):
+def _visible_role_directory(path, cache):
+    key = ("linked-directory", path)
+    if key in cache:
+        return cache[key]
+    directories, links, files, hidden_dirs = [], set(), [], []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    if entry.is_dir():
+                        hidden_dirs.append(entry.name)
+                    continue
+                if entry.is_dir():
+                    directories.append(entry.name)
+                    if entry.is_symlink():
+                        links.add(entry.name)
+                else:
+                    files.append(entry.name)
+    except OSError:
+        return None
+    result = sorted(directories), links, files, hidden_dirs
+    cache[key] = result
+    return result
+
+
+def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walked, cache, *, omitted_dirs=None):
     """Add physical directories reached by visible links under declared roots."""
     real_base = os.path.realpath(base)
+    boundaries = set()
 
     def targets(entries):
-        return {target for path, target in entries.items()
-                if any(_visible_below(os.path.join(real_base, path), root) for root in visible_roots)}
+        for path, target in entries.items():
+            if not any(_visible_below(os.path.join(real_base, path), root) for root in visible_roots):
+                continue
+            # A raw lookup can walk above a link target and down a sibling
+            # directory. Stop at the search base or an outer declared root.
+            start = os.path.normpath(os.path.join(real_base, target))
+            if not any(_visible_below(start, root) for root in visible_roots):
+                continue
+            while start != real_base:
+                parent = os.path.dirname(start)
+                if parent == real_base or parent in visible_roots:
+                    # Parent traversal can enter any visible sibling of the
+                    # link target, including a name supplied by a variable.
+                    if parent not in boundaries:
+                        boundaries.add(parent)
+                        listing = _visible_role_directory(parent, cache)
+                        if omitted_dirs is not None and listing:
+                            omitted_dirs.update(os.path.relpath(os.path.join(parent, name), real_base)
+                                                for name in listing[3])
+                        for name in listing[0] if listing else ():
+                            yield os.path.relpath(os.path.join(parent, name), real_base)
+                    break
+                if not any(_visible_below(parent, root) for root in visible_roots):
+                    break
+                start = parent
+            yield os.path.relpath(start, real_base)
 
     visited = set(walked)
-    pending = sorted(targets(aliases) - visited)
+    scheduled = set(targets(aliases)) - visited
+    pending = sorted(scheduled)
     for target in pending:
         if target in visited:
             continue
         start = os.path.join(base, target)
-        real_start = os.path.realpath(start)
-        if not any(_visible_below(real_start, root) for root in visible_roots):
+        if not any(_visible_below(os.path.realpath(start), root) for root in visible_roots):
             continue
-        walk = []
-        for root, names, files in os.walk(start):
-            names[:] = sorted(name for name in names if not name.startswith("."))
-            walk.append((root, names, [name for name in files if not name.startswith(".")]))
+        walk, pending_dirs = [], [start]
+        while pending_dirs:
+            root = pending_dirs.pop()
+            relative = os.path.relpath(root, base)
+            if relative in visited:
+                continue
+            visited.add(relative)
+            listing = _visible_role_directory(os.path.normpath(root), cache)
+            if listing is None:
+                continue
+            names, links, files, hidden_dirs = listing
+            if omitted_dirs is not None:
+                omitted_dirs.update(os.path.normpath(os.path.join(relative, name)) for name in hidden_dirs)
+            walk.append((root, names, files))
+            pending_dirs.extend(os.path.join(root, name) for name in reversed(names) if name not in links)
         found_dirs, found_aliases = _role_source_layout(base, walk)
-        visited.update(os.path.relpath(directory, base) for directory, _, _ in walk)
-        visited.add(target)
-        pending.extend(sorted(targets(found_aliases) - visited))
+        new_targets = set(targets(found_aliases)) - visited - scheduled
+        pending.extend(sorted(new_targets))
+        scheduled.update(new_targets)
         directories.update(found_dirs)
         aliases.update(found_aliases)
         yield from walk
@@ -4064,6 +4140,37 @@ def _collect_role_traversal_entries(base, directory, names, blocked, files):
             blocked[rel] = stat.S_ISDIR(mode)
 
 
+def _skipped_role_source_layout(base, visible_roots, cache):
+    """Index a skipped search root once per play without opening source files."""
+    key = (base, visible_roots)
+    if key in cache:
+        return cache[key]
+    if base not in cache:
+        entries = []
+        omitted_hidden_dirs = set()
+        for directory, names, filenames in os.walk(base):
+            omitted_hidden_dirs.update(os.path.relpath(os.path.join(directory, name), base)
+                                       for name in names if name.startswith("."))
+            names[:] = sorted(name for name in names if not name.startswith("."))
+            entries.append((directory, names, filenames))
+        cache[base] = entries, _role_source_layout(base, entries), omitted_hidden_dirs
+    entries, (ordinary_dirs, ordinary_aliases), omitted_hidden_dirs = cache[base]
+    omitted_hidden_dirs = omitted_hidden_dirs.copy()
+    directories, aliases = ordinary_dirs.copy(), ordinary_aliases.copy()
+    walk = list(entries)
+    walked = {os.path.relpath(directory, base) for directory, _, _ in walk}
+    walk.extend(_role_linked_traversal_walk(
+        base, directories, aliases, visible_roots, walked, cache, omitted_dirs=omitted_hidden_dirs))
+    by_name = {}
+    if aliases:
+        for directory, names, files in walk:
+            for name in names + files:
+                by_name.setdefault(name, set()).add(directory)
+    result = directories, aliases, by_name, omitted_hidden_dirs
+    cache[key] = result
+    return result
+
+
 def _role_traversal_template_metadata(base, names, blocked, files):
     metadata = {}
     for rel in sorted(blocked.keys() | files.keys()):
@@ -4077,20 +4184,26 @@ def _role_traversal_template_metadata(base, names, blocked, files):
     return metadata
 
 
-def _role_traversal_duplicates(claimed, special_paths, directories, aliases, literal_tail):
-    """Find normalized files whose spelling can traverse a special file."""
-    if not special_paths:
-        return set()
+def _role_source_children(directories, aliases):
+    children = {}
+    for path in (directories | aliases.keys()) - {"."}:
+        parent, name = os.path.split(path)
+        if name != "..":
+            children.setdefault(parent or ".", {})[name] = aliases.get(path, path)
+    return children
+
+
+def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal_tail):
+    """Yield normalized and raw paths that can come from the same lookup."""
+    if not raw_paths:
+        return
 
     from collections import deque
 
-    children, parents = {}, {}
-    for path in (directories | aliases.keys()) - {"."}:
-        parent, name = os.path.split(path)
-        parent = parent or "."
-        target = aliases.get(path, path)
-        children.setdefault(parent, {})[name] = target
-        parents.setdefault(target, set()).add(parent)
+    children, parents = _role_source_children(directories, aliases), {}
+    for parent, entries in children.items():
+        for target in entries.values():
+            parents.setdefault(target, set()).add(parent)
 
     def parent_of(path):
         return (os.path.dirname(path) or ".") if path != "." else None
@@ -4157,22 +4270,21 @@ def _role_traversal_duplicates(claimed, special_paths, directories, aliases, lit
     while pops < len(normalized_tail) and normalized_tail[pops] == "..":
         pops += 1
     ending = normalized_tail[pops:]
-    special_names = {os.path.basename(path) for path in special_paths}
+    raw_names = {os.path.basename(path) for path in raw_paths}
 
-    def reaches_special(parent, tail):
+    def endpoint(parent, tail):
         for part in tail[:-1]:
             if part == "..":
                 parent = parent_of(parent)
             elif part not in ("", "."):
                 parent = children.get(parent, {}).get(part)
             if parent is None:
-                return False
-        return os.path.normpath(os.path.join(parent, tail[-1])) in special_paths
+                return None
+        return os.path.normpath(os.path.join(parent, tail[-1]))
 
-    duplicates = set()
-    for path in claimed:
+    for path in candidates:
         parts = path.split(os.sep)
-        if parts[-1] not in special_names or (ending and parts[-len(ending):] != ending):
+        if parts[-1] not in raw_names or (ending and parts[-len(ending):] != ending):
             continue
         prefix = parts[:-(len(ending) or 1)]
         current = {"."}
@@ -4184,9 +4296,9 @@ def _role_traversal_duplicates(claimed, special_paths, directories, aliases, lit
             current = {child for start in current for parent in destinations(start)
                        for child in children.get(parent, {}).values()}
         tail = literal_tail or parts[-1:]
-        if any(reaches_special(parent, tail) for start in current for parent in destinations(start)):
-            duplicates.add(path)
-    return duplicates
+        endpoints = {endpoint(parent, tail) for start in current for parent in destinations(start)}
+        for match in endpoints & raw_paths:
+            yield path, match
 
 
 def _role_directory_parents(path):
@@ -4195,14 +4307,73 @@ def _role_directory_parents(path):
         yield path
 
 
-def _bake_search_tree(node, task, basedir, subdir, src):
+def _linked_parent_payloads(base, visible_roots, source_head, literal_tail, patterns, entries, layout, action):
+    """Yield linked payloads for concrete spellings of a literal-parent source."""
+    from collections import deque
+
+    from .runtime import Runtime
+
+    if not entries or not patterns:
+        return
+    directories, aliases, blocked, files = layout
+    resolve = Runtime._baked_role_path
+    prefix_parts = source_head.split(os.sep)
+    if any(part.startswith(".") and part not in (".", "..") for part in (*prefix_parts, *literal_tail)):
+        return
+    start = resolve([*prefix_parts, "."], directories, aliases)
+    if start is None:
+        return
+    start = os.path.normpath(start)
+    children = _role_source_children(directories, aliases)
+    parent_in_tail = ".." in literal_tail
+    names_by_dir = {}
+    if not parent_in_tail:
+        for rel in files.keys() | blocked.keys():
+            directory, name = os.path.split(rel)
+            names_by_dir.setdefault(directory or ".", []).append(name)
+    pending = deque([(source_head, start, 0)])
+    remaining_aliases = 4096
+    while pending:
+        spelling, directory, hops = pending.popleft()
+        endings = [literal_tail] if parent_in_tail else [(name,) for name in sorted(names_by_dir.get(directory, ()))]
+        for ending in endings:
+            raw = os.path.join(spelling, *ending)
+            parts = raw.split(os.sep)
+            candidate = os.sep.join(part for part in parts if part not in ("", "."))
+            if not any(_linked_role_source_matches(pattern, candidate) for _, pattern in patterns):
+                continue
+            traversed = resolve(parts, directories, aliases)
+            if (traversed in files or traversed in blocked) and not (action == "copy" and blocked.get(traversed)):
+                normalized = os.path.normpath(raw)
+                selected = resolve(normalized.split(os.sep), directories, aliases)
+                # A listed endpoint may itself be a symlink. Apply the same
+                # visibility check as the linked payload walk before reading.
+                if selected in entries and all(
+                        any(_visible_below(os.path.realpath(os.path.join(base, rel)), root) for root in visible_roots)
+                        for rel in (traversed, selected)):
+                    yield normalized, selected
+        for name, target in sorted(children.get(directory, {}).items()):
+            if name.startswith("."):
+                continue
+            child_hops = hops
+            if os.path.normpath(os.path.join(directory, name)) != target:
+                if not remaining_aliases or hops >= 40:
+                    continue
+                remaining_aliases -= 1
+                child_hops += 1
+            pending.append((os.path.join(spelling, name), target, child_hops))
+
+
+def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=None):
     """Bake every file a dynamic role src could resolve to under the action's search dirs, keyed by path relative to
     its search dir; the first dir wins, as in _find_needle. Without a literal subdir in the src, only the templates/
     or files/ dirs are walked, since a whole role, task or playbook dir would bundle the entire playbook tree. A file
-    that an unwalked, earlier dir would shadow is left out so the runtime fails loudly. Returns True if anything was
-    baked."""
+    that an unwalked, earlier dir would shadow is the controller's responsibility. Returns True if a source map was
+    produced."""
     if getattr(task, "_role", None) is None:
         return False
+    if source_walk_cache is None:
+        source_walk_cache = {}
     prefix = _literal_head(src).rpartition("/")[0]
     if ".." in prefix.split("/"):
         if os.path.normpath(prefix).split("/")[0] == "..":
@@ -4235,7 +4406,14 @@ def _bake_search_tree(node, task, basedir, subdir, src):
     search_dirs = _search_dirs(task, basedir, subdir, tagged=True, explicit_subdir=explicit_subdir,
                                track_conditional=True)
     visible_roots = tuple(os.path.realpath(root) for root in _role_source_roots(task, basedir))
-    linked_walk_dirs = set()
+    literal_directories = set(literal_tail[:-1]) - {"", ".", ".."}
+    source_head = head_dir or prefix_dir
+    has_literal_parent = ".." in literal_tail or ".." in source_head.split(os.sep)
+    parsed_parent_patterns = _linked_role_source_patterns(src, keep_parent=True) if has_literal_parent else None
+    parent_patterns = parsed_parent_patterns[1] if parsed_parent_patterns else ()
+    action = (node.get("action") or "").rsplit(".", 1)[-1]
+    checked_dirs = set()
+    linked_walks = []
     for base, is_subdir, *conditional in dict.fromkeys(search_dirs):
         walk = []
         walked = set()
@@ -4252,16 +4430,14 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                     files = [basename] if basename in files else []
                 walk.append((root, dirs, files))
                 walked.add(os.path.relpath(root, base))
-            parent_walk = list(_role_prefix_parent_walk(base, prefix, literal_tail))
-            linked_walk_dirs.update((base, entry[0]) for entry in parent_walk)
+            parent_walk = list(_role_prefix_parent_walk(base, prefix, literal_tail)) if walk else []
+            checked_dirs.update((base, entry[0]) for entry in parent_walk)
             walk.extend(parent_walk)
         root_dirs, root_aliases = _role_source_layout(base, walk)
         # A directory link can leave the scanned prefix while remaining under
         # the same search root. Keep its physical route for parent traversal.
-        if walk:
-            linked_walk = list(_role_linked_traversal_walk(base, root_dirs, root_aliases, visible_roots, walked))
-            linked_walk_dirs.update((base, entry[0]) for entry in linked_walk)
-            walk.extend(linked_walk)
+        linked_walks.append(list(_role_linked_traversal_walk(
+            base, root_dirs, root_aliases, visible_roots, walked, source_walk_cache)))
         trees.append((base, is_subdir, walk, root_dirs, root_aliases, requires_basename_head,
                       bool(conditional and conditional[0] and skip_repeated_subdir)))
     suffix = fixed_path[1:].split(os.sep) if os.sep in fixed_path[1:] else ()
@@ -4277,6 +4453,7 @@ def _bake_search_tree(node, task, basedir, subdir, src):
     skipped = []
     deferred_duplicates = {}
     blockers, shadowed, source_roots = {}, {}, []
+    contents = {}
 
     def bake_source(full, rel, root_index, alternate):
         _, _, root_blocks, root_files = source_roots[root_index]
@@ -4288,13 +4465,16 @@ def _bake_search_tree(node, task, basedir, subdir, src):
             shadowed.setdefault(rel, set()).add(root_index)
         try:
             path, opener = full, None
-            if (base, os.path.dirname(full)) in linked_walk_dirs:
+            if (base, os.path.dirname(full)) in checked_dirs:
                 path = os.path.realpath(full)
                 if not any(_visible_below(path, root) for root in visible_roots):
                     raise OSError("linked role source is excluded")
                 opener = _open_linked_role_source
             with _checked_role_source(path, opener=opener) as (fh, st):
-                baked[key] = fh.read().decode("utf-8", "surrogateescape")
+                identity = _role_source_identity(st)
+                if identity not in contents:
+                    contents[identity] = fh.read().decode("utf-8", "surrogateescape")
+                baked[key] = contents[identity]
         except _NonregularRoleSource as ex:
             if not alternate:
                 claimed.remove(rel)
@@ -4362,7 +4542,8 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                         mode = _role_source_mode(path)
                         if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                             special_paths.add(relative)
-        traversal_duplicates = _role_traversal_duplicates(claimed, special_paths, root_dirs, root_aliases, literal_tail)
+        traversal_duplicates = {relative for relative, _ in _role_traversal_matches(
+            claimed, special_paths, root_dirs, root_aliases, literal_tail)}
         for root, dirs, files in walk:
             for dirname in dirs:
                 path = os.path.join(root, dirname)
@@ -4405,38 +4586,69 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                     deferred_duplicates.setdefault(rel, []).append((root_index, full))
                     continue
                 bake_source(full, rel, root_index, alternate)
-    wanted = {os.path.basename(rel) for _, _, _, files in source_roots for rel in files}
-    for (base, _, walk, *_), (root_dirs, root_aliases, root_blocks, root_files) in zip(trees, source_roots):
-        if not root_aliases:
-            continue
-        walked = {os.path.relpath(directory, base) for directory, _, _ in walk}
-        # A linked path may use ".." to reach a file beside the alias target.
-        # The target's ancestors are already in the route but weren't walked.
-        for relative in sorted(root_dirs - walked):
-            _collect_role_traversal_entries(base, os.path.join(base, relative), wanted, root_blocks, root_files)
+    assets, metadata, direct, linked_payloads = _bake_linked_role_sources(task, basedir, subdir, src, meta, contents)
+    wanted_paths = {rel for _, _, _, files in source_roots for rel in files}
+    wanted_paths.update(os.path.normpath(spelling) for spelling, key in direct.items() if key in assets or key in baked)
+    wanted = {os.path.basename(rel) for rel in wanted_paths}
+    ancestor_names = wanted | ({basename} if fixed_path else set())
+    linked_entries = []
+    for root_index, ((base, _, walk, *_), linked_walk, (root_dirs, root_aliases, root_blocks, root_files)) in enumerate(
+            zip(trees, linked_walks, source_roots)):
+        before = set(root_files)
+        for directory, names, filenames in linked_walk:
+            matching = [name for name in names + filenames
+                        if name in wanted or (name == basename if fixed_path else name.endswith(tail))]
+            _collect_role_traversal_entries(base, directory, matching, root_blocks, root_files)
+        if root_aliases:
+            walked = {os.path.relpath(directory, base) for directory, _, _ in (*walk, *linked_walk)}
+            # Probe ancestor entries before checking which linked payloads a
+            # literal-parent pathname can actually reach.
+            for relative in sorted(root_dirs - walked):
+                _collect_role_traversal_entries(base, os.path.join(base, relative), ancestor_names,
+                                                root_blocks, root_files)
+        entries = root_files.keys() - before
+        linked_entries.append(entries)
+        linked_routes = list(_linked_parent_payloads(
+            base, visible_roots, source_head, literal_tail, parent_patterns, entries,
+            (root_dirs, root_aliases, root_blocks, root_files), action))
+        wanted_paths.update(normalized for normalized, _ in linked_routes)
+        for rel in sorted({selected for _, selected in linked_routes}):
+            path = os.path.normpath(os.path.join(base, rel))
+            checked_dirs.add((base, os.path.dirname(path)))
+            bake_source(path, rel, root_index, alternate=True)
+    wanted = {os.path.basename(rel) for rel in wanted_paths}
     for base, root_index in skipped:
         if not wanted:
             break
         root_dirs, root_aliases, root_blocks, root_files = source_roots[root_index]
-        # Keep metadata for possible traversal targets without reading payloads
-        # from a search root the payload scan excluded.
-        walked = set()
-        for directory, names, filenames in os.walk(base):
-            names.sort()
-            walked.add(os.path.relpath(directory, base))
-            _collect_role_traversal_entries(base, directory, wanted.intersection(names + filenames),
-                                            root_blocks, root_files)
-            found_dirs, found_aliases = _role_source_layout(base, [(directory, names, filenames)])
-            root_dirs.update(found_dirs)
-            root_aliases.update(found_aliases)
-        for directory, names, filenames in _role_linked_traversal_walk(
-                base, root_dirs, root_aliases, visible_roots, walked):
-            walked.add(os.path.relpath(directory, base))
-            _collect_role_traversal_entries(base, directory, wanted.intersection(names + filenames),
-                                            root_blocks, root_files)
-        if root_aliases:
-            for relative in sorted(root_dirs - walked):
-                _collect_role_traversal_entries(base, os.path.join(base, relative), wanted, root_blocks, root_files)
+        directories, aliases, by_name, omitted_hidden_dirs = _skipped_role_source_layout(
+            base, visible_roots, source_walk_cache)
+        if aliases:
+            raw_paths = {os.path.relpath(os.path.join(directory, name), base) for name in wanted & by_name.keys()
+                         for directory in by_name[name]}
+            relative_paths = {raw for _, raw in _role_traversal_matches(
+                wanted_paths, raw_paths, directories, aliases, literal_tail)}
+        else:
+            relative_paths = wanted_paths
+        for relative in sorted(relative_paths):
+            directory, name = os.path.split(relative)
+            if (directory or ".") in directories:
+                _collect_role_traversal_entries(base, os.path.join(base, directory), (name,), root_blocks, root_files)
+        if root_blocks or root_files:
+            root_dirs.update(directories)
+            root_aliases.update(aliases)
+        if omitted_hidden_dirs:
+            from .runtime import Runtime
+
+            # Mark omitted directories without putting their names or
+            # contents in the bundle. Keep the visible routes to them.
+            hidden_parents = {parent for path in omitted_hidden_dirs for parent in _role_directory_parents(path)}
+            root_dirs.update(hidden_parents - {"."})
+            for path, target in aliases.items():
+                if target in hidden_parents:
+                    root_aliases[path] = target
+                    root_dirs.update(_role_directory_parents(path))
+            root_dirs.update(Runtime._omitted_role_directory(path) for path in omitted_hidden_dirs)
         for rel in (root_blocks.keys() | root_files.keys()) & claimed:
             later_roots = {index for index in range(root_index + 1, len(source_roots))
                            if rel in source_roots[index][3]}
@@ -4445,7 +4657,6 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                 shadowed.setdefault(rel, set()).update(later_roots)
     # A duplicate is needed when this root can satisfy a route unavailable
     # in earlier roots. Read those payloads only after the layout is known.
-    literal_directories = set(literal_tail[:-1]) - {".", ".."}
     directory_names = [{os.path.basename(path) for path in dirs | aliases.keys()}
                        for dirs, aliases, _, _ in source_roots] if literal_directories else []
     for rel, candidates in deferred_duplicates.items():
@@ -4467,7 +4678,6 @@ def _bake_search_tree(node, task, basedir, subdir, src):
             )
             if rel in shadowed or not earlier_covers_route:
                 bake_source(full, rel, root_index, alternate=True)
-    assets, metadata, direct = _bake_linked_role_sources(task, basedir, subdir, src, meta)
     baked.update(assets)
     meta.update(metadata)
     if not baked and not direct:
@@ -4479,6 +4689,10 @@ def _bake_search_tree(node, task, basedir, subdir, src):
         root_files = source_roots[root_index][3]
         for rel in root_files:
             root_files[rel] = by_path.get(os.path.abspath(os.path.join(base, rel)))
+    for (base, *_), entries, (_, _, _, root_files) in zip(trees, linked_entries, source_roots):
+        for rel in entries:
+            if rel in root_files and root_files[rel] is None:
+                root_files[rel] = linked_payloads.get(os.path.realpath(os.path.join(base, rel)))
     node["_baked_meta"] = meta
     node["_baked_tree"] = subdir
     if direct:
@@ -4555,7 +4769,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False, tra
     return [(path, tagged_subdir) for path, tagged_subdir, _ in dirs]
 
 
-def _linked_role_source_patterns(src):
+def _linked_role_source_patterns(src, *, keep_parent=False):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4655,17 +4869,21 @@ def _linked_role_source_patterns(src):
         return None
     patterns = []
     for candidate in dict.fromkeys(path for path, _ in candidates):
-        if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
+        if not candidate or os.path.isabs(candidate) or (not keep_parent and ".." in candidate.split(os.sep)):
             continue
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate)))
+        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate, keep_parent=keep_parent)))
     return (head, patterns) if patterns else None
 
 
-def _linked_role_source_pattern(candidate):
-    segments = os.path.normpath(re.sub("\0+", "\0", candidate)).split(os.sep)
+def _linked_role_source_pattern(candidate, *, keep_parent=False):
+    collapsed = re.sub("\0+", "\0", candidate)
+    if keep_parent:
+        segments = [part for part in collapsed.split(os.sep) if part not in ("", ".")]
+    else:
+        segments = os.path.normpath(collapsed).split(os.sep)
     pattern = []
     for index, segment in enumerate(segments):
         directory = index < len(segments) - 1
@@ -4751,17 +4969,21 @@ def _role_source_path_allowed(absolute, target, roots):
           and any(_visible_below(target, root) for root in roots.values()))
 
 
-def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
+def _role_source_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _bake_linked_role_sources(task, basedir, subdir, src, ordinary, contents):
     """Bake direct lookup candidates separately from the legacy parent-path map."""
     from collections import deque
     from pathlib import Path
 
     # A direct override requires Ansible to resolve the task's search path.
     if getattr(task, "_loader", None) is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     parsed = _linked_role_source_patterns(src)
     if parsed is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     head, patterns = parsed
     possible_prefixes = {_linked_role_source_prefix(pattern) for _, pattern in patterns}
     prefix = os.path.normpath(head.rpartition(os.sep)[0])
@@ -4778,7 +5000,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
 
     def source_for(relative):
         if relative not in winners:
-            winners[relative] = _find_needle(task, subdir, relative)
+            winners[relative] = _find_role_source_path(task, subdir, relative)
         winner = winners[relative]
         return os.path.abspath(winner) if winner else None
 
@@ -4827,7 +5049,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                 return True
         return False
 
-    assets, metadata, contents = {}, {}, {}
+    assets, metadata, payloads = {}, {}, {}
     newline = ""
     remaining_linked_visits = 4096
     # Finish paths with the current number of symlinks before expanding paths
@@ -4903,7 +5125,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                     info = os.fstat(fd)
                     if not stat.S_ISREG(info.st_mode):
                         continue
-                    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    identity = _role_source_identity(info)
                     if identity not in contents:
                         with os.fdopen(fd, "r", encoding="utf-8", errors="surrogateescape", newline=newline,
                                        closefd=False) as file:
@@ -4915,6 +5137,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                 continue
             metadata[key] = {"fullpath": os.path.abspath(path), "mtime": info.st_mtime, "uid": info.st_uid,
                              "mode": stat.S_IMODE(info.st_mode)}
+            payloads.setdefault(resolved_path, key)
             direct.update(dict.fromkeys(paths_to_bake, key))
     for spelling, key in direct.items():
         winner = winners[spelling]
@@ -4925,7 +5148,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
             if key not in (None, "\0live") and winners[spelling].endswith(os.sep + spelling):
                 meta = metadata[key] if key in metadata else ordinary[key]
                 meta.setdefault("lookup_roots", {})[spelling] = winners[spelling][:-len(spelling)]
-    return assets, metadata, direct
+    return assets, metadata, direct, payloads
 
 
 def _only_item(src):

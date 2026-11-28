@@ -6589,6 +6589,10 @@ class Runtime:
         return res
 
     @staticmethod
+    def _omitted_role_directory(path):
+        return "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+
+    @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
         for part in parts[:-1]:
@@ -6610,6 +6614,8 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
+                    if part.startswith(".") and Runtime._omitted_role_directory(directory) in directories:
+                        return "\0live"
                     return None
         return "/".join(prefix + [parts[-1]])
 
@@ -6623,6 +6629,8 @@ class Runtime:
                 continue
             directories = set(directories)
             traversed = Runtime._baked_role_path(parts, directories, aliases)
+            if traversed == "\0live":
+                return traversed, {}
             if traversed not in blocked and traversed not in files:
                 continue
             # Copy checks the raw pathname for recursive directory handling.
@@ -6738,6 +6746,8 @@ class Runtime:
         src = args.get("src")
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
+        if key == "\0live" and self.controller_source_fn and task.get("runtime_id"):
+            marker = self.controller_source_fn(src, task["runtime_id"]).get("data")
         if marker is None:
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)
