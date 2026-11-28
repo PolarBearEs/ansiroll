@@ -349,10 +349,6 @@ class _UnsafeText(str):
     wrapped, so ordinary values keep their plain ``str`` type."""
 
 
-class _LegacySetupText(_UnsafeText):
-    """An explicit string result from a legacy native filter."""
-
-
 # Strings the templater returns verbatim.
 _NO_TEMPLATE = (_UnsafeText, _UnsafeTemplate, _UntrustedConditionValue)
 
@@ -1385,17 +1381,20 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value):
-    """Raise the captured error of any Undefined nested in a value."""
+def _fail_on_undef(value, *, allow_missing=False):
+    """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k)
-            _fail_on_undef(v)
+            _fail_on_undef(k, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif isinstance(value, (list, tuple, _HostVarEntries)):
         for v in value:
-            _fail_on_undef(v)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif _is_undef(value):
-        value._fail_with_undefined_error()
+        if allow_missing:
+            _raise_captured_template_error(value)
+        else:
+            value._fail_with_undefined_error()
     return value
 
 
@@ -1668,6 +1667,94 @@ def _f_to_uuid(v, namespace="361E6D51-FAEC-444A-9079-341386DA8E2E"):
     return str(uuid.uuid5(uuid.UUID(namespace), _to_text_str(v)))
 
 
+_STRPTIME_OFFSET_PATTERN = r"(?P<z>[+-]\d\d:?[0-5]\d(?::?[0-5]\d(?:\.\d{1,6})?)?|Z)"
+
+
+def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
+    if (_is_undef(string) or _is_undef(format)) and _core_at_least(2, 19):
+        return string if _is_undef(string) else format
+    names = globals().get("_INJECTED_TIMEZONE_NAMES")
+    zone = re.search(r"(?<!%)(?:%%)*%Z", format) if names else None
+    if zone is not None:
+        from _strptime import TimeRE
+
+        time_re = TimeRE()
+        time_re["Z"] = "(?P<Z>%s)" % "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        if sys.version_info < (3, 7):
+            time_re["z"] = _STRPTIME_OFFSET_PATTERN
+        match = time_re.compile(format).match(string)
+        if match is None or match.end() != len(string):
+            raise ValueError("time data %r does not match format %r" % (string, format))
+        # UTC is accepted by every agent. %Z is informational unless the
+        # format also contains a numeric offset, in which case it names it.
+        start, end = match.span("Z")
+        value = _strptime_on_agent(string[:start] + "UTC" + string[end:], format)
+        if value.tzinfo is not None:
+            value = value.replace(tzinfo=_dt.timezone(value.utcoffset(), match.group("Z")))
+        return value
+    return _strptime_on_agent(string, format)
+
+
+def _strptime_on_agent(string, format):
+    # Python < 3.7 recognizes only a compact numeric offset for %z.
+    if sys.version_info < (3, 7):
+        directive = re.search(r"(?<!%)(?:%%)*%z", format)
+        if directive is not None:
+            result = _strptime_with_legacy_offset(string, format, directive)
+            if result is not None:
+                return result
+            raise ValueError("time data %r does not match format %r" % (string, format))
+    return _dt.datetime.strptime(string, format)
+
+
+def _strptime_with_legacy_offset(string, format, directive):
+    from _strptime import TimeRE
+
+    # Match the complete format with modern %z width before validating the
+    # selected spelling. Locale-sensitive directives use the local parser.
+    time_re = TimeRE()
+    time_re["z"] = _STRPTIME_OFFSET_PATTERN
+    match = time_re.compile(format).match(string)
+    if match is None or match.end() != len(string):
+        return None
+    token = match.group("z")
+    if token == "z":
+        return None
+    if token == "Z":
+        compact, seconds, micros = "+0000", 0, 0
+    else:
+        offset_fields, _, fraction = token.partition(".")
+        colon = offset_fields[3] == ":"
+        digits = offset_fields.replace(":", "")
+        if len(digits) == 7 and (colon and len(offset_fields) != 9 or not colon and ":" in offset_fields):
+            return None
+        compact = digits[:5]
+        seconds = int(digits[5:] or "0")
+        micros = int(fraction.ljust(6, "0"))
+
+    marker = "\0"
+    while marker in string or marker in format:
+        marker += "\0"
+    pattern = format[:directive.end() - 2] + marker + format[directive.end():] + " %z"
+    start, end = match.span("z")
+    value = _dt.datetime.strptime(string[:start] + marker + string[end:] + " " + compact, pattern)
+    if seconds or micros:
+        raise ValueError("Python before 3.7 cannot represent a UTC offset with seconds or fractions")
+    return value
+
+
+def _initialize_time_locale(name=""):
+    if not _core_at_least(2, 14):
+        return
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_TIME, name)
+    except locale.Error:
+        # The target may not have the locale installed.
+        pass
+
+
 def _f_unique(seq):
     out = []
     for x in seq or []:
@@ -1926,6 +2013,8 @@ _ANSIBLE_FILTERS = {
     "hash": _f_hash,
     "checksum": lambda v: _f_hash(v, "sha1"),
     "to_uuid": _f_to_uuid,
+    "to_datetime": _f_to_datetime,
+    "ansible.builtin.to_datetime": _f_to_datetime,
     "unique": _f_unique,
     "union": _f_union,
     "intersect": _f_intersect,
@@ -3439,6 +3528,23 @@ def _concretize(value):
     return value
 
 
+def _contains_datetime_value(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (_dt.date, _dt.time, _dt.timedelta)):
+            return True
+        if type(item) in (dict, list, tuple) and id(item) not in seen:
+            seen.add(id(item))
+            if type(item) is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            else:
+                pending.extend(item)
+    return False
+
+
 def _legacy_unsafe_preserves_type():
     # These releases made unsafe text retain its type across string operations.
     return (_core_at_least(2, 16, 1)
@@ -3808,11 +3914,17 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
     def __contains__(self, item):
         self._fail_with_undefined_error()
 
+    def __repr__(self):
+        if _core_at_least(2, 10) and not _core_at_least(2, 13):
+            return "AnsibleUndefined"
+        return jinja2.Undefined.__repr__(self)
+
 
 class _StrictAnsirollUndefined(jinja2.StrictUndefined):
     # Keep nested default filters working while rejecting undefined output.
     __getattr__ = _AnsirollUndefined.__getattr__
     __getitem__ = _AnsirollUndefined.__getitem__
+    __repr__ = _AnsirollUndefined.__repr__
 
     def __init__(self, hint=None, obj=jinja2.utils.missing, name=None,
                  exc=jinja2.exceptions.UndefinedError):
@@ -3889,15 +4001,15 @@ def _concat_file_output(nodes):
 
 
 def _concat_legacy_setup_native(nodes):
-    values = list(nodes)
+    values = [_fail_on_undef(value) for value in nodes]
     if not values:
         return None
     if len(values) == 1:
-        text = _fail_on_undef(values[0])
-        if not isinstance(text, str) or isinstance(text, _LegacySetupText):
+        text = values[0]
+        if not isinstance(text, str) or isinstance(text, _LegacyNativeText):
             return text
     else:
-        text = "".join(str(_fail_on_undef(value)) for value in values)
+        text = "".join(map(str, values))
     try:
         result = ast.literal_eval(ast.parse(text, mode="eval"))
     except (TypeError, ValueError, SyntaxError):
@@ -3921,12 +4033,11 @@ def _convert_legacy_setup_text(text):
     return text
 
 
-def _legacy_setup_string_filter(fn):
-    @wraps(fn)
-    def preserve_string(*args, **kwargs):
-        return _LegacySetupText(fn(*args, **kwargs))
-
-    return preserve_string
+def _concat_legacy_setup_text(nodes):
+    values = [_fail_on_undef(value) for value in nodes]
+    if len(values) == 1 and isinstance(values[0], _LegacyNativeText):
+        return values[0]
+    return "".join(map(str, values))
 
 
 def _native_file_text(value):
@@ -4477,7 +4588,7 @@ class _Templater:
             # A nested render (a lazily templated variable, a lookup term)
             # must not leave its context behind for the outer template.
             self._current_ctx = previous
-        if isinstance(result, (_UntrustedConditionValue, _LegacyNativeText, _LegacySetupText)):
+        if isinstance(result, (_UntrustedConditionValue, _LegacyNativeText)):
             return result
         if isinstance(result, str):
             # Rendered output is data: like Ansible, it is never templated
@@ -4690,15 +4801,17 @@ class _Templater:
         legacy_setup = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx
         setup_header = legacy_setup and text.startswith("#jinja2:")
         template_source = text
-        native_setup_filters = None
+        native_setup = False
+        setup_string_filters = ()
         if legacy_setup:
             text, env = _legacy_setup_template_parts(text, env, partial(_warn_setup_template, ctx))
             stripped = text.strip()
             if setup_header and _core_at_least(2, 15, 2) and not _has_template_delimiter(text, env):
                 return template_source
             config = ctx.get("__ansiroll_controller_config") or {}
-            if config.get("DEFAULT_JINJA2_NATIVE") is True:
-                native_setup_filters = tuple(config.get("STRING_TYPE_FILTERS", ("string",)))
+            native_setup = config.get("DEFAULT_JINJA2_NATIVE") is True
+            if native_setup or _core_at_least(2, 13):
+                setup_string_filters = tuple(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
         native_file = file_newline is not None and not _legacy_templating()
         if native_keyword:
             if env not in self._keyword_environments:
@@ -4734,7 +4847,7 @@ class _Templater:
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword, legacy_setup)
-        template_key = (template_source, setup_header, native_setup_filters, *template_options)
+        template_key = (template_source, setup_header, native_setup, setup_string_filters, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
@@ -4787,17 +4900,17 @@ class _Templater:
             try:
                 tmpl = self._template_cache.get(template_key)
                 if tmpl is None:
-                    if native_setup_filters is not None:
+                    if legacy_setup:
                         env = env.overlay()
                         env.code_generator_class = _ConditionalFileCodeGenerator
-                        env.concat = _concat_legacy_setup_native
-                        env.finalize = _concretize
+                        env.concat = _concat_legacy_setup_native if native_setup else _concat_legacy_setup_text
+                        if native_setup:
+                            env.finalize = _concretize
                         filters = _PluginDict("filter", self._plugin_errors["filter"])
                         filters.update(env.filters)
-                        for name in native_setup_filters:
-                            if name in filters:
-                                filters[name] = _legacy_setup_string_filter(filters[name])
-                        env.filters = filters
+                        for name, fn in _ANSIBLE_FILTERS.items():
+                            filters.setdefault("ansible.builtin." + name, _wrap_filter(fn))
+                        env.filters = _LegacyNativeFilters(filters, setup_string_filters)
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
                 if native_file:
@@ -4806,8 +4919,8 @@ class _Templater:
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
                     result = _concat_keyword_segments(tmpl.generate(**ctx))
-                elif native_setup_filters is not None:
-                    result = _concat_legacy_setup_native(tmpl.root_render_func(tmpl.new_context(ctx)))
+                elif legacy_setup:
+                    result = tmpl.environment.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(**ctx)
             except jinja2.TemplateError as e:
@@ -4826,8 +4939,10 @@ class _Templater:
                 result = list(result)
             if native_bare:
                 result = _finalize_legacy_native_text(result, text)
-            if legacy_setup and native_setup_filters is None:
+            if legacy_setup and not native_setup and not isinstance(result, _LegacyNativeText):
                 result = _convert_legacy_setup_text(result)
+            if _legacy_non_native(ctx) and _contains_datetime_value(result):
+                result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -9338,6 +9453,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
          extra_vars=None, pretty=False, profile=False, module_bundle=None,
          resource_reader=None, engine_bootstrap=None, native_only=False):
     runtime_started = time.monotonic()
+    _initialize_time_locale()
     host_vars = dict(host_vars or {})
     host = host_vars.get("inventory_hostname") or _hostname()
     inventory_defaults = {
@@ -10136,6 +10252,7 @@ def agent_main():
     (baked into the shipped source), runs the play streaming results, and services
     delegated tasks by asking the controller."""
     g = globals()
+    _initialize_time_locale(g.get("_INJECTED_TIME_LOCALE", ""))
     plays = g["PLAYS"]
     modules = g["MODULES"]
     ansiballz = g["ANSIBALLZ_CODE"]
