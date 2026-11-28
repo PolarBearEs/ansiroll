@@ -299,7 +299,7 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
     so a name is only frozen when it resolves to the same value in every play:
     a play that does not define it must still see it undefined, as in Ansible.
     """
-    from .runtime import _contains_legacy_native_text, _legacy_templating
+    from .runtime import _legacy_templating
 
     group_vars = group_vars or {}
     extra_vars = extra_vars or {}
@@ -365,11 +365,9 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                 break
             values.append(value)
             origins.append(origin)
-        if reason is None and any(v != values[0] for v in values[1:]):
-            reason = "conflicting"
-        if reason is None and len(values) > 1 and any(map(_contains_legacy_native_text, values)):
-            first = _encode_rendered(values[0])
-            if any(_encode_rendered(value) != first for value in values[1:]):
+        if reason is None and len(values) > 1:
+            first = json.dumps(_encode_rendered(values[0]))
+            if any(json.dumps(_encode_rendered(value)) != first for value in values[1:]):
                 reason = "conflicting"
         if reason is None and not values:
             reason = "undefined"

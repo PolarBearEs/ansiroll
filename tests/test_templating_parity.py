@@ -3089,6 +3089,123 @@ def test_bare_inline_typed_fact_keys_cross_strategy_plays(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+@pytest.mark.parametrize(("first", "second"), [
+    ("{'a': True}", "{'a': 1}"),
+    ("{(42 | string): 'value'}", "{'42': 'value'}"),
+])
+def test_bare_inline_cross_play_freeze_compares_types(tmp_path, monkeypatch, first, second):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: "{{ FIRST_VALUE }}"
+  tasks:
+    - debug: {var: value}
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: "{{ SECOND_VALUE }}"
+  tasks:
+    - debug: {var: value}
+""".replace("FIRST_VALUE", first).replace("SECOND_VALUE", second))
+    with pytest.raises(ValueError, match="conflicting values"):
+        compile_playbook(str(path), freeze_vars=["value"])
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_complex_keys_and_bytes_survive_native_strategy_plays(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        mapping: >-
+          {{ "{1j: 42}" }}
+        payload: >-
+          {{ "b'abc'" }}
+        marked: "{{ {(42 | string): 'value'} }}"
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - mapping.keys() | list | first | type_debug == 'complex'
+          - mapping.values() | list | first == 42
+          - payload | type_debug == 'bytes'
+          - marked.keys() | list | first | type_debug == 'NativeJinjaText'
+""")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == ("2", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_typed_fact_keys_in_standalone_json(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        saved: >-
+          {{ "{(1, 2): 'value'}" }}
+    - assert:
+        that: saved[(1, 2)] == 'value'
+""")
+    source, _ = compile_playbook(str(path))
+    script = tmp_path / "typed.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env={**_env(), "ANSIROLL_RAW": "1"},
+        capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_native_text_reaches_delegated_template(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        saved: "{{ 42 | string }}"
+    - template:
+        src: kind.j2
+        dest: "{{ playbook_dir }}/kind"
+      delegate_to: localhost
+    - block:
+        - template:
+            src: alias.j2
+            dest: "{{ playbook_dir }}/alias"
+          delegate_to: localhost
+      vars:
+        alias: "{{ saved }}"
+""", {"kind.j2": "{{ saved | type_debug }}\n", "alias.j2": "{{ alias | type_debug }}\n"})
+    _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
+    assert (tmp_path / "kind").read_text().strip() == "NativeJinjaText"
+    assert (tmp_path / "alias").read_text().strip() == "NativeJinjaText"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_native_text_retains_input_provenance(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    unsafe_yes: !unsafe 'yes'
+  tasks:
+    - set_fact:
+        marked: "{{ unsafe_yes and (42 | string) }}"
+        clean: "{{ 42 | string }}"
+    - debug:
+        msg: "{{ [marked | type_debug, clean | type_debug] | to_json }}"
+""")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
 def test_bare_inline_frozen_string_filter(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     path = _write(tmp_path, """

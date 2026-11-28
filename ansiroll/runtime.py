@@ -3767,6 +3767,7 @@ class _Templater:
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
+        self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
@@ -4018,8 +4019,11 @@ class _Templater:
         return value
 
     def _observe_untrusted(self, value):
-        if self._untrusted_task_interpolation is not None and isinstance(value, _UntrustedConditionValue):
-            self._untrusted_task_interpolation = True
+        if isinstance(value, _UntrustedConditionValue):
+            if self._untrusted_task_interpolation is not None:
+                self._untrusted_task_interpolation = True
+            if self._native_inline_unsafe is not None:
+                self._native_inline_unsafe = True
         return value
 
     def render_conditional_template(self, text, ctx, strict=False):
@@ -4372,7 +4376,18 @@ class _Templater:
                 if compiled is None:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
                     self._expr_cache[expr_key] = compiled
-                result = compiled(**ctx)
+                if native_bare:
+                    previous_unsafe = self._native_inline_unsafe
+                    self._native_inline_unsafe = False
+                    try:
+                        result = compiled(**ctx)
+                        if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
+                            result = _LegacyNativeUnsafeText(result)
+                    finally:
+                        self._native_inline_unsafe = (None if previous_unsafe is None
+                                                     else previous_unsafe or self._native_inline_unsafe)
+                else:
+                    result = compiled(**ctx)
             except Exception as e:
                 # Capture evaluation errors without replaying lookups.
                 return _captured_jinja_error(e, syntax=isinstance(e, jinja2.TemplateSyntaxError))
@@ -4970,11 +4985,15 @@ class Runtime:
                 include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
             if controller_transport and not include:
                 if node.get("register") and not is_item:
-                    private_result = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
+                    private_result = _pack_include_value(
+                        result, preserve_scalars=native_text is not None, preserve_unsafe=True,
+                        native_text_type=native_text)
                 elif isinstance(result.get("ansible_facts"), dict):
                     state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                    private_result = _pack_include_value(state, preserve_unsafe=True, native_text_type=_LegacyNativeText)
-        elif (include or controller_transport and native_text is not None) and _contains_typed_mapping_keys((result, item)):
+                    private_result = _pack_include_value(
+                        state, preserve_scalars=native_text is not None, preserve_unsafe=True,
+                        native_text_type=native_text)
+        elif (include or native_text is not None) and _contains_typed_mapping_keys((result, item)):
             # Leave presentation JSON-safe. State that needs the original keys is sent separately.
             packed = _pack_include_value(
                 result, preserve_unsafe=bool(send_register),
@@ -4984,7 +5003,7 @@ class Runtime:
             if send_register:
                 include_register = packed
         if (send_register and include_register is None and native_text is not None
-                and _contains_legacy_native_text(result)):
+                and _contains_wire_types(result, _LegacyNativeText)):
             include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
         if name is None:
             started_node, started_name = self._started_task_name
@@ -5023,13 +5042,14 @@ class Runtime:
                 registered = self.vars.get(node.get("register")) if not is_item else None
                 if isinstance(registered, _RegisteredResult) and (
                         _contains_typed_mapping_keys(registered)
-                        or _contains_legacy_native_text(registered)):
-                    frame["typed_register"] = _pack_include_value(
-                        registered, preserve_unsafe=True, native_text_type=native_text)
+                        or _contains_wire_types(registered, (native_text,) + _WIRE_SCALAR_TYPES)):
+                    frame["typed_register"] = _pack_delegated_value(
+                        registered, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text)
                 facts = result.get("ansible_facts")
-                if _contains_typed_mapping_keys(facts) or _contains_legacy_native_text(facts):
-                    frame["typed_facts"] = _pack_include_value(
-                        facts, preserve_unsafe=True, native_text_type=native_text)
+                if (_contains_typed_mapping_keys(facts)
+                        or _contains_wire_types(facts, (native_text,) + _WIRE_SCALAR_TYPES)):
+                    frame["typed_facts"] = _pack_delegated_value(
+                        facts, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text)
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]
@@ -7106,7 +7126,7 @@ class Runtime:
             if is_reserved or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
                 return {"failed": True, "changed": False, "msg": "Invalid variable name '%s'" % key}
             facts[_trust_set_fact_value(key)] = _trust_set_fact_value(value)
-        if task.get("register") and not _core_at_least(2, 12) and _contains_legacy_native_text(facts):
+        if task.get("register") and not _core_at_least(2, 12) and _contains_wire_types(facts, _LegacyNativeText):
             # Core 2.10 and 2.11 wrap a registered set_fact result before
             # publishing both the register and the fact values.
             facts = _mark_unsafe(facts, condition_text=True)
@@ -8849,9 +8869,13 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
     if not pretty:
         # Emit the accumulated var state + pending handler notifications so a controller
         # can carry them into the next segment (segment-driven delegation).
-        sys.stdout.write("%s %s\n" % (STATE_MARKER, json.dumps(
-            {"vars": (rt.vars if rt else host_vars), "notified": (rt.notified if rt else [])},
-            default=_state_json_default)))
+        state = {"vars": rt.vars if rt else host_vars, "notified": rt.notified if rt else []}
+        if _contains_typed_mapping_keys(state["vars"]):
+            packed = _pack_include_value(state["vars"])
+            state["vars"] = packed["value"]
+            if "mapping_keys" in packed:
+                state["mapping_keys"] = packed["mapping_keys"]
+        sys.stdout.write("%s %s\n" % (STATE_MARKER, json.dumps(state, default=_state_json_default)))
         # Authoritative recap line for controllers (the strategy parses this).
         sys.stdout.write("%s %s\n" % (STATS_MARKER, json.dumps({"host": host, "stats": total})))
         sys.stdout.flush()
@@ -9034,13 +9058,14 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
     """Keep each member's position and classify failures at its own path."""
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) for key in keys):
+        native_text_type = scalars[2] if scalars is not None else None
+        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+               and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
             wire_keys = keys
         else:
             # Index this mapping on the wire so 8080 and '8080' never collide.
             wire_keys = [str(index) for index in range(len(keys))]
-            mapping_keys.append((path, [{"fact_template": str(key)} if isinstance(key, _FactKeyTemplate)
-                                        else key for key in keys]))
+            mapping_keys.append((path, [_wire_mapping_key(key, native_text_type) for key in keys]))
         return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
                                                     (*path, wire_key), scalars, unsafe_paths)
                 for wire_key, key in zip(wire_keys, keys)}
@@ -9052,10 +9077,9 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
     if scalars is not None:
         paths, scalar_types, native_text_type = scalars
         if native_text_type is not None and isinstance(value, native_text_type):
-            unsafe = isinstance(value, _LegacyNativeUnsafeText) or getattr(value, "__UNSAFE__", False)
-            text = str.__str__(value)
-            paths.append((path, {"native_text": [text, unsafe]}))
-            return text
+            marker = _wire_mapping_key(value, native_text_type)
+            paths.append((path, marker))
+            return marker["native_text"][0]
         if isinstance(value, scalar_types):
             paths.append((path, _encode_delegated_key(value)))
             return None
@@ -9098,12 +9122,28 @@ def _encode_delegated_key(key):
         return {"bytes": base64.b64encode(key).decode("ascii")}
     if isinstance(key, range):
         return {"range": [key.start, key.stop, key.step]}
+    if isinstance(key, complex):
+        return {"complex": [key.real, key.imag]}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
+
+
+_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex)
+
+
+def _wire_mapping_key(key, native_text_type):
+    if isinstance(key, tuple):
+        return [_wire_mapping_key(part, native_text_type) for part in key]
+    if isinstance(key, _FactKeyTemplate):
+        return {"fact_template": str(key)}
+    if native_text_type is not None and isinstance(key, native_text_type):
+        unsafe = isinstance(key, _LegacyNativeUnsafeText) or getattr(key, "__UNSAFE__", False)
+        return {"native_text": [str.__str__(key), unsafe]}
+    return key
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None):
     undefined, errors, mapping_keys = [], [], []
-    scalar_types = (_dt.date, bytes, range) if preserve_scalars else ()
+    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
@@ -9137,16 +9177,17 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_legacy_native_text(value, text_type=_LegacyNativeText):
+def _contains_wire_types(value, scalar_types):
     pending = [value]
     seen = set()
     while pending:
         member = pending.pop()
-        if isinstance(member, text_type):
+        if isinstance(member, scalar_types):
             return True
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
+                pending.extend(dict.keys(member))
                 pending.extend(dict.values(member))
             elif isinstance(member, list):
                 pending.extend(list.__iter__(member))
@@ -9165,9 +9206,9 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
         return {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
 
 
-def _decode_delegated_key(key, *, mapping_key=True):
+def _decode_delegated_key(key, *, mapping_key=True, native_text=_legacy_native_text):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part) for part in key)
+        return tuple(_decode_delegated_key(part, native_text=native_text) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
             return _FactKeyTemplate(key["fact_template"])
@@ -9177,6 +9218,10 @@ def _decode_delegated_key(key, *, mapping_key=True):
             return _dt.date(*map(int, key["date"].split("-")))
         if "range" in key:
             return range(*key["range"])
+        if "complex" in key:
+            return complex(*key["complex"])
+        if "native_text" in key:
+            return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
     return key
 
@@ -9245,13 +9290,9 @@ def _replace_delegated_values(value, replacements):
 
 
 def _restore_wire_scalars(value, scalars, *, native_text=_legacy_native_text):
-    def decode(scalar):
-        if "native_text" in scalar:
-            return native_text(*scalar["native_text"])
-        return _decode_delegated_key(scalar, mapping_key=False)
-
     return _replace_delegated_values(
-        value, ((path, decode(scalar)) for path, scalar in scalars))
+        value, ((path, _decode_delegated_key(scalar, mapping_key=False, native_text=native_text))
+                for path, scalar in scalars))
 
 
 def _restore_rescue_scalars(packed):
@@ -9268,19 +9309,21 @@ def _restore_agent_rescue_value(packed):
     return _mark_unsafe(restored)
 
 
-def _restore_delegated_mapping_keys(value, mapping_keys):
+def _restore_delegated_mapping_keys(value, mapping_keys, *, native_text=_legacy_native_text):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key): container[str(index)] for index, key in enumerate(keys)}
+        entries = {_decode_delegated_key(key, native_text=native_text): container[str(index)]
+                   for index, key in enumerate(keys)}
         container.clear()
         container.update(entries)
     return value
 
 
-def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None, preserve_scalars=False):
+def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
+                                preserve_scalars=False, native_text_type=None):
     """Materialize an agent-only alias after the controller asks for it."""
     try:
         if member is not None:
@@ -9302,7 +9345,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
                      else [reserve(index) for index in range(len(rendered))])
         else:
             slots = None
-        result = _pack_delegated_value(rendered if slots is None else slots, preserve_scalars=preserve_scalars)
+        result = _pack_delegated_value(rendered if slots is None else slots,
+                                       preserve_scalars=preserve_scalars, native_text_type=native_text_type)
         if slots is not None:
             result["lazy_members"] = True
             if isinstance(rendered, _HostVarView):
@@ -9318,7 +9362,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, metadata=None):
+                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -9365,6 +9409,10 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
                     metadata[key] = packed
+            elif template_metadata is not None and _contains_wire_types(value, _LegacyNativeText):
+                packed = _pack_delegated_value(value, native_text_type=_LegacyNativeText)
+                safe[key] = packed.pop("value")
+                template_metadata[key] = packed
             else:
                 safe[key] = json.loads(json.dumps(value, default=str))
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
@@ -9476,6 +9524,8 @@ def agent_main():
         # Only the agent has the play's bundled filters and lookup plugins.
         # Synchronize also reads connection and executable vars directly.
         action = (task.get("action") or "").rsplit(".", 1)[-1]
+        template_native_text = (action == "template" and _legacy_templating()
+                                and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
         missing_archive = bool(task.get("_missing_literal_unarchive_source"))
         if missing_archive:
             rt._executed_task_args = None
@@ -9495,13 +9545,14 @@ def agent_main():
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
         var_metadata = {} if missing_archive else None
+        template_metadata = {} if template_native_text else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   metadata=var_metadata),
+                                   metadata=var_metadata, template_metadata=template_metadata),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -9516,6 +9567,8 @@ def agent_main():
             host_metadata = {}
             frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, metadata=host_metadata)
             frame["host_metadata"] = host_metadata
+        if template_metadata:
+            frame["template_metadata"] = template_metadata
         if action == "template" and rt._copy_transfer_check_mode is not None:
             frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
         if lazy_play is not None and deferred:
@@ -9538,6 +9591,7 @@ def agent_main():
             # Transport can be lazy while Jinja resolves each referenced name.
             frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES))
         _chan_send(resp_fd, frame)
+        native_text_type = _LegacyNativeText if template_native_text else None
         reply = _chan_recv()
         while reply and reply.get("t") == "delegate_play_var":
             name = reply.get("name")
@@ -9551,9 +9605,11 @@ def agent_main():
                             template_vars[key] = _decode_iso_datetime(template_vars[key])
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                 fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
-                                                       preserve_scalars=missing_archive)
+                                                       preserve_scalars=missing_archive,
+                                                       native_text_type=native_text_type)
             elif members is not None and type(member) is int and 0 <= member < len(members):
-                fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
+                fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
+                                                       native_text_type=native_text_type)
             _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()
         if not reply or reply.get("t") != "delegate_result":
