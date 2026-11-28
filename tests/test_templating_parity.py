@@ -2453,21 +2453,28 @@ def test_absolute_dynamic_src_tree_over_the_size_limit_is_not_baked(tmp_path, mo
     assert "_baked" not in node
 
 
-def test_compiler_path_scans_preserve_carriage_return_in_controller_path(tmp_path):
+@pytest.mark.parametrize("separator", ["\r", "\u2028"], ids=["carriage-return", "unicode-line-separator"])
+def test_compiler_path_scans_preserve_resolved_controller_path(tmp_path, separator):
     import glob
 
     from ansiroll import loader
 
-    project = tmp_path / "project\rcheckout"
+    project = tmp_path / ("project" + separator + "checkout")
     templates = project / "templates"
     templates.mkdir(parents=True)
     fixture = templates / "app.j2"
     fixture.write_text("fixture")
     node = {}
 
-    assert loader._bake_absolute_tree(node, str(templates) + "/{{ item }}.j2", str(project), False)
+    path_vars = {"playbook_dir": str(project)}
+    assert loader._bake_absolute_tree(
+        node, str(templates) + "/{{ item -}} .j2", str(project), False,
+        source="{{ playbook_dir }}/templates/{{ item -}} .j2", path_vars=path_vars,
+    )
     assert node["_baked"] == {str(fixture): "fixture"}
-    assert loader._vars_file_glob_pattern(str(project / "vars-{{ item }}.yml")) == (
+    assert loader._vars_file_glob_pattern(
+        str(project / "vars-{{ item -}} .yml"), "{{ playbook_dir }}/vars-{{ item -}} .yml", path_vars,
+    ) == (
         glob.escape(str(project)) + "/vars-*.yml"
     )
 
@@ -2548,20 +2555,20 @@ def test_playbook_dir_attribute_of_another_var_bakes_role_tree(tmp_path):
     assert dest.read_text() == "value=2"
 
 
-def _role_template_task(tmp_path, src, files):
+def _role_template_task(tmp_path, src, files, *, role="a"):
     dest = tmp_path / "rendered.txt"
     playbook = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
-  roles: [a]
-""", dict({
-        "roles/a/tasks/main.yml": """
+  roles: [%s]
+""" % json.dumps(role), dict({
+        f"roles/{role}/tasks/main.yml": """
 - template:
     src: %s
     dest: %s
 """ % (json.dumps(src), json.dumps(str(dest))),
-        "roles/a/defaults/main.yml": "name: conf\nmy_abs_dir: %s\n" % json.dumps(str(tmp_path / "abs")),
-        "roles/a/templates/other.j2": "unused",
+        f"roles/{role}/defaults/main.yml": "name: conf\nmy_abs_dir: %s\n" % json.dumps(str(tmp_path / "abs")),
+        f"roles/{role}/templates/other.j2": "unused",
     }, **files))
     plays, _ = parse_playbook(str(playbook))
     task = next(t for block in plays[0]["tasks"] for t in block.get("block", [])
@@ -2593,6 +2600,19 @@ def test_dynamic_role_path_src_is_baked_under_its_absolute_path(tmp_path):
     dest.unlink()
     assert _ansiroll(playbook, tmp_path) == expected
     assert dest.read_text() == "value=2"
+
+
+def test_dynamic_role_path_src_keeps_resolved_directory_whitespace(tmp_path):
+    playbook, dest, task = _role_template_task(tmp_path, "{{ role_path }}{{- name }}/file.j2", {
+        "roles/service conf/file.j2": "fixture",
+        "roles/service-other/file.j2": "unrelated",
+    }, role="service ")
+    assert task["_baked"] == {str(tmp_path / "roles/service conf/file.j2"): "fixture"}
+    expected = _ansible(playbook, tmp_path)
+    assert dest.read_text() == "fixture"
+    dest.unlink()
+    assert _ansiroll(playbook, tmp_path) == expected
+    assert dest.read_text() == "fixture"
 
 
 def test_role_path_src_is_resolved_at_compile_time(tmp_path):
