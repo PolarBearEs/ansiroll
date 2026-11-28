@@ -1005,6 +1005,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     config_names = _controller_config_names(lookup_sources)
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
+    if core_version < (2, 19):
+        config_names.add("STRING_TYPE_FILTERS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if legacy_defaults:
@@ -1673,8 +1675,8 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True):
-    """Mark untrusted values and preserve authored template keys in mappings."""
+def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native_text_type=None):
+    """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
     from .runtime import _FactKeyTemplate
 
     try:
@@ -1687,11 +1689,14 @@ def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True):
             return not TrustedAsTemplate.is_tagged_on(v)
 
     def walk(v):
+        if native_text_type is not None and isinstance(v, native_text_type):
+            return v
         if tag_values and isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
             return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+                    and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
