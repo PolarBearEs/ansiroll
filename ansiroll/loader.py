@@ -3261,7 +3261,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         if literal_copy is not None:
             args["copy"] = literal_copy
     if action.split(".")[-1] == "assert" and "that" in args:
-        args["that"] = _conditions(args["that"])
+        authored = args["that"]
+        conditions = _conditions(authored)
+        args["that"] = conditions[0] if isinstance(authored, str) else conditions
 
     node = {
         "type": "task",

@@ -3798,6 +3798,7 @@ def test_include_apply_vars_select_nested_filename_in_native_scope(tmp_path, use
 def test_include_apply_vars_normalize_bare_mapping_keys(tmp_path, use_strategy, expression):
     # Modern Core can read the keys even when a mapping value is undefined.
     mapping_value = "'{{ unused_value }}'" if MODERN_TEMPLATING else "present"
+    comparison = "mapping.keys()" if MODERN_TEMPLATING else "['prod', 'stage']"
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -3814,10 +3815,42 @@ def test_include_apply_vars_normalize_bare_mapping_keys(tmp_path, use_strategy, 
 """.replace("MAPPING_VALUE", mapping_value).replace("KEY_EXPRESSION", expression), {
         "child.yml": """
 - debug: {msg: '{{ label | type_debug }}'}
-  when: label == ['prod', 'stage']
-""",
+  when: label == EXPECTED
+""".replace("EXPECTED", comparison),
     }, use_strategy=use_strategy)
     assert messages == ["list"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core conditional and padding semantics")
+def test_include_apply_key_view_padding_and_empty_condition(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    mapping: {prod: present, stage: present}
+  tasks:
+    - include_tasks:
+        file: child.yml
+        apply:
+          vars:
+            padded: ' {{ mapping.keys() }}'
+            empty: '{{ {}.keys() }}'
+""", {"child.yml": """
+- debug: {msg: '{{ padded | type_debug }}'}
+- debug: {msg: unexpected}
+  when: '{{ empty }}'
+- assert:
+    that: ['{{ empty }}']
+  ignore_errors: true
+- assert:
+    that: '{{ empty }}'
+    success_msg: expanded
+"""})
+    _, native_recap = _ansible(path, tmp_path)
+    messages, recap = _ansiroll(path, tmp_path)
+    assert recap == native_recap
+    assert [message for message in messages if message not in ("Assertion failed", "expanded")] == ["str"]
+    assert (recap[4], recap[6]) == ("1", "1")
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core prepares non-looped apply vars at inclusion")

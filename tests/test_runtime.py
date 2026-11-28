@@ -3020,10 +3020,7 @@ def test_assert_evaluates_indirected_expression_lists():
         _task(
             "1", "indirected false assertion", "assert",
             args={
-                "that": [{
-                    "__ansiroll_trusted_condition__":
-                        "{{ list_of_false_expressions }}"
-                }]
+                "that": {"__ansiroll_trusted_condition__": "{{ list_of_false_expressions }}"}
             },
             register="bang",
             failed_when=["bang is not failed"],

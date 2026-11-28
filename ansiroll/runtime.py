@@ -3588,11 +3588,15 @@ def _resume_scoped_generator(generator, templater, converted):
     return (yield from _ScopedGenerator(generator, templater, converted))
 
 
+def _normalize_modern_keys(value):
+    return list(value) if isinstance(value, KeysView) and _core_at_least(2, 19) else value
+
+
 def _wrap_filter(fn):
     """Filter errors are captured, not raised (they surface when used)."""
     def wrapped(*a, **k):
         try:
-            return fn(*a, **k)
+            return _normalize_modern_keys(fn(*a, **k))
         except Exception as e:
             return _captured_jinja_error(e)
     return wrapped
@@ -3769,6 +3773,10 @@ class _AnsirollContext(jinja2.runtime.Context):
                 value = templater.resolve_variable(
                     key, value, context, strict=self.environment.undefined is _StrictAnsirollUndefined)
         return _keyword_omit_value(value, self.parent)
+
+
+    def call(__self, __obj, *args, **kwargs):
+        return _normalize_modern_keys(super().call(__obj, *args, **kwargs))
 
 
 class _KeywordContext(_AnsirollContext):
@@ -4540,6 +4548,12 @@ class _Templater:
             # the keys keeps unused mapping values lazy.
             if file_newline is None and isinstance(result, KeysView):
                 result = list(result)
+                if _legacy_templating() and expr is not None and not legacy_bare and text != stripped:
+                    tokens = list(env.lex(text))
+                    prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                    if prefix or suffix:
+                        result = prefix + str(result) + suffix
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -4910,13 +4924,15 @@ class Runtime:
         finally:
             self._strict_var_resolution = previous
 
-    def when(self, conds, ctx, strict=False, keyword="when"):
+    def when(self, conds, ctx, strict=False, keyword="when", *, expand_assert_list=None):
         """All conditions true?  An evaluation error raises: the raw error in
         strict mode (changed_when/failed_when), else ConditionalError, which
         fails the task like Ansible instead of silently skipping it."""
+        if expand_assert_list is None:
+            expand_assert_list = keyword is None
         for cond in (conds or []):
             try:
-                if not self._condition(cond, ctx, strict, keyword):
+                if not self._condition(cond, ctx, strict, keyword, expand_assert_list=expand_assert_list):
                     return False
             except ConditionalError:
                 raise
@@ -4932,7 +4948,7 @@ class Runtime:
         config = ctx.get("__ansiroll_controller_config") or {}
         return _to_bool(config.get("ALLOW_BROKEN_CONDITIONALS", False))
 
-    def _condition(self, cond, ctx, strict=False, keyword="when"):
+    def _condition(self, cond, ctx, strict=False, keyword="when", *, expand_assert_list=False):
         modern = _core_at_least(2, 19)
         until = keyword == "until"
         # Modern `until` resolves variables strictly: an undefined one is an error, not a falsy result.
@@ -4966,9 +4982,9 @@ class Runtime:
             # example `that: "{{ expression_list }}"`). Evaluate the
             # resolved members as conditions rather than treating the
             # non-empty list itself as truthy.
-            if (keyword is None or not modern) and not until and isinstance(result, (list, tuple)):
+            if expand_assert_list and isinstance(result, (list, tuple)):
                 return self.when(list(result), ctx, strict=strict,
-                                 keyword=keyword)
+                                 keyword=keyword, expand_assert_list=False)
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
@@ -7300,10 +7316,11 @@ class Runtime:
             # `that` entries are expressions, never pre-templated (a templated
             # string would be untrusted input to the evaluator).
             tests = (task.get("args") or {}).get("that", args.get("that", []))
-            if isinstance(tests, str):
+            expand_assert_list = isinstance(tests, (str, dict))
+            if expand_assert_list:
                 tests = [tests]
             try:
-                ok = self.when(tests, ctx, keyword=None)
+                ok = self.when(tests, ctx, keyword=None, expand_assert_list=expand_assert_list)
             except ConditionalError as ex:
                 return {"failed": True, "changed": False, "msg": str(ex)}
             if ok:
