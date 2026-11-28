@@ -25,6 +25,7 @@ import base64
 import errno
 import json
 import inspect
+import locale
 import os
 import re
 import shlex
@@ -1747,8 +1748,12 @@ class StrategyModule(StrategyBase):
             "_INJECTED_VAR_SCALARS = __import__('json').loads(%r)\n"
             "_INJECTED_LOOP_ITEMS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
+            "_INJECTED_TIME_LOCALE = %r\n"
+            "_INJECTED_TIMEZONE_NAMES = %r\n"
             % (host.name, blob, extra_blob, override_blob, rescue_blob,
-               json.dumps(mapping_keys), json.dumps(scalars), json.dumps((loop_items, references)), become_pass)
+               json.dumps(mapping_keys), json.dumps(scalars), json.dumps((loop_items, references)), become_pass,
+               locale.setlocale(locale.LC_TIME),
+               ("UTC", "GMT", *filter(None, time.tzname[:2 if time.daylight else 1])))
         )
 
     def _connect(self, host, play_context, hv, templar=None):
