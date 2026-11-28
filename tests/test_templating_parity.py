@@ -193,6 +193,24 @@ def test_to_datetime_filter_uses_environment_time_locale(tmp_path, monkeypatch, 
     assert messages == ["month=2"]
 
 
+def test_to_datetime_filter_uses_controller_timezone(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "EST5EDT")
+    wrapper = tmp_path / "agent-python"
+    wrapper.write_text("#!/bin/sh\nexport TZ=UTC0\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
+    wrapper.chmod(0o755)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "hour={{ ('2024-02-29 12:00:00 EST' | to_datetime('%Y-%m-%d %H:%M:%S %Z')).hour }}"
+    - stat: {path: "{{ playbook_dir }}"}
+""")
+    expected = _ansible(path, tmp_path, interpreter=str(wrapper))
+    assert expected[0] == ["hour=12"]
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper)) == expected
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("custom_path", [True, False], ids=["custom", "omit"])
 def test_implicit_setup_respects_gather_subset_and_fact_path(tmp_path, monkeypatch, use_strategy, custom_path):

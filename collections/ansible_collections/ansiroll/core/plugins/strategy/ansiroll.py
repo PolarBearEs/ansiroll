@@ -912,9 +912,33 @@ class StrategyModule(StrategyBase):
         to = frame.get("to")
         to = self._t(templar, to) if isinstance(to, str) else to
         local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
+        task_key = frame.get("runtime_id") or frame.get("uuid")
+        source_task = (task_map or {}).get(task_key)
+        if local and frame.get("become_omitted"):
+            from ansiroll.runtime import _boolean
+
+            # A local delegate uses its own connection variables and credentials.
+            become_pass = None
+            target = self._inventory.get_host(to)
+            if target is not None:
+                try:
+                    target_vars = self._variable_manager.get_vars(play=self._cur_play, host=target, task=source_task)
+                    target_vars["inventory_hostname"] = hv.get("inventory_hostname", host.name)
+                    target_templar = self._mk_templar(target_vars)
+                    inventory_become = target_vars.get("ansible_become")
+                    if inventory_become is not None:
+                        if target_templar is not None:
+                            inventory_become = target_templar.template(inventory_become)
+                        frame = dict(frame, become=_boolean(inventory_become, strict=True))
+                    if frame.get("become"):
+                        user = target_vars.get("ansible_become_user")
+                        if user is not None:
+                            user = target_templar.template(user) if target_templar is not None else user
+                            frame = dict(frame, become_user=user)
+                        become_pass = self._resolve_become_password(target_vars, target_templar)
+                except (AnsibleError, TypeError) as ex:
+                    return {"failed": True, "changed": False, "msg": "Failed to resolve ansible_become: %s" % ex}
         if action == "template" and local:
-            task_key = frame.get("runtime_id") or frame.get("uuid")
-            source_task = (task_map or {}).get(task_key)
             return self._run_local_template(frame, become_pass, resolve_play_var, source_task=source_task)
         if frame.get("fallback") or not local:
             reason = ("delegate_to: %s (non-local delegation)" % to if to
@@ -1457,6 +1481,8 @@ class StrategyModule(StrategyBase):
         return result
 
     def _local_runtime(self, become_pass):
+        if self._local_rt is not None and self._local_rt.become_password != become_pass:
+            self._close_local_runtime()
         if self._local_rt is None:
             from ansiroll.runtime import Runtime
             self._local_rt = Runtime(self._modules, self._ansiballz,
@@ -1692,9 +1718,11 @@ class StrategyModule(StrategyBase):
             "_INJECTED_LOOP_ITEMS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
             "_INJECTED_TIME_LOCALE = %r\n"
+            "_INJECTED_TIMEZONE_NAMES = %r\n"
             % (host.name, blob, extra_blob, override_blob, json.dumps(override_scalars),
                rescue_blob, json.dumps(mapping_keys), json.dumps((loop_items, references)), become_pass,
-                locale.setlocale(locale.LC_TIME))
+                locale.setlocale(locale.LC_TIME),
+                ("UTC", "GMT", *filter(None, time.tzname[:2 if time.daylight else 1])))
         )
 
     def _connect(self, host, play_context, hv, templar=None):

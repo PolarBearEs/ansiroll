@@ -143,17 +143,30 @@ def test_to_datetime_legacy_offset_leaves_trailing_format_fields(monkeypatch):
 
 
 @pytest.mark.parametrize("offset", ["+02:30:45.123", "-00:00:00.2", "-023045.12"])
-def test_to_datetime_legacy_offset_seconds_preserve_instant(monkeypatch, offset):
+def test_to_datetime_legacy_subminute_offsets_fail_explicitly(monkeypatch, offset):
     monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
     stamp = "2024-02-29 " + offset
     pattern = "%Y-%m-%d %z"
-    assert runtime._f_to_datetime(stamp, pattern) == datetime.strptime(stamp, pattern)
+    with pytest.raises(ValueError, match="cannot represent a UTC offset with seconds or fractions"):
+        runtime._f_to_datetime(stamp, pattern)
 
 
 def test_to_datetime_legacy_offset_rejects_inconsistent_colons(monkeypatch):
     monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
     with pytest.raises(ValueError, match="does not match format"):
         runtime._f_to_datetime("+02:00000", "%z%f")
+
+
+def test_to_datetime_uses_controller_timezone_names(monkeypatch):
+    monkeypatch.setattr(runtime, "_INJECTED_TIMEZONE_NAMES", ("UTC", "GMT", "EST", "EDT"), raising=False)
+    stamp = "2024-02-29 12:00:00 EST"
+    pattern = "%Y-%m-%d %H:%M:%S %Z"
+    assert runtime._f_to_datetime(stamp, pattern) == datetime(2024, 2, 29, 12)
+    value = runtime._f_to_datetime(stamp + " -0500", pattern + " %z")
+    assert value.tzname() == "EST"
+    assert value.utcoffset() == timedelta(hours=-5)
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("2024-02-29 12:00:00 PST", pattern)
 
 
 @pytest.mark.parametrize("expr,ctx,expected", [
