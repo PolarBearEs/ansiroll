@@ -9069,13 +9069,15 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, use_original_args=False):
+                   lazy_play=None, controller_vars=None, mapping_keys=None):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
+        if mapping_keys is not None and key == "hostvars":
+            continue  # The native executor retains the inventory's host scope.
         if key == "omit" and deferred is not None and key not in resolve_keys:
             continue
         try:
@@ -9090,7 +9092,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 elif isinstance(value, _RegisteredResult) or (
                         isinstance(value, _NO_TEMPLATE) and _looks_templated(value)):
                     deferred[key] = "data"
-                elif use_original_args and key != "hostvars" and value == _delegate_template_value(value):
+                elif mapping_keys is not None and value == _delegate_template_value(value):
                     # The controller can reuse an identical authored value, provided
                     # serialization is not erasing runtime template-data markers.
                     deferred[key] = "original"
@@ -9109,7 +9111,12 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            safe[key] = json.loads(json.dumps(value, default=str))
+            if mapping_keys is not None and _contains_typed_mapping_keys(value):
+                packed = _pack_delegated_value(value)
+                safe[key] = packed["value"]
+                mapping_keys[key] = packed.get("mapping_keys", ())
+            else:
+                safe[key] = json.loads(json.dumps(value, default=str))
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
             continue
     return safe
@@ -9235,13 +9242,14 @@ def agent_main():
         deferred = {} if resolve_keys is not None else None
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+        mapping_keys = {} if missing_archive else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   use_original_args=missing_archive),
+                                   mapping_keys=mapping_keys),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -9251,6 +9259,15 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
+        if missing_archive:
+            frame["var_mapping_keys"] = mapping_keys
+            host_updates = {**rt._module_fact_layer, **rt._include_vars_layer, **rt._set_fact_overrides}
+            if rt._module_fact_layer:
+                host_updates.setdefault("ansible_facts", rt.vars.get("ansible_facts", {}))
+            host_mapping_keys = {}
+            frame["host_updates"] = _delegate_vars(host_updates, mapping_keys=host_mapping_keys)
+            frame["host_mapping_keys"] = host_mapping_keys
+            frame["host_included_vars"] = sorted(rt._include_vars_layer.keys() - rt._set_fact_overrides.keys())
         if action == "template" and rt._copy_transfer_check_mode is not None:
             frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
         if lazy_play is not None and deferred:

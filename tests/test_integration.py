@@ -5872,10 +5872,11 @@ def test_strategy_missing_literal_unarchive_source_keeps_delegation_on_target(tm
     (tmp_path / "marker").touch()
     inventory = tmp_path / "inventory"
     inventory.write_text(
-        "target ansible_connection=local\n"
+        "target\n"
         "delegate ansible_connection=local ansible_shell_type=ansiroll_missing_shell\n"
     )
     playbook = """- hosts: target
+  connection: local
   gather_facts: false
   vars:
     ansiroll_delegate_on_target: true
@@ -5885,6 +5886,7 @@ def test_strategy_missing_literal_unarchive_source_keeps_delegation_on_target(tm
         dest: "{{ playbook_dir }}"
         creates: "{{ playbook_dir }}/marker"
       delegate_to: delegate
+      connection: ansiroll_missing_connection
     - ansible.builtin.file:
         path: "{{ playbook_dir }}/result"
         state: touch
@@ -5895,6 +5897,45 @@ def test_strategy_missing_literal_unarchive_source_keeps_delegation_on_target(tm
     assert result.returncode == 0, output
     assert "skipped, since %s exists" % (tmp_path / "marker") in output, output
     assert (tmp_path / "result").is_file()
+
+
+def test_strategy_missing_literal_unarchive_source_records_the_launched_ssh_route(monkeypatch):
+    mod = _load_strategy_module()
+    strategy = mod.StrategyModule.__new__(mod.StrategyModule)
+    strategy._cur_play = SimpleNamespace(connection="ssh")
+    strategy._controller_only_play = False
+    strategy._delegate_on_target = True
+    strategy._missing_literal_unarchive_tasks = {"archive"}
+    host = SimpleNamespace(name="target")
+    play_context = SimpleNamespace()
+    inventory = {
+        "ansible_host": "target.invalid",
+        "ansible_ssh_host": "other.invalid",
+        "ansible_user": "target-user",
+        "ansible_ssh_user": "other-user",
+        "ansible_port": 2222,
+        "ansible_ssh_port": 22,
+    }
+
+    def connect(_host, context, _variables, _templar):
+        context.connection = "ssh"
+        context.remote_addr = "target.invalid"
+        context.remote_user = "target-user"
+        context.port = 2222
+        return SimpleNamespace()
+
+    monkeypatch.setattr(strategy, "_connect", connect)
+    monkeypatch.setattr(mod, "_build_ssh_command", lambda *_args: ["ssh"])
+    monkeypatch.setattr(mod, "_Channel", lambda *_args, **_kwargs: None)
+    strategy._open_channel(host, play_context, inventory, None)
+
+    assert strategy._archive_target_vars == {
+        "ansible_connection": "ssh",
+        "ansible_host": "target.invalid",
+        "ansible_user": "target-user",
+        "ansible_port": 2222,
+    }
+    assert inventory["ansible_ssh_port"] == 22
 
 
 @pytest.mark.parametrize("use_alias", [False, True])
@@ -5984,6 +6025,45 @@ def test_strategy_missing_literal_unarchive_source_keeps_role_and_runtime_vars(t
         output = result.stdout + result.stderr
         assert result.returncode == 0, "%s: %s" % (strategy, output)
         assert "skipped, since %s exists" % (tmp_path / "marker") in output, output
+
+
+@pytest.mark.parametrize("guard", [
+    "{{ hostvars[inventory_hostname].marker_from_inventory }}",
+    "{{ hostvars[inventory_hostname].live_marker }}",
+    "{{ item[1] }}",
+    "{{ vars.vars.marker_from_inventory }}",
+])
+def test_strategy_missing_literal_unarchive_source_uses_native_variable_scope(tmp_path, guard):
+    from ansiroll.loader import _core_version
+
+    if "vars.vars" in guard and _core_version() < (2, 20):
+        pytest.skip("nested vars snapshot requires Ansible Core 2.20+")
+    marker = tmp_path / "marker"
+    marker.touch()
+    inventory = tmp_path / "inventory"
+    inventory.write_text("target marker_from_inventory=%s\n" % marker)
+    playbook = """- hosts: target
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.builtin.set_fact:
+        live_marker: "{{ playbook_dir }}/marker"
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: "{{ playbook_dir }}"
+        creates: "%s"
+""" % guard
+    if "hostvars" in guard:
+        playbook += '      vars:\n        marker_from_inventory: "{{ playbook_dir }}/absent"\n'
+    if "item" in guard:
+        playbook += '      loop:\n        - 1: "{{ playbook_dir }}/marker"\n'
+
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-v", inventory=str(inventory),
+                                    environment={"ANSIBLE_STRATEGY": strategy})
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, "%s: %s" % (strategy, output)
+        assert "skipped, since %s exists" % marker in output, output
 
 
 def test_standalone_task_omit_preserves_invocation_check_mode(tmp_path):
