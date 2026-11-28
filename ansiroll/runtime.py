@@ -757,17 +757,16 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                 try:
                     env = _AnsirollEnvironment()
                     body = env.parse_inline("{{ " + source + " }}").body
-                    padded = value != value.strip() and any(
-                        kind == "data" for _, kind, _ in env.for_inline(value).lex(value))
+                    tokens = list(env.for_inline(value).lex(value)) if value != value.strip() else []
+                    prefix = tokens[0][2] if tokens and tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens and tokens[-1][1] == "data" else ""
                 except jinja2.TemplateSyntaxError:
                     return unknown
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
                     rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
                     config = template_variables.get("__ansiroll_controller_config") or {}
                     if isinstance(rendered, str) and _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
-                        if padded:
-                            return unknown
-                        return _finalize_legacy_native_text(rendered, value)
+                        return _finalize_legacy_native_text(prefix + rendered + suffix, value)
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator

@@ -196,9 +196,10 @@ def test_implicit_setup_replays_timeout_with_inline_backslash_alias(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core keeps text output as text")
-@pytest.mark.parametrize("alias", [r'''{{ '"\t"' }}''', r''' {{- '"\t"' }}'''])
+@pytest.mark.parametrize("alias", [r'''{{ '"\t"' }}''', r''' {{- '"\t"' }}''', r'''{{ '"\t"' }} '''])
 def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, monkeypatch, alias):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
     monkeypatch.setenv("ANSIROLL_NATIVE_SETUP_SUBSET", "min")
     expected = '"\t"' if Version(__version__) >= Version("2.14.1") else "\t"
     messages, recap = _assert_parity(tmp_path, """
@@ -215,6 +216,27 @@ def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, 
        .replace("EXPECTED", json.dumps(expected)))
     assert messages == ["gathered"]
     assert recap == ("2", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14.1"),
+                    reason="legacy native Core preserves quoted string results")
+def test_implicit_setup_replays_timeout_with_trailing_native_alias(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  gather_subset: [min]
+  vars:
+    seconds: 20
+    alias: ALIAS
+  gather_timeout: >-
+    {{ seconds if alias == '"min"' else lookup('fixture_unused_timeout') }}
+  tasks:
+    - debug: {msg: gathered}
+""".replace("ALIAS", json.dumps('''{{ '"min"' }} ''')), extra_vars={"seconds": 30})
+    assert messages == ["gathered"]
+    assert recap[3] == "0"
 
 
 def test_deferred_vars_file_inline_backslash_in_literal_name(tmp_path):
