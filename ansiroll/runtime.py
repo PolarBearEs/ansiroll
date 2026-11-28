@@ -2898,9 +2898,15 @@ class _LazyMappingEntries(MutableSequence):
         if key not in self._entries:
             value = self._mapping._resolve(key, self._sources[key])
             self._entries[key] = (key, value) if self._include_keys else value
-        value = self._entries[key]
-        if self._include_keys:
-            self._mapping._rt.templater._observe_untrusted(key)
+        return self._observe_entry(self._entries[key])
+
+    def _observe_entry(self, value):
+        observe = self._mapping._rt.templater._observe_untrusted
+        if self._include_keys and isinstance(value, tuple):
+            for member in value:
+                observe(member)
+        else:
+            observe(value)
         return value
 
     def _materialize(self):
@@ -2912,13 +2918,14 @@ class _LazyMappingEntries(MutableSequence):
         return len(self._keys if self._values is None else self._values)
 
     def __iter__(self):
-        if self._values is not None:
-            return iter(self._values)
-        return (self._entry(key) for key in self._keys)
+        index = 0
+        while index < len(self):
+            yield self[index]
+            index += 1
 
     def __contains__(self, item):
         if self._values is not None:
-            return item in self._values
+            return super().__contains__(item)
         if not self._include_keys:
             return super().__contains__(item)
         if not isinstance(item, tuple) or len(item) != 2:
@@ -2935,7 +2942,10 @@ class _LazyMappingEntries(MutableSequence):
 
     def __getitem__(self, index):
         if self._values is not None:
-            return self._values[index]
+            value = self._values[index]
+            if isinstance(index, slice):
+                return [self._observe_entry(entry) for entry in value]
+            return self._observe_entry(value)
         if isinstance(index, slice):
             return [self._entry(key) for key in self._keys[index]]
         return self._entry(self._keys[index])

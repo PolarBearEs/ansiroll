@@ -5125,6 +5125,40 @@ def test_lazy_mapping_iteration_resolves_only_consumed_entries(method, first, fu
     assert calls == ["alpha", "beta"]
 
 
+@pytest.mark.parametrize("with_keys", [False, True])
+def test_mapping_entry_reads_observe_cached_values(monkeypatch, with_keys):
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"sample": "fixture"}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=with_keys)
+    entries[0]
+    observed = []
+    monkeypatch.setattr(runtime.templater, "_observe_untrusted", lambda value: observed.append(value) or value)
+
+    entries[0]
+    assert "fixture" in observed
+    entries.append(("other", "literal") if with_keys else "literal")
+    observed.clear()
+    entries[0]
+    assert "fixture" in observed
+
+
+def test_mapping_entry_iterator_follows_mutations_after_first_read():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=True)
+    iterator = iter(entries)
+    assert next(iterator) == ("first", 1)
+
+    entries.pop()
+    entries.append(("third", 3))
+
+    assert list(iterator) == [("third", 3)]
+
+
 @pytest.mark.parametrize("arguments, expected, seen", [
     ("'a', 0, 1", 0, ["a"]),
     ("'b', -2, -1", 1, ["b"]),
