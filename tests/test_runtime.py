@@ -5148,6 +5148,34 @@ def test_lazy_list_index_resolves_only_the_window(arguments, expected, seen):
     assert calls == seen
 
 
+def test_lazy_snapshot_sort_reads_members_before_sorting(monkeypatch):
+    from ansiroll.runtime import _LazyListSnapshot, _LazyTplList
+
+    source = _LazyTplList(["length", 1], Runtime({}, "", {}), {})
+    rows = _LazyListSnapshot(source, list.copy(source))
+    monkeypatch.setattr(rows, "_read_member", lambda value: len(rows) if value == "length" else value)
+
+    rows.sort()
+
+    assert list.copy(rows) == [1, "length"]
+    assert list(rows) == [1, 2]
+
+
+def test_lazy_snapshot_index_sees_members_appended_during_search(monkeypatch):
+    from ansiroll.runtime import _LazyListSnapshot, _LazyTplList
+
+    source = _LazyTplList([1, 2], Runtime({}, "", {}), {})
+    rows = _LazyListSnapshot(source, list.copy(source))
+
+    def read(value):
+        if value == 1:
+            rows.append(3)
+        return value
+
+    monkeypatch.setattr(rows, "_read_member", read)
+    assert rows.index(3) == 2
+
+
 @pytest.mark.parametrize("settings, member, whole", [
     ({"used": "ready", "unused": "{{ lookup('probe') }}"}, ".used", {"used": "ready", "unused": "unused"}),
     (["ready", "{{ lookup('probe') }}"], "[0]", ["ready", "unused"]),
