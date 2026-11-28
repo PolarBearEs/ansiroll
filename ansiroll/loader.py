@@ -816,7 +816,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     hash_scope = {} if ordered_vars_files is not None and C.DEFAULT_HASH_BEHAVIOUR == "merge" else None
     play_vars = _resolved_play_vars(
         play, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
-    deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
+    deferred = _deferred_vars_files(play, basedir, unresolved_vars_files, replay_patterns=ordered_vars_files is not None)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
         deferred[index].setdefault("checked_paths", {}).update(checked_paths)
@@ -982,11 +982,6 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         result["_gather_compile_vars"] = play_vars
         result["_gather_hash_scope"] = hash_scope
     if ordered_vars_files and unresolved_vars_files:
-        for entry in deferred:
-            entry["glob_patterns"] = {
-                name: _vars_file_glob_pattern(name) for name in entry["names"]
-                if _is_templated(name) and name not in entry.get("unmodeled", ())
-            }
         result["ordered_vars_files"] = [
             deferred[entry] if isinstance(entry, int) else {"static_vars": entry}
             for entry in ordered_vars_files
@@ -1374,10 +1369,62 @@ def _load_vars_file(play, path):
         return play._loader.load_from_file(path)
 
 
-def _vars_file_glob_pattern(name):
+def _inline_path_literals(source, *, block_tags=False, path_vars=None):
+    """Return the literal text between dynamic tags, with Jinja whitespace controls applied."""
+    from jinja2 import TemplateSyntaxError
+
+    # A literal carriage return in the source may be part of a filesystem path.
+    if "\r" in source:
+        return None
+    env = _vars_filename_template_environment()
+    if not env.keep_trailing_newline:
+        env = env.overlay(keep_trailing_newline=True)
+    parts = [""]
+    kind = "data"
+    try:
+        tokens = iter(env.lex(source))
+        for _, kind, value in tokens:
+            if kind == "data":
+                parts[-1] += value
+            elif kind == "variable_begin":
+                opening = value
+                expression = []
+                for _, kind, value in tokens:
+                    if kind == "variable_end":
+                        break
+                    if kind != "whitespace":
+                        expression.append(value)
+                else:
+                    return None
+                # Expand the same bare magic variables as the existing source
+                # substitution. Their path text is output, outside the lexer.
+                path = (path_vars.get(expression[0])
+                        if path_vars and opening == "{{" and value == "}}" and len(expression) == 1 else None)
+                if path is None:
+                    parts.append("")
+                else:
+                    parts[-1] += path
+            elif block_tags and kind == "block_end":
+                parts.append("")
+            elif kind in ("comment_begin", "raw_begin") or (not block_tags and kind == "block_begin"):
+                return None
+    except TemplateSyntaxError:
+        return None
+    # An unfinished tag can leave the lexer at EOF without raising.
+    return parts if kind in ("data", "variable_end", "block_end") else None
+
+
+def _vars_file_glob_pattern(name, source, path_vars, *, expand_home=False):
     import glob
 
-    return "*".join(glob.escape(part) for part in re.split(r"{{.*?}}|{%.*?%}", name, flags=re.S))
+    parts = _inline_path_literals(source, block_tags=True, path_vars=path_vars)
+    expanded = os.path.expanduser(name) if expand_home else name
+    # A leading trim must not turn a relative scan into a wildcard directory scan.
+    if parts is None or (not parts[0] and name[:1].isspace() and any(os.path.sep in part for part in parts[1:])):
+        parts = re.split(r"{{.*?}}|{%.*?%}", expanded, flags=re.S)
+    elif expanded != name:
+        parts[0] = os.path.expanduser(parts[0])
+    return "*".join(glob.escape(part) for part in parts)
 
 
 def _vars_file_has_dynamic_directory(name):
@@ -1418,7 +1465,7 @@ def _finite_vars_file_names(source):
         return None
 
 
-def _deferred_vars_files(play, basedir, entries):
+def _deferred_vars_files(play, basedir, entries, *, replay_patterns=False):
     """Bundle every file a vars_files entry left to the runtime could select, keyed by path.
 
     A templated name matches files by turning each template into a glob ``*``, so it cannot select a file
@@ -1436,12 +1483,15 @@ def _deferred_vars_files(play, basedir, entries):
         dirs, subdir = [basedir], None
     dirs = [os.path.normpath(d) for d in dirs]
     deferred = []
+    path_vars = {"playbook_dir": basedir}
     for entry in entries:
-        names = [re.sub(r"{{\s*playbook_dir\s*}}", basedir, name) for name in _as_list(entry) if isinstance(name, str)]
+        sources = [name for name in _as_list(entry) if isinstance(name, str)]
+        names = [_PLAYBOOK_DIR_RE.sub(lambda _m: basedir, source) for source in sources]
         files = {}
         checked_paths = {}
         unmodeled = []
-        for position, name in enumerate(names):
+        glob_patterns = {}
+        for position, (source, name) in enumerate(zip(sources, names)):
             if _vars_file_has_dynamic_directory(name):
                 unmodeled.append(name)
                 continue
@@ -1461,7 +1511,9 @@ def _deferred_vars_files(play, basedir, entries):
                 # Ansible can consider any remaining first-found candidates.
                 names = names[:position + 1]
                 break
-            pattern = _vars_file_glob_pattern(os.path.expanduser(name))
+            pattern = _vars_file_glob_pattern(name, source, path_vars, expand_home=True)
+            if replay_patterns:
+                glob_patterns[name] = _vars_file_glob_pattern(name, source, path_vars)
             finite_names = _finite_vars_file_names(name) if _is_templated(name) else None
             variants = ([(expanded, glob.escape(expanded)) for candidate in finite_names
                          if os.pardir not in candidate.split(os.path.sep)
@@ -1482,6 +1534,8 @@ def _deferred_vars_files(play, basedir, entries):
                     if found not in files and (os.path.isfile(found) or os.path.isdir(found)):
                         files[found] = _bundled_vars_file(play, found)
         entry = {"names": names, "dirs": dirs, "subdir": subdir, "files": files}
+        if replay_patterns:
+            entry["glob_patterns"] = glob_patterns
         if checked_paths:
             entry["checked_paths"] = checked_paths
         if any(name.startswith("~/") for name in names):
@@ -3690,9 +3744,11 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     ))
     # playbook_dir is the controller's playbook directory, so it is known now. The runtime renders it to the
     # same path, which then matches the baked key.
+    path_vars = {"playbook_dir": basedir}
     src = _PLAYBOOK_DIR_RE.sub(lambda _m: basedir, src)
     role_path = getattr(getattr(task, "_role", None), "_role_path", None)
     if role_path:
+        path_vars["role_path"] = role_path
         src = _ROLE_PATH_RE.sub(lambda _m: role_path, src)
 
     decrypt = args.get("decrypt", True)
@@ -3707,7 +3763,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         if isinstance(loop, list) and _only_item(src):
             for it in loop:
                 candidates.append(_ITEM_RE.sub(str(it), src))
-        elif _bake_absolute_tree(node, src, basedir, with_meta, newline=newline):
+        elif _bake_absolute_tree(node, src, basedir, with_meta, newline=newline,
+                                 source=args["src"], path_vars=path_vars):
             return
         # Baked search trees are keyed relative to a search dir, so they can never match a src that renders to an
         # absolute path, which a leading Jinja dir (e.g. "{{ some_dir }}/x") may well do.
@@ -3845,7 +3902,7 @@ def _open_role_source(path):
             time.sleep(0.05)
 
 
-def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
+def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None, source=None, path_vars=None):
     """Bake the playbook-dir files an absolute dynamic src can name, keyed by their absolute paths with repeated
     separators collapsed (as the runtime looks them up). Each {{ ... }} matches any run of characters, "/" included,
     below the src's static directory, so "{{ playbook_dir }}/templates/{{ item }}.j2" bakes nested .j2 files too.
@@ -3856,12 +3913,14 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     src = re.sub(r"/+", "/", src)
     if not os.path.isabs(src):
         return False
-    tree_dir = os.path.dirname(_JINJA_RE.split(src, 1)[0])
+    parts = _inline_path_literals(src if source is None else source, path_vars=path_vars)
+    parts = [re.sub(r"/+", "/", part) for part in parts] if parts and len(parts) > 1 else _JINJA_RE.split(src)
+    tree_dir = os.path.dirname(parts[0])
     root = os.path.realpath(basedir)
     if not os.path.isdir(tree_dir) or not _visible_below(tree_dir, basedir) or not _visible_below(
             os.path.realpath(tree_dir), root):
         return False
-    pattern = re.compile(".*".join(re.escape(part) for part in _JINJA_RE.split(src)) + r"\Z", re.S)
+    pattern = re.compile(".*".join(re.escape(part) for part in parts) + r"\Z", re.S)
     baked = {}
     meta = {}
     size = 0

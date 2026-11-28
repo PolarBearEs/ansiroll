@@ -2318,7 +2318,12 @@ def test_playbook_dir_template_src_from_another_role_is_baked(tmp_path):
     assert dest.read_text() == "value=2"
 
 
-def test_looped_playbook_dir_template_src_is_baked_under_its_absolute_path(tmp_path):
+@pytest.mark.parametrize("source", [
+    "{{ playbook_dir }}/roles/b/templates/{{ item }}.j2",
+    "{{ playbook_dir }}/roles/b/templates/  {{- item -}} .j2",
+    """{{ playbook_dir }}/roles/b/templates/{{ item | replace('}}', 'unused') -}} .j2""",
+], ids=["plain", "trim-both", "delimiter-in-expression"])
+def test_looped_playbook_dir_template_src_is_baked_under_its_absolute_path(tmp_path, source):
     playbook = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -2327,10 +2332,10 @@ def test_looped_playbook_dir_template_src_is_baked_under_its_absolute_path(tmp_p
 """, {
         "roles/a/tasks/main.yml": """
 - template:
-    src: "{{ playbook_dir }}/roles/b/templates/{{ item }}.j2"
+    src: %s
     dest: %s/out-{{ item }}
   loop: "{{ names }}"
-""" % str(tmp_path),
+""" % (json.dumps(source), tmp_path),
         "roles/a/templates/own.j2": "unrelated",
         "roles/b/templates/conf.j2": "value={{ 1 + 1 }}",
     })
@@ -2448,6 +2453,32 @@ def test_absolute_dynamic_src_tree_over_the_size_limit_is_not_baked(tmp_path, mo
     assert "_baked" not in node
 
 
+@pytest.mark.parametrize("separator", ["\r", "\u2028"], ids=["carriage-return", "unicode-line-separator"])
+def test_compiler_path_scans_preserve_resolved_controller_path(tmp_path, separator):
+    import glob
+
+    from ansiroll import loader
+
+    project = tmp_path / ("project" + separator + "checkout")
+    templates = project / "templates"
+    templates.mkdir(parents=True)
+    fixture = templates / "app.j2"
+    fixture.write_text("fixture")
+    node = {}
+
+    path_vars = {"playbook_dir": str(project)}
+    assert loader._bake_absolute_tree(
+        node, str(templates) + "/{{ item -}} .j2", str(project), False,
+        source="{{ playbook_dir }}/templates/{{ item -}} .j2", path_vars=path_vars,
+    )
+    assert node["_baked"] == {str(fixture): "fixture"}
+    assert loader._vars_file_glob_pattern(
+        str(project / "vars-{{ item -}} .yml"), "{{ playbook_dir }}/vars-{{ item -}} .yml", path_vars,
+    ) == (
+        glob.escape(str(project)) + "/vars-*.yml"
+    )
+
+
 def test_playbook_dir_inside_a_larger_expression_falls_back(tmp_path):
     dest = tmp_path / "rendered.txt"
     playbook = _write(tmp_path, """
@@ -2524,20 +2555,20 @@ def test_playbook_dir_attribute_of_another_var_bakes_role_tree(tmp_path):
     assert dest.read_text() == "value=2"
 
 
-def _role_template_task(tmp_path, src, files):
+def _role_template_task(tmp_path, src, files, *, role="a"):
     dest = tmp_path / "rendered.txt"
     playbook = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
-  roles: [a]
-""", dict({
-        "roles/a/tasks/main.yml": """
+  roles: [%s]
+""" % json.dumps(role), dict({
+        f"roles/{role}/tasks/main.yml": """
 - template:
     src: %s
     dest: %s
 """ % (json.dumps(src), json.dumps(str(dest))),
-        "roles/a/defaults/main.yml": "name: conf\nmy_abs_dir: %s\n" % json.dumps(str(tmp_path / "abs")),
-        "roles/a/templates/other.j2": "unused",
+        f"roles/{role}/defaults/main.yml": "name: conf\nmy_abs_dir: %s\n" % json.dumps(str(tmp_path / "abs")),
+        f"roles/{role}/templates/other.j2": "unused",
     }, **files))
     plays, _ = parse_playbook(str(playbook))
     task = next(t for block in plays[0]["tasks"] for t in block.get("block", [])
@@ -2569,6 +2600,19 @@ def test_dynamic_role_path_src_is_baked_under_its_absolute_path(tmp_path):
     dest.unlink()
     assert _ansiroll(playbook, tmp_path) == expected
     assert dest.read_text() == "value=2"
+
+
+def test_dynamic_role_path_src_keeps_resolved_directory_whitespace(tmp_path):
+    playbook, dest, task = _role_template_task(tmp_path, "{{ role_path }}{{- name }}/file.j2", {
+        "roles/service conf/file.j2": "fixture",
+        "roles/service-other/file.j2": "unrelated",
+    }, role="service ")
+    assert task["_baked"] == {str(tmp_path / "roles/service conf/file.j2"): "fixture"}
+    expected = _ansible(playbook, tmp_path)
+    assert dest.read_text() == "fixture"
+    dest.unlink()
+    assert _ansiroll(playbook, tmp_path) == expected
+    assert dest.read_text() == "fixture"
 
 
 def test_role_path_src_is_resolved_at_compile_time(tmp_path):
@@ -4239,6 +4283,62 @@ def test_vars_files_named_from_facts_load_at_runtime(tmp_path):
 """, {"vars/linux.yml": 'os_name: linux\nderived: "{{ from_play }}-{{ ansible_facts.system }}"\n',
       "vars/darwin.yml": "os_name: darwin\nderived: darwin\n", "fallback.yml": "fb: fallback\n"})
     assert msgs == ["linux play-Linux fallback"]
+
+
+@pytest.mark.parametrize("ordered", [False, True], ids=["deferred", "ordered"])
+def test_deferred_vars_files_apply_path_whitespace_control(tmp_path, ordered):
+    selector = "vars-  {{- profile -}} .yml"
+    selectors = [selector]
+    files = {
+        "vars-fast.yml": "selected_profile: fast\n",
+        "other-fast.yml": "selected_profile: other\n",
+    }
+    if ordered:
+        selectors.append("defaults.yml")
+        files["defaults.yml"] = "default_value: default\n"
+    playbook = _write(tmp_path, """
+- hosts: localhost
+%s  vars:
+    profile: "{{ inventory_hostname | replace('localhost', 'fast') }}"
+  vars_files: %s
+  tasks:
+    - debug: msg="{{ selected_profile }}"
+""" % ("" if ordered else "  gather_facts: false\n", json.dumps(selectors)), files)
+    plays, _ = parse_playbook(str(playbook))
+    assert ("ordered_vars_files" in plays[0]) is ordered
+    entry = plays[0]["deferred_vars_files"][0]
+    assert set(entry["files"]) == {str(tmp_path / "vars-fast.yml")}
+    if ordered:
+        assert entry["glob_patterns"][selector] == "vars-*.yml"
+    expected = _ansible(playbook, tmp_path)
+    assert expected[0] == ["fast"]
+    assert _ansiroll(playbook, tmp_path) == expected
+
+
+@pytest.mark.parametrize("selector", [
+    "  {{- playbook_dir }}/vars/missing-{{ profile }}.yml",
+    "  {%- set folder = 'vars' -%}{{ folder }}/missing-{{ profile }}.yml",
+], ids=["playbook-dir", "assignment"])
+def test_deferred_vars_files_leading_trim_keeps_first_found_fallback(tmp_path, selector):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    profile: "{{ inventory_hostname }}"
+  vars_files:
+    - %s
+  tasks:
+    - debug: msg="{{ selected_profile }}"
+""" % json.dumps([selector, "fallback.yml"]), {
+        "fallback.yml": "selected_profile: fallback\n",
+        "other/missing-localhost.yml": "selected_profile: other\n",
+        "other/vars/missing-localhost.yml": "selected_profile: other\n",
+    })
+    plays, _ = parse_playbook(str(playbook))
+    assert set(plays[0]["deferred_vars_files"][0]["files"]) == {str(tmp_path / "fallback.yml")}
+    expected = _ansible(playbook, tmp_path)
+    assert expected[0] == ["fallback"]
+    assert _ansiroll(playbook, tmp_path) == expected
 
 
 def test_rebound_play_vars_render_in_order_through_raw_task_vars(tmp_path):
