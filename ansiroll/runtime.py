@@ -9052,7 +9052,7 @@ def _restore_delegated_mapping_keys(value, mapping_keys):
     return value
 
 
-def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None):
+def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None, preserve_scalars=False):
     """Materialize an agent-only alias after the controller asks for it."""
     try:
         if member is not None:
@@ -9074,7 +9074,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
                      else [reserve(index) for index in range(len(rendered))])
         else:
             slots = None
-        result = _pack_delegated_value(rendered if slots is None else slots)
+        result = _pack_delegated_value(rendered if slots is None else slots, preserve_scalars=preserve_scalars)
         if slots is not None:
             result["lazy_members"] = True
             if isinstance(rendered, _HostVarView):
@@ -9090,14 +9090,14 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, mapping_keys=None):
+                   lazy_play=None, controller_vars=None, metadata=None):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
-        if mapping_keys is not None and key == "hostvars":
+        if metadata is not None and key == "hostvars":
             continue  # The native executor retains the inventory's host scope.
         if key == "omit" and deferred is not None and key not in resolve_keys:
             continue
@@ -9113,7 +9113,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 elif isinstance(value, _RegisteredResult) or (
                         isinstance(value, _NO_TEMPLATE) and _looks_templated(value)):
                     deferred[key] = "data"
-                elif mapping_keys is not None and value == _delegate_template_value(value):
+                elif metadata is not None and value == _delegate_template_value(value):
                     # The controller can reuse an identical authored value, provided
                     # serialization is not erasing runtime template-data markers.
                     deferred[key] = "original"
@@ -9132,10 +9132,11 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            if mapping_keys is not None and _contains_typed_mapping_keys(value):
-                packed = _pack_delegated_value(value)
-                safe[key] = packed["value"]
-                mapping_keys[key] = packed.get("mapping_keys", ())
+            if metadata is not None:
+                packed = _pack_delegated_value(value, preserve_scalars=True)
+                safe[key] = packed.pop("value")
+                if any(packed.values()):
+                    metadata[key] = packed
             else:
                 safe[key] = json.loads(json.dumps(value, default=str))
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
@@ -9259,14 +9260,14 @@ def agent_main():
         deferred = {} if resolve_keys is not None else None
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
-        mapping_keys = {} if missing_archive else None
+        var_metadata = {} if missing_archive else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   mapping_keys=mapping_keys),
+                                   metadata=var_metadata),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -9277,10 +9278,10 @@ def agent_main():
             "name": task.get("name"),
         }
         if missing_archive:
-            frame["var_mapping_keys"] = mapping_keys
-            host_mapping_keys = {}
-            frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, mapping_keys=host_mapping_keys)
-            frame["host_mapping_keys"] = host_mapping_keys
+            frame["var_metadata"] = var_metadata
+            host_metadata = {}
+            frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, metadata=host_metadata)
+            frame["host_metadata"] = host_metadata
         if action == "template" and rt._copy_transfer_check_mode is not None:
             frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
         if lazy_play is not None and deferred:
@@ -9315,7 +9316,8 @@ def agent_main():
                         if template_vars.get(key) is not None:
                             template_vars[key] = _decode_iso_datetime(template_vars[key])
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
-                fallback = _resolve_delegated_play_var(name, scope, templater, members=members)
+                fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
+                                                       preserve_scalars=missing_archive)
             elif members is not None and type(member) is int and 0 <= member < len(members):
                 fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
             _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})

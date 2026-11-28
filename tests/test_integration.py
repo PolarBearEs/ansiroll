@@ -6098,6 +6098,41 @@ def test_strategy_missing_literal_unarchive_source_respects_host_fact_injection(
             assert "missing.tar.gz" in output and "could not find or access" in output.lower(), (strategy, output)
 
 
+def test_strategy_unarchive_fallback_preserves_typed_guard_vars(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("uses native datetime task results")
+
+    marker = tmp_path / "marker"
+    marker.touch()
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        archive_date: '{{ now() }}'
+        archive_dates: "{{ {'selected': now()} }}"
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: '{{ playbook_dir }}'
+        creates: "{{ playbook_dir }}/{{ 'marker' if archive_date.year > 0 else 'absent' }}"
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: '{{ playbook_dir }}'
+        creates: >-
+          {{ playbook_dir }}/{{ 'marker' if hostvars[inventory_hostname].archive_dates.selected.year > 0 else 'absent' }}
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(
+            tmp_path, playbook, "-v",
+            environment={"ANSIBLE_STRATEGY": strategy},
+        )
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output
+        assert output.count("skipped, since %s exists" % marker) == 2, output
+
+
 def test_strategy_unarchive_fallback_preserves_rendered_rescue_args(tmp_path):
     result = _run_strategy_play(tmp_path, """- hosts: localhost
   connection: local

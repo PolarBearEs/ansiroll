@@ -945,10 +945,10 @@ class StrategyModule(StrategyBase):
             from ansible.utils.unsafe_proxy import wrap_var
 
             from ansiroll.loader import _core_version
-            from ansiroll.runtime import _pack_include_value, _restore_delegated_mapping_keys, _vars_snapshot
+            from ansiroll.runtime import _pack_include_value, _restore_rescue_scalars, _vars_snapshot
 
             concrete = task.copy()
-            original_args = concrete.args
+            original_args = concrete.args if use_original_args else None
             if ignore_delegation:
                 concrete.delegate_to = None
                 target_vars = self._archive_target_vars
@@ -977,11 +977,11 @@ class StrategyModule(StrategyBase):
             concrete.failed_when = []
             job_vars = dict(hv or {})
             agent_vars = frame.get("vars") or {}
-            mapping_keys = frame.get("var_mapping_keys") or {}
+            var_metadata = frame.get("var_metadata") or {}
             # JSON values from the agent are data. Restore controller-authored
             # templates for deferred aliases below.
-            for name, keys in mapping_keys.items():
-                _restore_delegated_mapping_keys(agent_vars[name], keys)
+            if var_metadata:
+                self._restore_archive_vars(agent_vars, var_metadata)
             job_vars.update(wrap_var(agent_vars) if use_original_args else agent_vars)
             if use_original_args and "hostvars" in job_vars and frame.get("host_updates"):
                 job_vars["hostvars"] = self._native_archive_hostvars(frame, host, job_vars["hostvars"])
@@ -1008,7 +1008,8 @@ class StrategyModule(StrategyBase):
                         raise AnsibleError("unable to resolve delegated play variable %r" % name)
                     if "error" in resolved:
                         raise AnsibleError("delegated play variable %r: %s" % (name, resolved["error"]))
-                    return self._restore_play_fallback(wrap_var(resolved["value"]), resolved["undefined"],
+                    return self._restore_play_fallback(wrap_var(_restore_rescue_scalars(resolved)),
+                                                       resolved["undefined"],
                                                        resolved.get("errors", ()),
                                                        wrap_var(resolved.get("mapping_keys", ())))
 
@@ -1027,7 +1028,7 @@ class StrategyModule(StrategyBase):
                     if name in source_vars:
                         source = source_vars[name]
                         tagged_source = _tag_untrusted(source)
-                        if name not in mapping_keys:
+                        if name not in var_metadata:
                             tagged_source = json.loads(json.dumps(tagged_source, default=str))
                         if tagged_source == value:
                             job_vars[name] = source
@@ -1115,7 +1116,6 @@ class StrategyModule(StrategyBase):
 
     def _native_archive_hostvars(self, frame, host, hostvars):
         from ansible.utils.unsafe_proxy import wrap_var
-        from ansiroll.runtime import _restore_delegated_mapping_keys
 
         # The controller already mirrors module facts and include_vars into
         # their native caches. Only overlay the agent's set_fact values here.
@@ -1124,12 +1124,19 @@ class StrategyModule(StrategyBase):
         vars(manager).update(vars(original_manager))
         manager._nonpersistent_fact_cache = manager._nonpersistent_fact_cache.copy()
         values = frame["host_updates"]
-        for name, keys in (frame.get("host_mapping_keys") or {}).items():
-            _restore_delegated_mapping_keys(values[name], keys)
+        self._restore_archive_vars(values, frame.get("host_metadata") or {})
         manager._nonpersistent_fact_cache[host.name] = {
             **manager._nonpersistent_fact_cache.get(host.name, {}), **wrap_var(values),
         }
         return type(hostvars)(hostvars._inventory, manager, self._loader)
+
+    def _restore_archive_vars(self, values, metadata):
+        from ansiroll.runtime import _restore_rescue_scalars
+
+        for name, packed in metadata.items():
+            value = _restore_rescue_scalars({"value": values[name], **packed})
+            values[name] = self._restore_play_fallback(
+                value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()))
 
     @staticmethod
     def _restore_play_fallback(value, undefined, errors=(), mapping_keys=(), *, runtime_marker=None):
