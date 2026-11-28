@@ -1580,7 +1580,7 @@ def test_selected_vault_source_honors_decrypt_option(tmp_path, action, decrypt, 
 
 @pytest.mark.parametrize("source_kind", [
     "vault-with-seed", "vault-without-seed", "vault-block", "vault-literal-loop",
-    "vault-custom-loop", "vault-loop-block", "vault-complete-block",
+    "vault-custom-loop", "vault-loop-block", "vault-numeric-loop-block", "vault-complete-block",
     "plaintext", "remote", "templated-remote",
 ])
 def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path, source_kind):
@@ -1626,6 +1626,9 @@ def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path
     elif source_kind == "vault-loop-block":
         source = "{{ playbook_dir }}/files/{% if item == 'live' %}{{ item }}{% else %}seed{% endif %}.zip"
         loop = "\n      loop: [live]"
+    elif source_kind == "vault-numeric-loop-block":
+        source = "{% if item == 7 %}files/live.zip{% else %}files/seed.zip{% endif %}"
+        loop = "\n      loop: [7]"
     elif source_kind == "vault-complete-block":
         source = "{% if source_name == 'live' %}files/live.zip{% else %}files/seed.zip{% endif %}"
     remote_option = '"{{ use_remote }}"' if source_kind == "templated-remote" else str(remote).lower()
@@ -3187,6 +3190,15 @@ def test_literal_loop_archive_patterns_follow_known_conditions():
     src = "files/{% if archive_name == 'first' %}{{ archive_name }}-a{% else %}{{ archive_name }}-b{% endif %}.zip"
     _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("archive_name", ["first", "second"]))
     assert [prefix for prefix, _ in patterns] == ["files/first-a.zip", "files/second-b.zip"]
+
+
+def test_literal_numeric_loop_archive_patterns_keep_scalar_types():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = ("{% set archive_id = item %}files/"
+           "{% if archive_id == 7 %}number{% else %}text{% endif %}-{{ archive_id }}.zip")
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("item", [7, "7"]))
+    assert [pattern for _, pattern in patterns] == ["files/number-7.zip", "files/text-7.zip"]
 
 
 @pytest.mark.parametrize(("literal_directory", "prefix"), [("", "alias/"), ("alias", "/")])

@@ -5758,7 +5758,8 @@ def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
 
 
 @pytest.mark.parametrize("requested_path", ["files/unlisted.zip", "./files/first.zip"])
-def test_strategy_denies_archive_outside_literal_loop_before_lookup(monkeypatch, requested_path):
+@pytest.mark.parametrize("selector", ["loop", "conditional"])
+def test_strategy_denies_archive_outside_exact_paths_before_lookup(monkeypatch, requested_path, selector):
     from ansiroll import loader
 
     task = SimpleNamespace(_loader=SimpleNamespace(
@@ -5767,14 +5768,31 @@ def test_strategy_denies_archive_outside_literal_loop_before_lookup(monkeypatch,
     ))
     node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
             "loop": ["files/first.zip", "files/second.zip"], "loop_var": "archive_path"}
+    expected = node["loop"]
+    if selector == "conditional":
+        node["args"]["src"] = "{{ 'files/first.zip' if selected else 'files/second.zip' }}"
+        node["loop"] = None
     monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
     loader._bake_sources(node, task, ".", controller_execution=True)
     patterns = node["_live_archive_source_patterns"]
-    assert patterns == node["loop"]
+    assert patterns == expected
 
     result = _load_strategy_module().StrategyModule._read_controller_source(
         requested_path, role_task=task, archive_decrypt=True, archive_patterns=patterns)
     assert "does not match the task's src" in result["error"]
+
+
+def test_strategy_does_not_schedule_live_archive_for_unresolved_literal_loop_binding(monkeypatch):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip"], "loop_var": "{{ selected_loop_variable }}"}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+
+    loader._bake_sources(node, task, ".", controller_execution=True)
+
+    assert "_live_archive_source_patterns" not in node
 
 
 @pytest.mark.parametrize("action", ["copy", "template"])

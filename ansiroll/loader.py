@@ -3710,8 +3710,10 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     archive_patterns = []
     if live_archive:
         literal_loop = (node["loop_var"], loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
-        parsed = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=literal_loop)
-        archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
+        # A runtime-templated loop variable cannot safely bind a finite list.
+        if literal_loop is None or (isinstance(literal_loop[0], str) and literal_loop[0].isidentifier()):
+            parsed = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=literal_loop)
+            archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
     live_archive = bool(archive_patterns)
     if live_archive:
         # A prior task can create an archive after baking has finished.
@@ -4439,6 +4441,10 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
     bound_loop = literal_loop is not None and isinstance(literal_loop[0], str) and literal_loop[0] in referenced
     exact_only = complete_statement or bound_loop or (
         literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
+    scalar_types = (str, int, float)
+
+    def has_unknown(value):
+        return isinstance(value, str) and "\0" in value
 
     def expand(sequence, bindings):
         paths = [("", bindings)]
@@ -4463,7 +4469,15 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
         if target.name not in referenced:
             return [("", bindings)]
         if isinstance(node, nodes.Assign):
-            values = expand_node(node.node, bindings)
+            if exact_only and isinstance(node.node, nodes.Name):
+                values = [(bindings.get(node.node.name, "\0"), bindings)]
+            elif exact_only and isinstance(node.node, nodes.Const) and isinstance(node.node.value, scalar_types):
+                value = node.node.value
+                if has_unknown(value):
+                    raise ValueError("NUL in linked source literal")
+                values = [(value, bindings)]
+            else:
+                values = expand_node(node.node, bindings)
         else:
             values = [("\0", bindings)]
             if node.filter is None:
@@ -4483,7 +4497,7 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
             if test.name not in bindings:
                 return None
             value = bindings[test.name]
-            if "\0" not in value:
+            if not has_unknown(value):
                 return bool(value)
             raise ValueError("unsupported exact source condition")
         if isinstance(test, nodes.Not):
@@ -4494,7 +4508,7 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
             if isinstance(left, nodes.Const):
                 left, right = right, left
             op = test.ops[0].op
-            if (isinstance(left, nodes.Name) and left.name in bindings and "\0" not in bindings[left.name]
+            if (isinstance(left, nodes.Name) and left.name in bindings and not has_unknown(bindings[left.name])
                     and isinstance(right, nodes.Const) and op in ("eq", "ne")):
                 equal = bindings[left.name] == right.value
                 return equal if op == "eq" else not equal
@@ -4514,7 +4528,7 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
                 raise ValueError("NUL in linked source literal")
             return [(node.value, bindings)]
         if isinstance(node, nodes.Name):
-            return [(bindings.get(node.name, "\0"), bindings)]
+            return [(str(bindings.get(node.name, "\0")), bindings)]
         if isinstance(node, nodes.Add):
             if exact_only:
                 return [("\0", bindings)]
@@ -4545,11 +4559,7 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
     bindings = ({},)
     if bound_loop:
         name, values = literal_loop
-        scalar_interpolation = (len(body) == 1 and isinstance(body[0], nodes.Output)
-                                and all(isinstance(node, (nodes.TemplateData, nodes.Name)) for node in body[0].nodes))
-        types = (str, int, float) if scalar_interpolation else (str,)
-        texts = dict.fromkeys(str(value) for value in values if isinstance(value, types))
-        bindings = ({name: text} for text in texts if "\0" not in text)
+        bindings = ({name: value} for value in values if isinstance(value, scalar_types) and not has_unknown(value))
     try:
         candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
@@ -4566,7 +4576,7 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
         # Ansible's search order can depend on the spelling before normalization.
-        pattern = candidate if exact_only else _linked_role_source_pattern(candidate)
+        pattern = candidate if allow_absolute and "\0" not in candidate else _linked_role_source_pattern(candidate)
         patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 
