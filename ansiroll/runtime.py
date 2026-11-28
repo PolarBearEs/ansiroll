@@ -232,6 +232,7 @@ _LOCALHOST_NAMES = ("localhost", "127.0.0.1", "::1")
 _NO_CONDITIONAL_LIST = object()
 _MISSING_VARS_FILE_INPUT = object()
 _UNRESOLVED_SELECTOR_KEY = object()
+_NO_LOOP_LABEL = object()
 
 
 class _UnsafeTemplate(str):
@@ -4883,7 +4884,7 @@ class Runtime:
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
     def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
-             *, loop_item=None, loop_label=None):
+             *, loop_item=None, loop_label=_NO_LOOP_LABEL):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
         emitted_result = _result_with_module_fields(result)
@@ -4924,7 +4925,7 @@ class Runtime:
                 public_loop_item = loop_item.public()
                 if not controller_transport:
                     emitted_result = _loop_item_result(result, public_loop_item)
-                    if loop_label is not None:
+                    if loop_label is not _NO_LOOP_LABEL:
                         emitted_result.setdefault("_ansible_item_label", loop_label)
                 elif _core_at_least(2, 21) and getattr(result, "executor_fields", None):
                     executor_fields = {key: result[key] for key in sorted(result.executor_fields)}
@@ -4973,7 +4974,7 @@ class Runtime:
         }
         if item is not None:
             frame["item"] = item
-        if not no_log and loop_label is not None:
+        if not no_log and loop_label is not _NO_LOOP_LABEL:
             frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
                                    else loop_label)
         if self.on_result:
@@ -6199,7 +6200,7 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
-                loop_label = None
+                loop_label = _NO_LOOP_LABEL
                 if task.get("loop_label") is not None:
                     label_ctx = dict(ctx)
                     if task.get("register"):

@@ -7194,7 +7194,8 @@ def test_strategy_captures_deferred_vars_files_after_private_rescue(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_strategy_keeps_legacy_loop_labels_after_bindings(tmp_path):
+@pytest.mark.parametrize(("label", "expected"), [("display-{{ item }}", "display-one"), ("{{ none }}", "None")])
+def test_strategy_keeps_legacy_loop_labels_after_bindings(tmp_path, label, expected):
     from ansiroll.loader import _core_version
 
     if _core_version() >= (2, 21):
@@ -7206,13 +7207,15 @@ def test_strategy_keeps_legacy_loop_labels_after_bindings(tmp_path):
       loop: [one]
       loop_control:
         index_var: _ansible_item_label
-        label: display-{{ item }}
+        label: LABEL
       register: saved
-"""
+""".replace("LABEL", json.dumps(label))
     for strategy in ("linear", "ansiroll.core.ansiroll"):
-        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy})
+        proc = _run_strategy_play(tmp_path, playbook, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIBLE_JINJA2_NATIVE": "True",
+        })
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "(item=display-one)" in proc.stdout
+        assert "(item=%s)" % expected in proc.stdout, (strategy, proc.stdout)
 
 
 def test_strategy_keeps_modern_loop_labels_separate_from_bindings(tmp_path):

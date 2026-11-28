@@ -1951,7 +1951,7 @@ class StrategyModule(StrategyBase):
             task.no_log = frame["no_log"]
         is_item = frame.get("is_item")
         tr = self._make_result(host, task, result_data, loop=frame.get("loop"),
-                               item=frame.get("item"), item_label=frame.get("item_label"),
+                               item=frame.get("item"), item_label=frame.get("item_label", frame.get("item")),
                                executor_fields=frame.get("executor_fields"))
         ignored = frame.get("ignored")
         if status == "unreachable" and is_item:
@@ -2032,7 +2032,7 @@ class StrategyModule(StrategyBase):
                     setattr(unified, field, value)
                 unified.loop_var = loop["name"]
                 unified.loop_item = item
-                unified.loop_item_label = item if item_label is None else item_label
+                unified.loop_item_label = item_label
                 unified.loop_index_var = loop["index_name"]
                 unified.loop_index = loop["index"] if unified.loop_index_var else None
                 unified.loop_extended = loop["extended"]
@@ -2042,7 +2042,7 @@ class StrategyModule(StrategyBase):
 
             result_data.update(_LoopItem(loop["name"], item, loop["index_name"],
                                          loop["index"], loop["extended"]).variables())
-            result_data["_ansible_item_label"] = item if item_label is None else item_label
+            result_data["_ansible_item_label"] = item_label
         try:
             return _ResultClass(host, task, dict(result_data), task.dump_attrs())
         except TypeError:
