@@ -17,6 +17,7 @@ installed Jinja2.
 
 import datetime as _dt
 import base64
+from datetime import datetime
 from decimal import Decimal
 import json
 import operator
@@ -3928,7 +3929,7 @@ class _Templater:
             with self._plugin_arg_scope(None):
                 result = self._render_string(
                     text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
-            if file_newline is None and isinstance(result, _dt.datetime) and _legacy_non_native(ctx):
+            if file_newline is None and isinstance(result, datetime) and _legacy_non_native(ctx):
                 # Legacy Ansible stringifies the output, but Jinja must still
                 # see the datetime while evaluating the source expression.
                 result = str(result)
