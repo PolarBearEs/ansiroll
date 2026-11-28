@@ -6086,10 +6086,10 @@ def test_strategy_missing_literal_unarchive_source_respects_host_fact_injection(
              else playbook_dir ~ '/absent' }}
 """
     for strategy in ("linear", "ansiroll.core.ansiroll"):
-        result = _run_strategy_play(tmp_path, playbook, "-v", environment={
-            "ANSIBLE_STRATEGY": strategy,
-            "ANSIBLE_INJECT_FACT_VARS": str(inject_facts),
-        })
+        result = _run_strategy_play(
+            tmp_path, playbook, "-v", "-e", "ansible_python_interpreter=" + sys.executable,
+            environment={"ANSIBLE_STRATEGY": strategy, "ANSIBLE_INJECT_FACT_VARS": str(inject_facts)},
+        )
         output = result.stdout + result.stderr
         assert result.returncode == (0 if inject_facts else 2), (strategy, output)
         if inject_facts:
