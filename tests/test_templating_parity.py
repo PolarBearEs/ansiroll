@@ -5,6 +5,7 @@ standalone script; debug messages and the recap must match.
 """
 
 import json
+import locale
 import os
 import re
 import shlex
@@ -93,6 +94,121 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
         actual = _ansiroll(path, tmp_path)
     assert actual == expected
     return expected
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_supports_formats_and_arithmetic(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "seconds={{ ('2024-02-29 01:02:03' | to_datetime - '2024-02-29 01:00:00' | to_datetime).total_seconds() }}"
+    - debug:
+        msg: "year={{ ('29/02/2024' | ansible.builtin.to_datetime(format='%d/%m/%Y')).year }}"
+""", use_strategy=use_strategy)
+    assert messages == ["seconds=123.0", "year=2024"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="Core 2.19+ propagates undefined filter arguments")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_propagates_undefined_arguments(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ missing_stamp | to_datetime | default('missing input') }}"
+    - debug:
+        msg: "{{ '2024-02-29 01:02:03' | ansible.builtin.to_datetime(format=missing_format) | default('missing format') }}"
+""", use_strategy=use_strategy)
+    assert messages == ["missing input", "missing format"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="checks legacy non-native rendering")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_finalizes_legacy_non_native_results(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: '2024-02-29 01:02:03'
+    stamp: "{{ value | to_datetime }}"
+    stamps: "{{ [value | to_datetime] }}"
+    difference: "{{ value | to_datetime - '2024-02-29 01:00:00' | to_datetime }}"
+    day: "{{ (value | to_datetime).date() }}"
+    time: "{{ (value | to_datetime).time() }}"
+  tasks:
+    - debug:
+        msg: "strings={{ stamp is string }},{{ stamps is string }},{{ difference is string }},{{ day is string }},{{ time is string }}"
+    - debug:
+        msg: "{{ [value | to_datetime, missing_stamp] }}"
+      ignore_errors: true
+    - debug:
+        msg: "{{ [value | to_datetime, 'invalid' | to_datetime] }}"
+      ignore_errors: true
+""", use_strategy=use_strategy)
+    expected = ["strings=True,True,True,True,True"]
+    ignored = "2"
+    if Version(__version__) < Version("2.13"):
+        expected.append("[datetime.datetime(2024, 2, 29, 1, 2, 3), AnsibleUndefined]")
+        ignored = "1"
+    assert messages == expected
+    assert recap == ("3", "0", "0", "0", "0", "0", ignored)
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="Core 2.14+ initializes the CLI locale")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_uses_environment_time_locale(tmp_path, monkeypatch, use_strategy):
+    previous = locale.setlocale(locale.LC_TIME)
+    locale_name = "es_ES.UTF-8"
+    try:
+        locale.setlocale(locale.LC_TIME, locale_name)
+    except locale.Error:
+        pytest.skip("Spanish time locale unavailable")
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
+    monkeypatch.setenv("LC_ALL", locale_name)
+    playbook = """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "month={{ ('29 febrero 2024' | to_datetime('%d %B %Y')).month }}"
+"""
+    if use_strategy:
+        # A mixed play uses the selected interpreter to launch the agent.
+        wrapper = tmp_path / "agent-python"
+        wrapper.write_text("#!/bin/sh\nunset LC_ALL\nexport LC_TIME=C\nexec "
+                           + shlex.quote(sys.executable) + ' "$@"\n')
+        wrapper.chmod(0o755)
+        path = _write(tmp_path, playbook + "    - stat: {path: /etc/passwd}\n")
+        expected = _ansible(path, tmp_path, interpreter=str(wrapper))
+        actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper))
+        assert actual == expected
+        messages, _ = actual
+    else:
+        messages, _ = _assert_parity(tmp_path, playbook)
+    assert messages == ["month=2"]
+
+
+def test_to_datetime_filter_uses_controller_timezone(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "EST5EDT")
+    wrapper = tmp_path / "agent-python"
+    wrapper.write_text("#!/bin/sh\nexport TZ=UTC0\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
+    wrapper.chmod(0o755)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "hour={{ ('2024-02-29 12:00:00 EST' | to_datetime('%Y-%m-%d %H:%M:%S %Z')).hour }}"
+    - stat: {path: "{{ playbook_dir }}"}
+""")
+    expected = _ansible(path, tmp_path, interpreter=str(wrapper))
+    assert expected[0] == ["hour=12"]
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper)) == expected
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
@@ -384,6 +500,7 @@ def test_legacy_gather_defaults_preserve_null_rendering(tmp_path, monkeypatch, e
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
 @pytest.mark.parametrize(("expression", "expected_failure"), [
     ("{{ 'Synthetic note' | comment('cblock') }}", "0"),
+    ("{{ 'a' | ansible.builtin.regex_replace('a', 'b') }}", "0"),
     ("{{ 'Synthetic note' | ansible.legacy.comment }}",
      "0" if Version(__version__) >= Version("2.14") else "1"),
     ("{# unterminated", "1"),
@@ -569,7 +686,8 @@ def test_legacy_setup_preserves_text_and_configured_null(tmp_path, monkeypatch, 
     if Version(__version__) >= Version("2.14"):
         monkeypatch.setenv("ANSIBLE_NULL_REPRESENTATION", "configured-null")
         check = "alias == 'configured-null'"
-    check += " and newline == expected_newline"
+    formatted_type = "NativeJinjaText" if native or Version(__version__) >= Version("2.13") else "str"
+    check += " and newline == expected_newline and (formatted | type_debug) == '%s'" % formatted_type
     if not native:
         check += " and padded == ' False ' and tuple_text == '(1, 2)'"
     _, recap = _assert_parity(tmp_path, """
@@ -580,6 +698,7 @@ def test_legacy_setup_preserves_text_and_configured_null(tmp_path, monkeypatch, 
     alias: "{{ input_null }}"
     newline: "{{ 'hello' }}\\n"
     expected_newline: "hello\\n"
+    formatted: "{{ 23 | string }}"
     padded: " {{ false }} "
     tuple_text: "{{ (1, 2) }}"
   module_defaults:
@@ -588,6 +707,21 @@ def test_legacy_setup_preserves_text_and_configured_null(tmp_path, monkeypatch, 
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
        .replace("EXPRESSION", json.dumps("{{ 'valid' if %s else missing | mandatory }}" % check)))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core can leave undefined templates unevaluated")
+def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: "{{ missing_first }} / {{ missing_second | mandatory }}"
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
     assert recap[3] == "0"
 
 
