@@ -3128,6 +3128,7 @@ def test_bare_inline_complex_keys_and_bytes_survive_native_strategy_plays(tmp_pa
         payload: >-
           {{ "b'abc'" }}
         marked: "{{ {(42 | string): 'value'} }}"
+        formatted_key: "{{ {('{{ sample }}' | string): 'value'} }}"
 - hosts: localhost
   gather_facts: false
   tasks:
@@ -3139,6 +3140,7 @@ def test_bare_inline_complex_keys_and_bytes_survive_native_strategy_plays(tmp_pa
           - ellipsis_mapping.values() | list | first == 1
           - payload | type_debug == 'bytes'
           - marked.keys() | list | first | type_debug == 'NativeJinjaText'
+          - formatted_key.keys() | list | first | type_debug == 'NativeJinjaText'
 """)
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == ("2", "0", "0", "0", "0", "0", "0")
 

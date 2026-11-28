@@ -233,6 +233,7 @@ _LOCALHOST_NAMES = ("localhost", "127.0.0.1", "::1")
 _NO_CONDITIONAL_LIST = object()
 _MISSING_VARS_FILE_INPUT = object()
 _UNRESOLVED_SELECTOR_KEY = object()
+_NO_LOOP_LABEL = object()
 
 
 class _UnsafeTemplate(str):
@@ -1038,6 +1039,7 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
 
 def _registered_result(task, result, current=True):
     action = (task.get("action") or "").rsplit(".", 1)[-1]
+    result = _result_with_module_fields(result)
     if action == "synchronize":
         result = _without_delegated_metadata(result)
     return _RegisteredResult(
@@ -1098,6 +1100,107 @@ def _trust_set_fact_value(value):
 _HIGH_VARS_KEY = "__ansiroll_high_vars__"
 _INCLUDE_PARAMS_KEY = "__ansiroll_include_params__"
 _RESCUE_FACT_NAMES = frozenset(("ansible_failed_task", "ansible_failed_result"))
+
+# Core 2.21 imports these fields from action output into its structured result.
+# Export-only fields become structured only when the executor writes them.
+_ACTION_RESULT_FIELDS = frozenset((
+    "changed", "failed", "unreachable", "skipped", "warnings", "deprecations",
+    "ansible_facts", "exception", "finished", "msg", "rc", "diff",
+    "ansible_job_id", "ansible_stats", "_ansible_no_log",
+    "_ansible_verbose_always", "_ansible_verbose_override",
+))
+
+
+class _ExecutorResult(dict):
+    def __init__(self, result, executor_fields=()):
+        super().__init__(result)
+        self.executor_fields = set(executor_fields)
+        self.module_fields = {}
+
+    def set_executor_field(self, key, value):
+        if key in self and key not in self.executor_fields and _core_at_least(2, 21):
+            self.module_fields[key] = self[key]
+        self[key] = value
+        self.executor_fields.add(key)
+
+
+def _result_with_module_fields(result):
+    module_fields = getattr(result, "module_fields", None)
+    return {**result, **module_fields} if module_fields else result
+
+
+def _public_loop_metadata(extended):
+    # Neighboring items can have a different no_log setting, including
+    # iterations whose no_log has yet to be evaluated.
+    return {key: value for key, value in extended.items()
+            if key not in ("allitems", "previtem", "nextitem")}
+
+
+class _LoopItem:
+    def __init__(self, name, value, index_name, index, extended):
+        self.name = name
+        self.value = value
+        self.index_name = index_name
+        self.index = index
+        self.extended = extended
+
+    def variables(self, *, for_result=False):
+        if _core_at_least(2, 21):
+            out = {"ansible_loop_var": self.name}
+            # UnifiedTaskResult exports the configured index name before the
+            # item binding. TaskContext adds it after the item binding.
+            if for_result and self.index_name:
+                out["ansible_index_var"] = self.index_name
+            if not for_result or self.value is not None:
+                out[self.name] = self.value
+            if self.index_name:
+                if not for_result:
+                    out["ansible_index_var"] = self.index_name
+                out[self.index_name] = self.index
+        else:
+            out = {self.name: self.value, "ansible_loop_var": self.name}
+            if self.index_name:
+                out[self.index_name] = self.index
+                out["ansible_index_var"] = self.index_name
+        if self.extended is not None:
+            out["ansible_loop"] = self.extended
+        return out
+
+    def public(self):
+        if self.extended is None:
+            return self
+        return _LoopItem(self.name, self.value, self.index_name, self.index,
+                         _public_loop_metadata(self.extended))
+
+
+class _LoopItemResult(dict):
+    def __init__(self, result, extended):
+        super().__init__(result)
+        self.extended = extended if self.get("ansible_loop") is extended else None
+
+
+def _loop_item_result(result, item):
+    bindings = item.variables(for_result=True)
+    if not _core_at_least(2, 21):
+        projected = {**result, **bindings}
+        if "_ansible_item_label" in result:
+            projected["_ansible_item_label"] = result["_ansible_item_label"]
+    else:
+        executor_fields = getattr(result, "executor_fields", ())
+        projected = {**result, **{key: value for key, value in bindings.items()
+                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
+        projected.update(getattr(result, "module_fields", {}))
+    return _LoopItemResult(projected, item.extended)
+
+
+def _public_loop_result(result):
+    entries = result.get("results")
+    if not isinstance(entries, list) or not any(getattr(entry, "extended", None) for entry in entries):
+        return result
+    return {**result, "results": [
+        {**entry, "ansible_loop": _public_loop_metadata(entry.extended)}
+        if getattr(entry, "extended", None) else entry for entry in entries
+    ]}
 
 
 def _with_high_vars(overlay, values):
@@ -4965,17 +5068,22 @@ class Runtime:
     def _tally(self, bucket):
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
-    def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None):
+    def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
+             *, loop_item=None, loop_label=_NO_LOOP_LABEL):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
-        emitted_result = result
+        emitted_result = _result_with_module_fields(result)
         include_register = None
-        controller_transport = getattr(self, "_controller_result_transport", False)
         native_text = (_LegacyNativeText if _legacy_templating()
                        and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
                        else None)
+        native_values = native_text is not None and _contains_wire_types(
+            result, (native_text,) + _WIRE_SCALAR_TYPES + _NO_TEMPLATE)
         private_result = None
         include = node.get("type") == "include"
+        controller_transport = getattr(self, "_controller_result_transport", False)
+        public_loop_item = None
+        executor_fields = None
         send_register = self.on_result and include and node.get("register") and not is_item
         if no_log is None:
             no_log = bool(node.get("no_log"))
@@ -4988,29 +5096,56 @@ class Runtime:
                 item = "(censored due to no_log)"
                 emitted_result["_ansible_item_label"] = item
             if send_register:
-                include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
-            if controller_transport and not include:
-                if node.get("register") and not is_item:
-                    private_result = _pack_include_value(
-                        result, preserve_scalars=native_text is not None, preserve_unsafe=True,
-                        native_text_type=native_text)
-                elif isinstance(result.get("ansible_facts"), dict):
-                    state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                    private_result = _pack_include_value(
-                        state, preserve_scalars=native_text is not None, preserve_unsafe=True,
-                        native_text_type=native_text)
-        elif (include or native_text is not None) and _contains_typed_mapping_keys((result, item)):
-            # Leave presentation JSON-safe. State that needs the original keys is sent separately.
-            packed = _pack_include_value(
-                result, preserve_unsafe=bool(send_register),
-                native_text_type=_LegacyNativeText if send_register else None)
-            emitted_result = packed["value"]
-            item = _pack_include_value(item)["value"] if item is not None else None
-            if send_register:
-                include_register = packed
-        if (send_register and include_register is None and native_text is not None
-                and _contains_wire_types(result, _LegacyNativeText)):
-            include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
+                include_register = _pack_include_value(
+                    result, preserve_unsafe=True, native_text_type=native_text)
+        elif include:
+            if node.get("loop") is not None:
+                if is_item:
+                    extended = getattr(result, "extended", None)
+                    if extended is not None:
+                        emitted_result = {**result, "ansible_loop": _public_loop_metadata(extended)}
+                else:
+                    emitted_result = _public_loop_result(result)
+            if _contains_typed_mapping_keys((emitted_result, item)):
+                emitted_result = _public_loop_payload(emitted_result)
+                item = _public_loop_payload(item) if item is not None else None
+            if send_register and (emitted_result is not result or native_values):
+                include_register = _pack_loop_result(result, preserve_scalars=True, preserve_unsafe=True,
+                                                     native_text_type=native_text)
+        if not no_log and not include:
+            if loop_item is not None:
+                public_loop_item = loop_item.public()
+                if not controller_transport:
+                    emitted_result = _loop_item_result(result, public_loop_item)
+                    if loop_label is not _NO_LOOP_LABEL:
+                        emitted_result.setdefault("_ansible_item_label", loop_label)
+                elif _core_at_least(2, 21) and getattr(result, "executor_fields", None):
+                    executor_fields = {key: result[key] for key in sorted(result.executor_fields)}
+                    emitted_result = {key: value for key, value in result.items() if key not in executor_fields}
+                    emitted_result.update(result.module_fields)
+            elif node.get("loop") is not None:
+                emitted_result = _public_loop_result(result)
+        if controller_transport and not include:
+            state = None
+            if node.get("register") and not is_item:
+                if (no_log or node.get("loop") is not None or emitted_result is not result
+                        or _contains_typed_mapping_keys(result) or native_values):
+                    state = _result_with_module_fields(result)
+            elif isinstance(result.get("ansible_facts"), dict) and (
+                    no_log or node.get("loop") is not None
+                    or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"):
+                state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
+                if not no_log and not native_values and not _contains_typed_mapping_keys(state):
+                    state = None
+            if state is not None:
+                private_result = _pack_loop_result(
+                    state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
+                    on_unsupported=self.on_warning if native_text is not None and not no_log else None)
+        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
+            if _contains_typed_mapping_keys(emitted_result):
+                emitted_result = _public_loop_payload(emitted_result)
+            if _contains_typed_mapping_keys(item):
+                item = _public_loop_payload(item)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -5033,7 +5168,19 @@ class Runtime:
         }
         if item is not None:
             frame["item"] = item
+        if not no_log and loop_label is not _NO_LOOP_LABEL:
+            frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
+                                   else loop_label)
         if self.on_result:
+            if public_loop_item is not None and controller_transport:
+                frame["loop"] = {
+                    "name": public_loop_item.name,
+                    "index_name": public_loop_item.index_name, "index": public_loop_item.index,
+                    "extended": public_loop_item.extended,
+                }
+                if executor_fields:
+                    frame["executor_fields"] = (_public_loop_payload(executor_fields)
+                                                if _contains_typed_mapping_keys(executor_fields) else executor_fields)
             if (node.get("no_log") and status == "ok" and node.get("runtime_id") == "__gather_facts__"
                     and self.controller_vars_files_fn is not None and isinstance(result.get("ansible_facts"), dict)):
                 frame["gathered_facts"] = result["ansible_facts"]
@@ -5041,23 +5188,6 @@ class Runtime:
                 frame["include_register"] = include_register
             if private_result is not None:
                 frame["private_result"] = private_result
-            elif (not no_log and not include and controller_transport and native_text is not None
-                  and (node.get("register") and not is_item or "ansible_facts" in result)):
-                # Read the stored register to avoid resolving a rendered
-                # container again just to recover its text markers.
-                registered = self.vars.get(node.get("register")) if not is_item else None
-                if isinstance(registered, _RegisteredResult) and (
-                        _contains_typed_mapping_keys(registered)
-                        or _contains_wire_types(registered, (native_text,) + _WIRE_SCALAR_TYPES)):
-                    frame["typed_register"] = _pack_include_value(
-                        registered, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
-                        on_unsupported=self.on_warning)
-                facts = result.get("ansible_facts")
-                if (_contains_typed_mapping_keys(facts)
-                        or _contains_wire_types(facts, (native_text,) + _WIRE_SCALAR_TYPES + _NO_TEMPLATE)):
-                    frame["typed_facts"] = _pack_include_value(
-                        facts, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
-                        on_unsupported=self.on_warning)
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]
@@ -5093,7 +5223,7 @@ class Runtime:
         res = frame.get("result") if isinstance(frame.get("result"), dict) else {}
         suffix = ""
         if frame.get("is_item"):
-            label = res.get("_ansible_item_label", frame.get("item"))
+            label = frame.get("item_label", res.get("_ansible_item_label", frame.get("item")))
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
@@ -5108,7 +5238,7 @@ class Runtime:
             if res.get("msg") in ("No items in the list", "All items skipped"):
                 line += " => %s" % json.dumps({"msg": res["msg"]})
         else:
-            verb = "changed" if status == "changed" or res.get("changed") else "ok"
+            verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
             if frame.get("action") == "debug":
                 shown = {k: v for k, v in res.items()
@@ -5437,7 +5567,8 @@ class Runtime:
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
-                loop_vars = self._loop_item_vars(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_item = self._loop_item(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_vars = loop_item.variables()
             except (jinja2.UndefinedError, TypeError) as ex:
                 legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)},
                                   self._ignore_before_validation(node))
@@ -5483,7 +5614,7 @@ class Runtime:
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
                 failed_items_ignored = failed_items_ignored and ignored
-            reported = {**result, **loop_vars}
+            reported = _LoopItemResult({**result, **loop_vars}, loop_item.extended)
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, reported, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars))
@@ -6138,8 +6269,8 @@ class Runtime:
             self._tally("changed" if res.get("changed") else "ok")
 
     def _conditional_skip(self):
-        return {"changed": False, "skipped": True,
-                "skip_reason": "Conditional result was False"}
+        return _ExecutorResult({"changed": False, "skipped": True,
+                                "skip_reason": "Conditional result was False"}, ("skip_reason",))
 
     def _ignores_unreachable(self, task, ctx):
         value = task.get("ignore_unreachable", False)
@@ -6186,14 +6317,13 @@ class Runtime:
         return result, self._ignore_before_validation(task)
 
     def _loop_item_vars(self, task, items, i, ctx=None, *, metadata_flags=None):
-        """Per-item loop variables: loop_var, index_var and ansible_loop."""
+        return self._loop_item(task, items, i, ctx, metadata_flags=metadata_flags).variables()
+
+    def _loop_item(self, task, items, i, ctx, *, metadata_flags):
         loop_var = task.get("loop_var") or "item"
         if "{{" in loop_var and ctx is not None:
             loop_var = _as_text(self.template(loop_var, ctx))
-        out = {loop_var: items[i], "ansible_loop_var": loop_var}
-        if task.get("index_var"):
-            out[task["index_var"]] = i
-            out["ansible_index_var"] = task["index_var"]
+        loop_info = None
         extended, allitems = metadata_flags or self._loop_metadata_flags(task, ctx)
         if extended:
             n = len(items)
@@ -6209,8 +6339,7 @@ class Runtime:
                 loop_info["nextitem"] = items[i + 1]
             if allitems:
                 loop_info["allitems"] = items
-            out["ansible_loop"] = loop_info
-        return out
+        return _LoopItem(loop_var, items[i], task.get("index_var"), i, loop_info)
 
     def _loop_control_bool(self, task, key, default, ctx):
         value = _fail_on_undef(self.template(task.get(key, default), ctx or {}))
@@ -6221,7 +6350,9 @@ class Runtime:
                 self._loop_control_bool(task, "loop_extended_allitems", True, ctx))
 
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
-        agg = {"results": [], "changed": False, "failed": False, "msg": "All items completed"}
+        agg = {"changed": False, "failed": False, "msg": "All items completed"}
+        item_results = []
+        all_items_skipped = True
         ignore_loop = False
         failed_items_ignored = True
         metadata_flags = self._loop_metadata_flags(task, base_ctx) if items else None
@@ -6235,7 +6366,8 @@ class Runtime:
             for i, it in enumerate(items):
                 fact_host = None
                 ctx = dict(base_ctx)
-                ctx.update(self._loop_item_vars(task, items, i, base_ctx, metadata_flags=metadata_flags))
+                loop_item = self._loop_item(task, items, i, base_ctx, metadata_flags=metadata_flags)
+                ctx.update(loop_item.variables())
                 if i > 0 and task.get("loop_pause"):
                     time.sleep(float(self.template(task["loop_pause"], ctx) or 0))
                 res, ignore = self._task_gate(task, ctx)
@@ -6262,25 +6394,27 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
-                res["item"] = it
+                loop_label = _NO_LOOP_LABEL
                 if task.get("loop_label") is not None:
                     label_ctx = dict(ctx)
                     if task.get("register"):
-                        label_ctx[task["register"]] = res
+                        label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
                         label = self.template(task["loop_label"], label_ctx)
                         if _is_undef(label):
                             label._fail_with_undefined_error()
-                        res["_ansible_item_label"] = label
+                        loop_label = label
+                        if not _core_at_least(2, 21):
+                            res["_ansible_item_label"] = label
                     except Exception as ex:
-                        res = {"failed": True, "changed": False, "item": it,
+                        res = {"failed": True, "changed": False,
                                "msg": "Failed to template loop_control.label: %s" % ex}
                 stop = False
                 bw = task.get("loop_break_when")
                 if bw:
                     bctx = dict(ctx)
                     if task.get("register"):
-                        bctx[task["register"]] = _registered_result(task, res)
+                        bctx[task["register"]] = _registered_result(task, _loop_item_result(res, loop_item))
                     try:
                         stop = self.when(bw, bctx, keyword="break_when")
                     except ConditionalError as ex:
@@ -6288,16 +6422,25 @@ class Runtime:
                             # Older executors emitted the item before evaluating
                             # break_when, then returned the task-level error.
                             self.emit(task, _status_of(res), res, item=it,
-                                      ignored=ignore, is_item=True, no_log=no_log)
+                                      ignored=ignore, is_item=True, no_log=no_log, loop_item=loop_item,
+                                      loop_label=loop_label)
                             return {"failed": True, "changed": False, "msg": str(ex),
                                     "_ansiroll_no_log": aggregate_no_log}, ignore
                         res["failed"] = True
-                        res["break_when_result"] = str(ex)
+                        if not isinstance(res, _ExecutorResult):
+                            res = _ExecutorResult(res)
+                        res.set_executor_field("break_when_result", str(ex))
                         stop = True
+                    else:
+                        if _core_at_least(2, 21):
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("break_when_result", stop)
                 tally_changed = res.pop(
                     "_ansiroll_tally_changed", res.get("changed", False)
                 )
-                agg["results"].append(res)
+                item_results.append((res, loop_item))
+                all_items_skipped = all_items_skipped and res.get("skipped", False)
                 agg["changed"] = agg["changed"] or res.get("changed", False)
                 if tally_changed:
                     agg["_ansiroll_tally_changed"] = True
@@ -6314,7 +6457,8 @@ class Runtime:
                 ignore_loop = ignore_loop or ignore
                 if fact_host is not None:
                     pending_facts.append((fact_host, res, no_log))
-                self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log)
+                self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log,
+                          loop_item=loop_item, loop_label=loop_label)
                 if stop:
                     break
             loop_succeeded = not (agg["failed"] or agg.get("unreachable"))
@@ -6322,10 +6466,13 @@ class Runtime:
             for fact_host, result, no_log in pending_facts:
                 if fact_host is None or loop_succeeded:
                     self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log)
+        # Export bindings for registration and rescue after fact processing.
+        # Accounting above uses the raw result, independent of binding names.
+        agg["results"] = [_loop_item_result(result, loop_item) for result, loop_item in item_results]
         if not items:
             agg["skipped"] = True
             agg["msg"] = "No items in the list"
-        elif all(res.get("skipped") for res in agg["results"]):
+        elif all_items_skipped:
             agg["skipped"] = True
             agg["msg"] = "All items skipped"
         elif agg["failed"]:
@@ -6515,7 +6662,9 @@ class Runtime:
         # Out of attempts: TaskExecutor reports attempts = retries - 1 and
         # marks the result failed. From 2.21 an evaluated failed_when result
         # still decides `failed` (UnifiedTaskResult.failed).
-        res["attempts"] = attempts - 1
+        if not isinstance(res, _ExecutorResult):
+            res = _ExecutorResult(res)
+        res.set_executor_field("attempts", attempts - 1)
         fw_result = res.get("failed_when_result")
         modern_result = _core_at_least(2, 21)
         action_failed = res.get("failed")
@@ -6766,7 +6915,7 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _mark_unsafe(res)
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
         if isinstance(included_vars, dict):
             # Only the include_vars controller reply carries authored definitions.
             res["ansible_facts"] = _IncludedVars(
@@ -6776,7 +6925,7 @@ class Runtime:
             res["ansible_facts"].controller_reference = included_vars_reference
         if attempt is not None:
             # Available early so changed_when/failed_when can use it.
-            res["attempts"] = attempt
+            res.set_executor_field("attempts", attempt)
         if "rc" in res:
             res.setdefault("failed", res["rc"] not in (0, "0"))
         ectx = ctx
@@ -6976,7 +7125,7 @@ class Runtime:
                     changed_when_failed = True
                     original_changed = bool(res.get("changed"))
                     res["failed"] = True
-                    res["changed_when_result"] = str(ex)
+                    res.set_executor_field("changed_when_result", str(ex))
                     # Current 2.20+, linear retains a successful module's changed
                     # tally when changed_when itself errors, while displaying
                     # the final failed result as changed=false.
@@ -6985,8 +7134,8 @@ class Runtime:
                         if original_changed:
                             res["_ansiroll_tally_changed"] = True
                     if module_failed:
-                        res["changed_when_suppressed_exception"] = (
-                            module_exception or "module failed before changed_when"
+                        res.set_executor_field(
+                            "changed_when_suppressed_exception", module_exception or "module failed before changed_when",
                         )
                         res["msg"] = (
                             "Task failed. Module failed. A 'changed_when' expression "
@@ -7006,18 +7155,18 @@ class Runtime:
                     # An error while evaluating failed_when fails the task and
                     # is reported through failed_when_result (like Ansible).
                     res["failed"] = True
-                    res["failed_when_result"] = str(ex)
+                    res.set_executor_field("failed_when_result", str(ex))
                     if module_failed:
-                        res["failed_when_suppressed_exception"] = (
-                            module_exception or "module failed before failed_when"
+                        res.set_executor_field(
+                            "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
                 else:
                     res["failed"] = fw_result
-                    res["failed_when_result"] = fw_result
+                    res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
-                        res["failed_when_suppressed_exception"] = (
-                            module_exception or "suppressed by failed_when"
+                        res.set_executor_field(
+                            "failed_when_suppressed_exception", module_exception or "suppressed by failed_when",
                         )
                         if not fw_result:
                             res.pop("exception", None)
@@ -7134,6 +7283,9 @@ class Runtime:
             if is_reserved or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
                 return {"failed": True, "changed": False, "msg": "Invalid variable name '%s'" % key}
             facts[_trust_set_fact_value(key)] = _trust_set_fact_value(value)
+        if not facts and _core_at_least(2, 11):
+            return {"failed": True, "changed": False,
+                    "msg": "No key/value pairs provided, at least one is required for this action to succeed"}
         if task.get("register") and not _core_at_least(2, 12) and _contains_wire_types(facts, _LegacyNativeText):
             # Core 2.10 and 2.11 wrap a registered set_fact result before
             # publishing both the register and the fact values.
@@ -7455,14 +7607,14 @@ class Runtime:
         except Exception as ex:
             detail = self._worker_stderr(bool(become))
             self._close_workers()
-            return {
+            return _ExecutorResult({
                 "failed": True,
                 "changed": False,
                 "msg": "ansiroll: async worker failed for %s (%s); launch outcome is unknown%s"
                        % (meta["module_fqn"], ex, (": " + detail) if detail else ""),
                 "module_stderr": detail,
                 "_ansiroll_unknown_outcome": True,
-            }
+            }, ("module_stderr",))
         if not ack.get("failed"):
             ack["changed"] = True
         return ack
@@ -8369,14 +8521,14 @@ class Runtime:
         except Exception as ex:
             detail = self._worker_stderr(bool(become))
             self._close_workers()
-            return {
+            return _ExecutorResult({
                 "failed": True, "changed": False,
                 "msg": ("ansiroll: module execution worker died before returning a "
                         "result for %s (%s); task outcome is unknown%s"
                         % (meta["module_fqn"], ex, (": " + detail) if detail else "")),
                 "module_stderr": detail,
                 "_ansiroll_unknown_outcome": True,
-            }
+            }, ("module_stderr",))
 
     # ---- persistent worker -------------------------------------------------
     def _run_via_worker(self, meta, params, become, action):
@@ -8730,14 +8882,14 @@ def _parse_output(out, err, rc):
             return _normalize_module_result(json.loads(out[start:end + 1]))
         except Exception:
             pass
-    return {
+    return _ExecutorResult({
         "failed": True,
         "changed": False,
         "rc": rc,
         "msg": "ansiroll: could not parse module output",
         "module_stdout": out,
         "module_stderr": err,
-    }
+    }, ("module_stdout", "module_stderr"))
 
 
 def _normalize_module_result(result):
@@ -9288,12 +9440,51 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
     return packed
 
 
-def _decode_delegated_key(key, *, mapping_key=True, native_text=_legacy_native_text):
+def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                      on_unsupported=None):
+    """Encode the loop's generated allitems list once, with references by result index."""
+    entries = result.get("results")
+    shared = None
+    indices = []
+    if isinstance(entries, list):
+        for i, entry in enumerate(entries):
+            extended = getattr(entry, "extended", None)
+            if extended and "allitems" in extended:
+                items = extended["allitems"]
+                if shared is None:
+                    shared = items
+                if items is shared:
+                    indices.append(i)
+    pack_options = {"preserve_scalars": preserve_scalars, "preserve_unsafe": preserve_unsafe,
+                    "native_text_type": native_text_type, "on_unsupported": on_unsupported}
+    if not indices:
+        return _pack_include_value(result, **pack_options)
+    compact = list(entries)
+    for i in indices:
+        entry = entries[i]
+        compact[i] = {**entry, "ansible_loop": {
+            key: value for key, value in entry.extended.items() if key != "allitems"
+        }}
+    packed = _pack_include_value({**result, "results": compact}, **pack_options)
+    packed["loop_allitems"] = _pack_include_value(shared, **pack_options)
+    packed["loop_allitems_indices"] = indices
+    return packed
+
+
+def _restore_loop_allitems(result, packed, restore):
+    if "loop_allitems" in packed:
+        shared = restore(packed["loop_allitems"])
+        for i in packed["loop_allitems_indices"]:
+            result["results"][i]["ansible_loop"]["allitems"] = shared
+    return result
+
+
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part, native_text=native_text) for part in key)
+        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
-            return _FactKeyTemplate(key["fact_template"])
+            return fact_template(key["fact_template"])
         if "bytes" in key:
             return base64.b64decode(key["bytes"], validate=True)
         if "date" in key:
@@ -9393,17 +9584,61 @@ def _restore_agent_rescue_value(packed):
     return _mark_unsafe(restored)
 
 
-def _restore_delegated_mapping_keys(value, mapping_keys, *, native_text=_legacy_native_text):
+def _restore_startup_loop_items(wire, snapshots):
+    if wire is None:
+        return
+    table, references = wire
+    values = []
+    for private, packed in table:
+        if private:
+            items = _restore_agent_rescue_value(packed)
+        else:
+            items = _restore_rescue_scalars(packed)
+            _restore_delegated_mapping_keys(items, packed.get("mapping_keys", ()))
+        values.append(items)
+    for scope, entries in references.items():
+        snapshot = snapshots[scope]
+        for name, index, slot in entries:
+            if name in snapshot:
+                snapshot[name]["results"][index]["ansible_loop"]["allitems"] = values[slot]
+
+
+def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
+                                    native_text=_legacy_native_text):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key, native_text=native_text): container[str(index)]
+        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
                    for index, key in enumerate(keys)}
         container.clear()
         container.update(entries)
     return value
+
+
+def _public_loop_payload(value):
+    packed = _pack_include_value(value)
+    # Walk the same paths as the typed codec, but use JSON-safe keys for
+    # display. Preserve existing text keys even when a typed key spells one.
+    for path, keys in reversed(packed.get("mapping_keys", ())):
+        container = packed["value"]
+        for key in path:
+            container = container[key]
+        decoded = [_decode_delegated_key(key) for key in keys]
+        text_keys = {str(key) for key in decoded if isinstance(key, str)}
+        display = {}
+        for i, key in enumerate(decoded):
+            name = str(key)
+            if not isinstance(key, str):
+                suffix = 1
+                while name in text_keys or name in display:
+                    name = "%s (%d)" % (key, suffix)
+                    suffix += 1
+            display[name] = container[str(i)]
+        container.clear()
+        container.update(display)
+    return packed["value"]
 
 
 def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
@@ -9530,10 +9765,13 @@ def agent_main():
         _restore_wire_scalars(extra_vars, var_scalars.get("extra", ()))
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
-    host_vars.update(injected_vars)
     rescue = g.get("_INJECTED_RESCUE_FACTS")
-    if rescue:
-        host_var_overrides.update(_restore_agent_rescue_value(rescue))
+    rescue_vars = _restore_agent_rescue_value(rescue) if rescue else {}
+    _restore_startup_loop_items(g.get("_INJECTED_LOOP_ITEMS"), {
+        "host": injected_vars, "overrides": host_var_overrides, "rescue": rescue_vars,
+    })
+    host_vars.update(injected_vars)
+    host_var_overrides.update(rescue_vars)
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
     specialized_vars.update(g.get("_FROZEN_VARS") or {})
@@ -9585,7 +9823,7 @@ def agent_main():
         "t": "rescue",
         "task": task.get("runtime_id") or task.get("uuid"),
         "name": task.get("name"),
-        "result": _pack_include_value(result, preserve_scalars=True, native_text_type=_LegacyNativeText),
+        "result": _pack_loop_result(result, preserve_scalars=True, native_text_type=_LegacyNativeText),
         "args": (_pack_include_value(args, preserve_scalars=True, native_text_type=_LegacyNativeText)
                  if args is not None else None),
     })

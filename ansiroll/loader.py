@@ -1607,7 +1607,7 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False, *, native_text_type=None):
+def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native_text_type=None):
     """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
     from .runtime import _FactKeyTemplate
 
@@ -1623,11 +1623,12 @@ def _tag_untrusted(value, template_syntax_only=False, *, native_text_type=None):
     def walk(v):
         if native_text_type is not None and isinstance(v, native_text_type):
             return v
-        if isinstance(v, str) and untrusted(v):
+        if tag_values and isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
             return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+                    and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
