@@ -7418,6 +7418,35 @@ def test_strategy_sees_linear_replacement_of_private_rescue_fact(tmp_path):
     assert "private-value" not in output
 
 
+@pytest.mark.parametrize("extended", [False, True])
+def test_strategy_preserves_typed_registered_loop_bindings(tmp_path, extended):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("uses native datetime task values")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: recorded}
+      loop: '{{ [now()] }}'
+      loop_control: {loop_var: day, extended: EXTENDED}
+      register: saved
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that: saved.results[0].day.year > 0
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: saved.results[0].day.year > 0
+""".replace("EXTENDED", str(extended).lower())
+    proc = _run_strategy_play(tmp_path, playbook)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_strategy_keeps_legacy_ranges_in_registered_loop_results(tmp_path):
     from ansiroll.loader import _core_version
 
@@ -7440,7 +7469,9 @@ def test_strategy_keeps_legacy_ranges_in_registered_loop_results(tmp_path):
   gather_facts: false
   tasks:
     - assert:
-        that: saved.results | length == 2
+        that:
+          - saved.results | length == 2
+          - saved.results[0].msg | list == [0, 1, 2]
 """, environment={"ANSIBLE_JINJA2_NATIVE": "true"})
     assert proc.returncode == 0, proc.stdout + proc.stderr
 

@@ -1700,7 +1700,8 @@ class StrategyModule(StrategyBase):
             self._variable_manager, "_nonpersistent_fact_cache", {}
         ).get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
-        override_blob = _json_blob(nonpersistent, mapping_keys["overrides"])
+        override_scalars = []
+        override_blob = _json_blob(nonpersistent, mapping_keys["overrides"], scalars=override_scalars)
         if rescue and _core_version() >= (2, 19):
             # Modern Core restores native trust tags. Legacy already keeps
             # explicit runtime key markers when restoring the wire data.
@@ -1711,10 +1712,12 @@ class StrategyModule(StrategyBase):
             "_INJECTED_VARS = __import__('json').loads(%r)\n"
             "_INJECTED_EXTRA_VARS = __import__('json').loads(%r)\n"
             "_INJECTED_HOST_VAR_OVERRIDES = __import__('json').loads(%r)\n"
+            "_INJECTED_HOST_VAR_OVERRIDE_SCALARS = __import__('json').loads(%r)\n"
             "_INJECTED_RESCUE_FACTS = __import__('json').loads(%r)\n"
             "_INJECTED_VAR_MAPPING_KEYS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
-            % (host.name, blob, extra_blob, override_blob, rescue_blob, json.dumps(mapping_keys), become_pass)
+            % (host.name, blob, extra_blob, override_blob, json.dumps(override_scalars),
+               rescue_blob, json.dumps(mapping_keys), become_pass)
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -2476,7 +2479,7 @@ def _extra_vars(variable_manager):
     return {}
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=()):
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None):
     from ansiroll.loader import _tag_untrusted
     from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
 
@@ -2492,22 +2495,29 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
             values["hostvars"] = snapshot
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
-    try:
-        tagged = _tag_untrusted(values, template_syntax_only=True)
-        if mapping_keys is None or not _contains_typed_mapping_keys(tagged):
-            return json.dumps(tagged, default=str)
-    except Exception:
-        pass
+    if scalars is None:
+        try:
+            tagged = _tag_untrusted(values, template_syntax_only=True)
+            if mapping_keys is None or not _contains_typed_mapping_keys(tagged):
+                return json.dumps(tagged, default=str)
+        except Exception:
+            pass
     safe = {}
     for k, v in (values or {}).items():
         try:
             v = _tag_untrusted(v, template_syntax_only=True)
-            if mapping_keys is not None and _contains_typed_mapping_keys(v):
-                packed = _pack_delegated_value(v)
-                if packed["undefined"] or packed.get("errors") or not packed.get("mapping_keys"):
+            typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
+            if typed_keys or scalars is not None:
+                packed = _pack_delegated_value(v, preserve_scalars=scalars is not None)
+                has_errors = packed["undefined"] or packed.get("errors")
+                if typed_keys and (has_errors or not packed.get("mapping_keys")):
                     raise ValueError("mapping keys could not be serialized")
-                mapping_keys.extend(([k, *path], keys) for path, keys in packed["mapping_keys"])
-                v = packed["value"]
+                if not has_errors:
+                    if mapping_keys is not None:
+                        mapping_keys.extend(([k, *path], keys) for path, keys in packed.get("mapping_keys", ()))
+                    if scalars is not None:
+                        scalars.extend(([k, *path], value) for path, value in packed.get("scalars", ()))
+                    v = packed["value"]
             else:
                 json.dumps(v, default=str)
         except Exception as ex:

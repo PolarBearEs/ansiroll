@@ -4925,7 +4925,8 @@ class Runtime:
         if controller_transport and not include:
             state = None
             if node.get("register") and not is_item:
-                if (no_log or emitted_result is not result or _contains_typed_mapping_keys(result)):
+                if (no_log or node.get("loop") is not None or emitted_result is not result
+                        or _contains_typed_mapping_keys(result)):
                     state = _result_with_module_fields(result)
             elif isinstance(result.get("ansible_facts"), dict) and (
                     no_log or node.get("loop") is not None
@@ -9370,6 +9371,9 @@ def agent_main():
     injected_vars = g.get("_INJECTED_VARS") or {}
     host_var_overrides = g.get("_INJECTED_HOST_VAR_OVERRIDES") or {}
     mapping_keys = g.get("_INJECTED_VAR_MAPPING_KEYS") or {}
+    host_var_overrides = _restore_rescue_scalars({
+        "value": host_var_overrides, "scalars": g.get("_INJECTED_HOST_VAR_OVERRIDE_SCALARS", ()),
+    })
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
     host_vars.update(injected_vars)
