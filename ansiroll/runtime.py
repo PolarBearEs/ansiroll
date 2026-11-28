@@ -6383,7 +6383,7 @@ class Runtime:
                 or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
             return None
         if not isinstance(name, str):
-            name = str(name)
+            name = str(_setup_omit(name) if _core_at_least(2, 19) else name)
         if _core_at_least(2, 21) and (
             name in {"true", "false", "none", "True", "False", "None", "not"}
             or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)

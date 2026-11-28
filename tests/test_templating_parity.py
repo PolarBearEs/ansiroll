@@ -2321,6 +2321,24 @@ def test_ordinary_loop_renders_comment_alias_and_omit_in_index(tmp_path):
     assert messages == ["index=0", "index=0"]
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING or Version(__version__) >= Version("2.21"),
+                    reason="Core 2.19 and 2.20 accept stringified collection names")
+def test_ordinary_loop_drops_omit_in_index_collection(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: '{{ [omit] }}'
+      register: saved
+    - debug:
+        msg: '{{ saved.results[0].ansible_index_var }}'
+""")
+    assert messages[-1] == "[]"
+
+
 def test_tree_shake_preserves_ordinary_comment_only_loop_controls(tmp_path):
     path = _write(tmp_path, """
 - hosts: localhost
