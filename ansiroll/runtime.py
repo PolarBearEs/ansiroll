@@ -5110,8 +5110,8 @@ class Runtime:
                 emitted_result = _public_loop_payload(emitted_result)
                 item = _public_loop_payload(item) if item is not None else None
             if send_register and (emitted_result is not result or native_values):
-                include_register = _pack_loop_result(result, preserve_scalars=True, preserve_unsafe=True,
-                                                     native_text_type=native_text)
+                include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True,
+                                                       native_text_type=native_text)
         if not no_log and not include:
             if loop_item is not None:
                 public_loop_item = loop_item.public()
