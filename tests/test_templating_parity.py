@@ -3972,6 +3972,40 @@ def test_include_apply_key_view_padding_and_empty_condition(tmp_path, trailing):
     assert (recap[4], recap[6]) == ("1", "1")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core accepts native list conditions")
+@pytest.mark.parametrize("legacy_native", [False, True])
+def test_legacy_list_condition_with_undefined_member_matches_linear(tmp_path, monkeypatch, legacy_native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unexpected}
+      when: '{{ [missing] }}'
+""")
+    allows_missing = not legacy_native and Version(__version__) < Version("2.13")
+    assert messages == (["unexpected"] if allows_missing else [])
+    assert recap[3] == ("0" if allows_missing else "1")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native concatenation")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_native_newline_prefixed_mapping_keys(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, _ = _assert_parity(tmp_path, r"""
+- hosts: localhost
+  gather_facts: false
+  vars:
+    mapping: {prod: present, stage: present}
+    label: "\n{{ mapping.keys() }}"
+  tasks:
+    - debug: {msg: '{{ label | list | to_json }}'}
+""", use_strategy=use_strategy)
+    assert [json.loads(msg) for msg in messages] == [["prod", "stage"]]
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core prepares non-looped apply vars at inclusion")
 def test_include_apply_runtime_binding_defers_nested_filename_expansion(tmp_path):
     playbook = """

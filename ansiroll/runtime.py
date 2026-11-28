@@ -4672,6 +4672,8 @@ class _Templater:
                     suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
                     if prefix:
                         result = prefix + str(result) + suffix
+                        if config.get("DEFAULT_JINJA2_NATIVE") is True:
+                            result = _finalize_legacy_native_text(result, text)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -5103,6 +5105,8 @@ class Runtime:
             if expand_assert_list and isinstance(result, (list, tuple)):
                 return self.when(list(result), ctx, strict=strict,
                                  keyword=keyword, expand_assert_list=False)
+            if not modern and isinstance(result, (list, tuple)):
+                _fail_on_undef(result, allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
