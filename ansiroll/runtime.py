@@ -73,6 +73,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_SET_FACT_TEMPLATE = "__ansiroll_set_fact_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 
 
@@ -91,7 +92,8 @@ def _vars_snapshot(ctx):
     excluded = {"vars", "__ansiroll_controller_config", "__ansiroll_controller_env",
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
-                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE}
+                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
+                _SET_FACT_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -3576,6 +3578,21 @@ class _ConditionalFileCodeGenerator(_ConditionalCodeGenerator, _FileCodeGenerato
     pass
 
 
+def _materialize_set_fact_range(value):
+    return list(value) if isinstance(value, range) else value
+
+
+class _SetFactCodeGenerator(_FileCodeGenerator):
+    def visit_Filter(self, node, frame):
+        self.write("environment._ansiroll_materialize_set_fact_range(")
+        super().visit_Filter(node, frame)
+        self.write(")")
+
+
+class _ConditionalSetFactCodeGenerator(_ConditionalCodeGenerator, _SetFactCodeGenerator):
+    pass
+
+
 def _concat_file_output(nodes):
     preserve_none = not _core_at_least(2, 19, 1)
     values = [value for value in nodes if preserve_none or value is not None]
@@ -3649,6 +3666,17 @@ class _AnsirollContext(jinja2.runtime.Context):
 class _KeywordContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
+
+
+class _SetFactContext(_AnsirollContext):
+    def call(__self, __obj, *args, **kwargs):
+        result = super().call(__obj, *args, **kwargs)
+        if isinstance(result, range):
+            from types import BuiltinMethodType, MethodType, ModuleType
+
+            if isinstance(__obj, (MethodType, BuiltinMethodType)) and not isinstance(__obj.__self__, ModuleType):
+                return list(result)
+        return result
 
 
 class _PluginDict(dict):
@@ -3728,6 +3756,7 @@ class _Templater:
         self._template_cache = {}
         self._file_environments = {}
         self._keyword_environments = {}
+        self._set_fact_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
@@ -4265,6 +4294,7 @@ class _Templater:
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         native_keyword = check_mode_template is True
+        native_set_fact = file_newline is None and bool(ctx.get(_SET_FACT_TEMPLATE))
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
         if lazy_names:
@@ -4286,6 +4316,18 @@ class _Templater:
                     _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
                 self._keyword_environments[env] = keyword_env
             env = self._keyword_environments[env]
+        elif native_set_fact:
+            if env not in self._set_fact_environments:
+                fact_env = env.overlay()
+                fact_env.context_class = _SetFactContext
+                fact_env.trim_blocks = True
+                fact_env.concat = _concat_file_output
+                fact_env.finalize = _concretize
+                fact_env._ansiroll_materialize_set_fact_range = _materialize_set_fact_range
+                fact_env.code_generator_class = (
+                    _ConditionalSetFactCodeGenerator if lazy_names else _SetFactCodeGenerator)
+                self._set_fact_environments[env] = fact_env
+            env = self._set_fact_environments[env]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
             if key not in self._file_environments:
@@ -4301,10 +4343,11 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not legacy_header and (check_mode_template is None or text == stripped)
+        if (not legacy_header and ((check_mode_template is None and not native_set_fact) or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword,
+                            native_set_fact)
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
@@ -4329,7 +4372,7 @@ class _Templater:
                 if tmpl is None:
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
-                if native_file:
+                if native_file or native_set_fact:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
@@ -7144,6 +7187,8 @@ class Runtime:
     def _set_fact_args(self, task, ctx):
         raw = dict(task.get("args") or {})
         modern = _core_at_least(2, 19)
+        if modern:
+            ctx = {**ctx, _SET_FACT_TEMPLATE: True}
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):

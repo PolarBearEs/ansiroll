@@ -3993,6 +3993,7 @@ def test_set_fact_finalizes_selected_args_and_omits_nested_values(tmp_path, use_
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="range is unsupported for storage starting with Core 2.19")
 @pytest.mark.parametrize(("assignment", "argument"), [
     ('set_fact: {first: unwritten, value: "{{ range(3) }}"}', "value"),
+    ('set_fact: {value: "{% set r = range(3) %}{{ r }}"}', "value"),
     ('set_fact: {value: {nested: ["{{ range(3) }}"]}}', "value"),
     ('set_fact: {value: "{{ [range(3), missing_value] }}"}', "value"),
     ('set_fact: {value: "{{ {range(3): \'nested-key\'} }}"}', "value"),
@@ -4049,6 +4050,9 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
   tasks:
     - set_fact:
         samples: "{{ range(3) | list }}"
+        defaulted: "{{ range(3) | default([]) }}"
+        popped: "{{ [range(3)].pop() }}"
+        padded: " {{ range(3) }} "
         nested: "{{ {range(3): omit, 7: [true, none, 'range(0, 3)']} }}"
         selected_view: "{{ {'entry': 'kept'}.values() }}"
         generated: "{{ {'nested': [{'n': 7}] | map(attribute='n')} }}"
@@ -4057,6 +4061,9 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
         quiet: true
         that:
           - samples == [0, 1, 2]
+          - defaulted == [0, 1, 2]
+          - popped == [0, 1, 2]
+          - padded == ' range(0, 3) '
           - "nested == {7: [true, none, 'range(0, 3)']}"
           - selected_view == ['kept']
           - "generated == {'nested': [7]}"
