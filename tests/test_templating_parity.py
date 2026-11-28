@@ -2888,6 +2888,34 @@ def test_legacy_inline_assignment_with_date_keys(tmp_path, monkeypatch, native, 
     assert recap == ("4", "0", "0", "0", "0", "0", "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native datetime results")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_inline_datetime_debug_preserves_loop_labels(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "true")
+
+    def summary(text, stderr=""):
+        _, recap = _summary(text, stderr)
+        labels = re.findall(r"\(item=([^)]*)\)", text)
+        return [label.strip('"') for label in labels], recap
+
+    labels, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: >-
+      {{ now().replace(year=2025, month=1, day=1, hour=12, minute=30, second=0, microsecond=0) }}
+  tasks:
+    - debug: {msg: default label}
+      loop: "{{ [stamp] }}"
+    - debug: {msg: explicit label}
+      loop: [other item]
+      loop_control:
+        label: "{{ stamp }}"
+""", use_strategy=use_strategy, summary=summary)
+    assert labels == ["2025-01-01 12:30:00", "2025-01-01 12:30:00"]
+    assert recap == ("2", "0", "0", "0", "0", "0", "0")
+
+
 def test_lazy_container_operations_resolve_nested_values_once(tmp_path):
     msgs, _ = _assert_parity(tmp_path, """
 - hosts: localhost
