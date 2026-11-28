@@ -4054,6 +4054,7 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
         defaulted: "{{ range(3) | default([]) }}"
         popped: "{{ [range(3)].pop() }}"
         padded: " {{ range(3) }} "
+        padded_omit: " {{ {range(3): omit, 'kept': [omit, '__omit_place_holder__ansiroll']} }} "
         blocked_list: |
           {{ [1] }}
         blocked_text: |
@@ -4069,6 +4070,8 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
           - defaulted == [0, 1, 2]
           - popped == [0, 1, 2]
           - padded == ' range(0, 3) '
+          - >-
+            padded_omit == " {'kept': ['__omit_place_holder__ansiroll']} "
           - blocked_list == [1]
           - "blocked_text == 'kept\\n'"
           - "nested == {7: [true, none, 'range(0, 3)']}"

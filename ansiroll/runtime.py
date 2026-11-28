@@ -3600,19 +3600,32 @@ class _ConditionalSetFactCodeGenerator(_ConditionalCodeGenerator, _SetFactCodeGe
     pass
 
 
-def _concat_file_output(nodes):
-    preserve_none = not _core_at_least(2, 19, 1)
-    values = [value for value in nodes if preserve_none or value is not None]
-    if len(values) < 2:
-        return values[0] if values else None
-    return "".join("None" if value is None else _native_file_text(value)
-                   for value in values if not isinstance(value, _Omit))
-
-
 def _native_file_text(value):
     if value is None:
         return ""
     return str(_fail_on_undef(_mark_unsafe(value)))
+
+
+def _without_set_fact_omit(value):
+    if isinstance(value, dict):
+        return {key: _without_set_fact_omit(member) for key, member in value.items()
+                if not isinstance(member, _Omit)}
+    if isinstance(value, (list, tuple)):
+        return [_without_set_fact_omit(member) for member in value if not isinstance(member, _Omit)]
+    return value
+
+
+def _set_fact_segment_text(value):
+    return _native_file_text(_without_set_fact_omit(value))
+
+
+def _concat_file_output(nodes, *, segment_text=_native_file_text):
+    preserve_none = not _core_at_least(2, 19, 1)
+    values = [value for value in nodes if preserve_none or value is not None]
+    if len(values) < 2:
+        return values[0] if values else None
+    return "".join("None" if value is None else segment_text(value)
+                   for value in values if not isinstance(value, _Omit))
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -4330,7 +4343,7 @@ class _Templater:
                 fact_env.context_class = _SetFactContext
                 fact_env.keep_trailing_newline = False
                 fact_env.trim_blocks = True
-                fact_env.concat = _concat_file_output
+                fact_env.concat = partial(_concat_file_output, segment_text=_set_fact_segment_text)
                 fact_env.finalize = _concretize
                 fact_env._ansiroll_materialize_set_fact_range = _materialize_set_fact_range
                 fact_env.code_generator_class = (
@@ -4384,7 +4397,7 @@ class _Templater:
                 if native_file or native_set_fact:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
-                    result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
+                    result = env.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
                     result = _concat_keyword_segments(tmpl.generate(**ctx))
                 else:
