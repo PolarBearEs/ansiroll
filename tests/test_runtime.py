@@ -47,16 +47,19 @@ def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
 
 
 def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
+    from datetime import datetime
+
     from ansiroll import runtime
 
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
     frames = []
     rt = Runtime({}, "", {}, on_result=frames.append)
     rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
-    rt.emit({"name": "show", "action": "debug"}, "ok", {"msg": {8080: "enabled"}})
+    stamp = datetime(2025, 1, 1, 12, 30)
+    rt.emit({"name": "show", "action": "debug"}, "ok", {"msg": {8080: [stamp]}})
 
     frame, = frames
-    assert frame["result"]["msg"] == {"8080": "enabled"}
+    assert frame["result"]["msg"] == {"8080": ["2025-01-01T12:30:00"]}
 
 
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])

@@ -5207,7 +5207,9 @@ class Runtime:
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
         if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
             if _contains_typed_mapping_keys(emitted_result):
-                emitted_result = _public_loop_payload(emitted_result)
+                action = (node.get("action") or "").rsplit(".", 1)[-1]
+                json_default = self._debug_json_default() if action == "debug" else str
+                emitted_result = _public_loop_payload(emitted_result, json_default=json_default)
             if _contains_typed_mapping_keys(item):
                 item = _public_loop_payload(item)
         if name is None:
@@ -9505,7 +9507,7 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+                          on_bad_key=None, json_default=str):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
@@ -9513,7 +9515,7 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=Fals
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
                                      scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
-    result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
+    result = {"value": json.loads(json.dumps(value, default=json_default)), "undefined": undefined}
     if errors:
         result["errors"] = errors
     if mapping_keys:
@@ -9561,7 +9563,7 @@ def _contains_wire_types(value, scalar_types):
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                        on_unsupported=None):
+                        on_unsupported=None, json_default=str):
     skipped_key = False
 
     def skip_key():
@@ -9570,10 +9572,10 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
     try:
         packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
-                                       native_text_type=native_text_type, on_bad_key=skip_key)
+                                       native_text_type=native_text_type, on_bad_key=skip_key, json_default=json_default)
     except (TypeError, ValueError):
         skip_key()
-        packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+        packed = {"value": json.loads(json.dumps(value, default=json_default, skipkeys=True)), "undefined": []}
     if skipped_key and on_unsupported is not None:
         on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
     return packed
@@ -9756,8 +9758,8 @@ def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactK
     return value
 
 
-def _public_loop_payload(value):
-    packed = _pack_include_value(value)
+def _public_loop_payload(value, *, json_default=str):
+    packed = _pack_include_value(value, json_default=json_default)
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
     for path, keys in reversed(packed.get("mapping_keys", ())):
