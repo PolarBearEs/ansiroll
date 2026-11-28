@@ -7175,6 +7175,46 @@ def test_linear_injects_private_rescue_facts_only_for_direct_tasks(tmp_path):
     assert "synthetic-rescue-value" not in output
 
 
+def test_strategy_captures_deferred_vars_files_after_private_rescue(tmp_path):
+    (tmp_path / f"settings-{platform.system()}.yml").write_text("selected: loaded\n")
+    proc = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - block:
+        - fail: {msg: synthetic-rescue}
+      rescue:
+        - debug: {msg: rescued}
+- hosts: localhost
+  connection: local
+  gather_facts: true
+  vars_files: ['settings-{{ ansible_facts.system }}.yml']
+  tasks:
+    - assert: {that: selected == 'loaded'}
+""", "-e", "ansible_python_interpreter=" + sys.executable)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_strategy_keeps_legacy_loop_labels_after_bindings(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() >= (2, 21):
+        pytest.skip("checks pre-2.21 loop result metadata")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: recorded}
+      loop: [one]
+      loop_control:
+        index_var: _ansible_item_label
+        label: display-{{ item }}
+      register: saved
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "(item=display-one)" in proc.stdout
+
+
 def test_strategy_keeps_modern_loop_labels_separate_from_bindings(tmp_path):
     from ansiroll.loader import _core_version
 
@@ -7475,7 +7515,7 @@ def test_strategy_preserves_typed_registered_loop_bindings(tmp_path, extended):
   gather_facts: false
   tasks:
     - debug: {msg: recorded}
-      loop: '{{ [now()] }}'
+      loop: '{{ [now(), now()] }}'
       loop_control: {loop_var: day, extended: EXTENDED}
       register: saved
 - hosts: localhost
@@ -7488,10 +7528,49 @@ def test_strategy_preserves_typed_registered_loop_bindings(tmp_path, extended):
   gather_facts: false
   tasks:
     - assert:
-        that: saved.results[0].day.year > 0
+        that:
+          - saved.results[0].day.year > 0
+          - not EXTENDED or saved.results[1].ansible_loop.allitems[0].year > 0
 """.replace("EXTENDED", str(extended).lower())
     proc = _run_strategy_play(tmp_path, playbook)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_strategy_startup_shares_typed_allitems_in_public_and_rescue_state():
+    import datetime
+    from ansiroll import runtime
+
+    strategy = _load_strategy_module()
+    plugin = strategy.StrategyModule.__new__(strategy.StrategyModule)
+    host = SimpleNamespace(name="localhost")
+
+    def header_for(count):
+        items = [datetime.date(2026, 1, 1)] * count
+        loop = {"results": [{"ansible_loop": {"allitems": items}, "item": item} for item in items]}
+        public = {"saved": loop}
+        plugin._variable_manager = SimpleNamespace(
+            _nonpersistent_fact_cache={host.name: public},
+            _ansiroll_private_rescue_facts={host.name: {"ansible_failed_result": loop}},
+        )
+        return plugin._var_header(host, public)
+
+    small, large = header_for(16), header_for(32)
+    assert len(large) < 2.4 * len(small)
+    injected = {}
+    exec(large, injected)
+    host_vars = injected["_INJECTED_VARS"]
+    overrides = injected["_INJECTED_HOST_VAR_OVERRIDES"]
+    rescue_vars = runtime._restore_agent_rescue_value(injected["_INJECTED_RESCUE_FACTS"])
+    wire = injected["_INJECTED_LOOP_ITEMS"]
+    assert len(wire[0]) == 2
+    runtime._restore_startup_loop_items(wire, {"host": host_vars, "overrides": overrides, "rescue": rescue_vars})
+    saved = host_vars["saved"]["results"]
+    rescued = rescue_vars["ansible_failed_result"]["results"]
+    assert saved[0]["ansible_loop"]["allitems"] is saved[-1]["ansible_loop"]["allitems"]
+    assert saved[0]["ansible_loop"]["allitems"] is overrides["saved"]["results"][0]["ansible_loop"]["allitems"]
+    assert rescued[0]["ansible_loop"]["allitems"] is rescued[-1]["ansible_loop"]["allitems"]
+    assert saved[0]["ansible_loop"]["allitems"][0] == datetime.date(2026, 1, 1)
+    assert rescued[0]["ansible_loop"]["allitems"][0] == datetime.date(2026, 1, 1)
 
 
 def test_strategy_keeps_legacy_ranges_in_registered_loop_results(tmp_path):

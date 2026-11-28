@@ -119,16 +119,31 @@ def test_registered_loop_state_encodes_allitems_once(monkeypatch):
 
 @pytest.mark.parametrize("status", ["ok", "failed", "skipped"])
 def test_include_loop_callbacks_omit_cross_item_metadata(status):
+    from ansiroll.runtime import _LoopItemResult
+
     frames = []
     rt = Runtime({}, "", {}, on_result=frames.append)
     node = {"type": "include", "action": "include_tasks", "loop": ["visible", "neighbor"],
             "register": "included"}
-    entry = {"ansible_loop": {"index": 1, "allitems": node["loop"], "nextitem": "neighbor"}}
+    extended = {"index": 1, "allitems": node["loop"], "nextitem": "neighbor"}
+    entry = _LoopItemResult({"ansible_loop": extended}, extended)
     rt.emit(node, status, entry, item="visible", is_item=True)
     rt.emit(node, status, {"results": [entry]})
     assert frames[0]["result"]["ansible_loop"] == {"index": 1}
     assert frames[1]["result"]["results"][0]["ansible_loop"] == {"index": 1}
     assert frames[1]["include_register"]["value"]["results"] == [entry]
+    binding = _LoopItemResult({"ansible_loop": extended}, None)
+    rt.emit(node, status, binding, item="visible", is_item=True)
+    assert frames[2]["result"]["ansible_loop"] == extended
+
+
+def test_legacy_loop_projection_writes_label_after_bindings(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.20.0")
+    item = runtime._LoopItem("item", "value", "_ansible_item_label", 0, None)
+    projected = runtime._loop_item_result({"_ansible_item_label": "display-value"}, item)
+    assert projected["_ansible_item_label"] == "display-value"
 
 
 def test_modern_loop_projection_tracks_executor_fields(monkeypatch):

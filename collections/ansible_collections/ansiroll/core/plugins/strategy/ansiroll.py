@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
+from functools import wraps
 from itertools import count
 
 DOCUMENTATION = """
@@ -1497,7 +1498,7 @@ class StrategyModule(StrategyBase):
         loader = self._loader
         load_from_file = loader.load_from_file
         original_override = vars(loader).get("load_from_file")
-        reader = manager.get_vars.__func__.__code__
+        reader = inspect.unwrap(manager.get_vars).__code__
 
         def capture(path, *args, **kwargs):
             caller = sys._getframe(1)
@@ -1660,6 +1661,10 @@ class StrategyModule(StrategyBase):
         from ansiroll.runtime import _pack_include_value
 
         mapping_keys = {"host": [], "extra": [], "overrides": []}
+        loop_items = []
+        references = {}
+        identities = {}
+        hv, references["host"] = _compact_startup_loop_items(hv, loop_items, identities)
         blob = _json_blob(hv, mapping_keys["host"])
         extra_blob = _json_blob(_extra_vars(self._variable_manager), mapping_keys["extra"])
         nonpersistent = getattr(
@@ -1667,7 +1672,9 @@ class StrategyModule(StrategyBase):
         ).get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
         override_scalars = []
+        nonpersistent, references["overrides"] = _compact_startup_loop_items(nonpersistent, loop_items, identities)
         override_blob = _json_blob(nonpersistent, mapping_keys["overrides"], scalars=override_scalars)
+        rescue, references["rescue"] = _compact_startup_loop_items(rescue, loop_items, identities, private=True)
         if rescue and _core_version() >= (2, 19):
             # Modern Core restores native trust tags. Legacy already keeps
             # explicit runtime key markers when restoring the wire data.
@@ -1681,9 +1688,10 @@ class StrategyModule(StrategyBase):
             "_INJECTED_HOST_VAR_OVERRIDE_SCALARS = __import__('json').loads(%r)\n"
             "_INJECTED_RESCUE_FACTS = __import__('json').loads(%r)\n"
             "_INJECTED_VAR_MAPPING_KEYS = __import__('json').loads(%r)\n"
+            "_INJECTED_LOOP_ITEMS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
             % (host.name, blob, extra_blob, override_blob, json.dumps(override_scalars),
-               rescue_blob, json.dumps(mapping_keys), become_pass)
+               rescue_blob, json.dumps(mapping_keys), json.dumps((loop_items, references)), become_pass)
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -1961,8 +1969,6 @@ class StrategyModule(StrategyBase):
 
     def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None):
         result_data = dict(result_data)
-        if loop is not None and _UnifiedTaskResult is None:
-            result_data.setdefault("_ansible_item_label", item)
         # 2.19+ callbacks expect a structured error summary. Reconstruct one
         # from the agent's plain result so native-style diagnostics (including
         # task source context) are retained.
@@ -2036,6 +2042,7 @@ class StrategyModule(StrategyBase):
 
             result_data.update(_LoopItem(loop["name"], item, loop["index_name"],
                                          loop["index"], loop["extended"]).variables())
+            result_data["_ansible_item_label"] = item if item_label is None else item_label
         try:
             return _ResultClass(host, task, dict(result_data), task.dump_attrs())
         except TypeError:
@@ -2447,6 +2454,53 @@ def _extra_vars(variable_manager):
     return {}
 
 
+def _compact_startup_loop_items(values, table, identities, *, private=False):
+    """Serialize shared extended loop lists once before tagging copies them."""
+    from ansiroll.loader import _core_version, _tag_untrusted
+    from ansiroll.runtime import _pack_delegated_value
+
+    snapshot = dict(values)
+    references = []
+    for name, result in values.items():
+        entries = result.get("results") if isinstance(result, dict) else None
+        if not isinstance(entries, list):
+            continue
+        groups = {}
+        for index, entry in enumerate(entries):
+            metadata = entry.get("ansible_loop") if isinstance(entry, dict) else None
+            items = metadata.get("allitems") if isinstance(metadata, dict) else None
+            if isinstance(items, list):
+                groups.setdefault(id(items), []).append(index)
+        compact = None
+        for identity, indices in groups.items():
+            if len(indices) < 2:
+                continue
+            key = (private, identity)
+            if key not in identities:
+                items = entries[indices[0]]["ansible_loop"]["allitems"]
+                try:
+                    if not private or _core_version() >= (2, 19):
+                        items = _tag_untrusted(items, template_syntax_only=True, tag_values=not private)
+                    packed = _pack_delegated_value(items, preserve_scalars=True)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not private and (packed["undefined"] or packed.get("errors")):
+                    continue
+                identities[key] = len(table)
+                table.append((private, packed))
+            slot = identities[key]
+            if compact is None:
+                compact = list(entries)
+            for index in indices:
+                metadata = dict(entries[index]["ansible_loop"])
+                del metadata["allitems"]
+                compact[index] = {**entries[index], "ansible_loop": metadata}
+                references.append((name, index, slot))
+        if compact is not None:
+            snapshot[name] = {**result, "results": compact}
+    return snapshot, references
+
+
 def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None):
     from ansiroll.loader import _tag_untrusted
     from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
@@ -2521,6 +2575,7 @@ def _enable_private_rescue_task_vars(manager):
     get_vars = manager.get_vars
     controller_pid = os.getpid()
 
+    @wraps(get_vars)
     def task_vars(play=None, host=None, task=None, include_hostvars=True, *args, **kwargs):
         resolve = get_vars
         if (host is not None and task is not None and include_hostvars

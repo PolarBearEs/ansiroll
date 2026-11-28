@@ -1103,6 +1103,8 @@ def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
+        if "_ansible_item_label" in result:
+            projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
         executor_fields = getattr(result, "executor_fields", ())
         projected = {**result, **{key: value for key, value in bindings.items()
@@ -1119,18 +1121,6 @@ def _public_loop_result(result):
         {**entry, "ansible_loop": _public_loop_metadata(entry.extended)}
         if getattr(entry, "extended", None) else entry for entry in entries
     ]}
-
-
-def _public_include_loop_result(result):
-    extended = result.get("ansible_loop")
-    if isinstance(extended, dict) and extended.keys() & {"allitems", "nextitem", "previtem"}:
-        return {**result, "ansible_loop": _public_loop_metadata(extended)}
-    entries = result.get("results")
-    if isinstance(entries, list):
-        safe = [_public_include_loop_result(entry) if isinstance(entry, dict) else entry for entry in entries]
-        if any(original is not projected for original, projected in zip(entries, safe)):
-            return {**result, "results": safe}
-    return result
 
 
 def _with_high_vars(overlay, values):
@@ -4918,7 +4908,12 @@ class Runtime:
                 include_register = _pack_include_value(result, preserve_unsafe=True)
         elif include:
             if node.get("loop") is not None:
-                emitted_result = _public_include_loop_result(result)
+                if is_item:
+                    extended = getattr(result, "extended", None)
+                    if extended is not None:
+                        emitted_result = {**result, "ansible_loop": _public_loop_metadata(extended)}
+                else:
+                    emitted_result = _public_loop_result(result)
             if _contains_typed_mapping_keys((emitted_result, item)):
                 emitted_result = _pack_include_value(emitted_result)["value"]
                 item = _pack_include_value(item)["value"] if item is not None else None
@@ -5377,7 +5372,8 @@ class Runtime:
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
-                loop_vars = self._loop_item_vars(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_item = self._loop_item(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_vars = loop_item.variables()
             except (jinja2.UndefinedError, TypeError) as ex:
                 legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)},
                                   self._ignore_before_validation(node))
@@ -5423,7 +5419,7 @@ class Runtime:
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
                 failed_items_ignored = failed_items_ignored and ignored
-            reported = {**result, **loop_vars}
+            reported = _LoopItemResult({**result, **loop_vars}, loop_item.extended)
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, reported, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars))
@@ -6212,9 +6208,8 @@ class Runtime:
                         label = self.template(task["loop_label"], label_ctx)
                         if _is_undef(label):
                             label._fail_with_undefined_error()
-                        if _core_at_least(2, 21):
-                            loop_label = label
-                        else:
+                        loop_label = label
+                        if not _core_at_least(2, 21):
                             res["_ansible_item_label"] = label
                     except Exception as ex:
                         res = {"failed": True, "changed": False,
@@ -6232,7 +6227,8 @@ class Runtime:
                             # Older executors emitted the item before evaluating
                             # break_when, then returned the task-level error.
                             self.emit(task, _status_of(res), res, item=it,
-                                      ignored=ignore, is_item=True, no_log=no_log, loop_item=loop_item)
+                                      ignored=ignore, is_item=True, no_log=no_log, loop_item=loop_item,
+                                      loop_label=loop_label)
                             return {"failed": True, "changed": False, "msg": str(ex),
                                     "_ansiroll_no_log": aggregate_no_log}, ignore
                         res["failed"] = True
@@ -9253,6 +9249,25 @@ def _restore_agent_rescue_value(packed):
     return _mark_unsafe(restored)
 
 
+def _restore_startup_loop_items(wire, snapshots):
+    if wire is None:
+        return
+    table, references = wire
+    values = []
+    for private, packed in table:
+        if private:
+            items = _restore_agent_rescue_value(packed)
+        else:
+            items = _restore_rescue_scalars(packed)
+            _restore_delegated_mapping_keys(items, packed.get("mapping_keys", ()))
+        values.append(items)
+    for scope, entries in references.items():
+        snapshot = snapshots[scope]
+        for name, index, slot in entries:
+            if name in snapshot:
+                snapshot[name]["results"][index]["ansible_loop"]["allitems"] = values[slot]
+
+
 def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
@@ -9403,10 +9418,13 @@ def agent_main():
     })
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
-    host_vars.update(injected_vars)
     rescue = g.get("_INJECTED_RESCUE_FACTS")
-    if rescue:
-        host_var_overrides.update(_restore_agent_rescue_value(rescue))
+    rescue_vars = _restore_agent_rescue_value(rescue) if rescue else {}
+    _restore_startup_loop_items(g.get("_INJECTED_LOOP_ITEMS"), {
+        "host": injected_vars, "overrides": host_var_overrides, "rescue": rescue_vars,
+    })
+    host_vars.update(injected_vars)
+    host_var_overrides.update(rescue_vars)
     extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
