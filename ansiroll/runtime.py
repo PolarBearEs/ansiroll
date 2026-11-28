@@ -1295,17 +1295,20 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value):
-    """Raise the captured error of any Undefined nested in a value."""
+def _fail_on_undef(value, *, allow_missing=False):
+    """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k)
-            _fail_on_undef(v)
+            _fail_on_undef(k, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif isinstance(value, (list, tuple, _HostVarEntries)):
         for v in value:
-            _fail_on_undef(v)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif _is_undef(value):
-        value._fail_with_undefined_error()
+        if allow_missing:
+            _raise_captured_template_error(value)
+        else:
+            value._fail_with_undefined_error()
     return value
 
 
@@ -1578,6 +1581,94 @@ def _f_to_uuid(v, namespace="361E6D51-FAEC-444A-9079-341386DA8E2E"):
     return str(uuid.uuid5(uuid.UUID(namespace), _to_text_str(v)))
 
 
+_STRPTIME_OFFSET_PATTERN = r"(?P<z>[+-]\d\d:?[0-5]\d(?::?[0-5]\d(?:\.\d{1,6})?)?|Z)"
+
+
+def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
+    if (_is_undef(string) or _is_undef(format)) and _core_at_least(2, 19):
+        return string if _is_undef(string) else format
+    names = globals().get("_INJECTED_TIMEZONE_NAMES")
+    zone = re.search(r"(?<!%)(?:%%)*%Z", format) if names else None
+    if zone is not None:
+        from _strptime import TimeRE
+
+        time_re = TimeRE()
+        time_re["Z"] = "(?P<Z>%s)" % "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        if sys.version_info < (3, 7):
+            time_re["z"] = _STRPTIME_OFFSET_PATTERN
+        match = time_re.compile(format).match(string)
+        if match is None or match.end() != len(string):
+            raise ValueError("time data %r does not match format %r" % (string, format))
+        # UTC is accepted by every agent. %Z is informational unless the
+        # format also contains a numeric offset, in which case it names it.
+        start, end = match.span("Z")
+        value = _strptime_on_agent(string[:start] + "UTC" + string[end:], format)
+        if value.tzinfo is not None:
+            value = value.replace(tzinfo=_dt.timezone(value.utcoffset(), match.group("Z")))
+        return value
+    return _strptime_on_agent(string, format)
+
+
+def _strptime_on_agent(string, format):
+    # Python < 3.7 recognizes only a compact numeric offset for %z.
+    if sys.version_info < (3, 7):
+        directive = re.search(r"(?<!%)(?:%%)*%z", format)
+        if directive is not None:
+            result = _strptime_with_legacy_offset(string, format, directive)
+            if result is not None:
+                return result
+            raise ValueError("time data %r does not match format %r" % (string, format))
+    return _dt.datetime.strptime(string, format)
+
+
+def _strptime_with_legacy_offset(string, format, directive):
+    from _strptime import TimeRE
+
+    # Match the complete format with modern %z width before validating the
+    # selected spelling. Locale-sensitive directives use the local parser.
+    time_re = TimeRE()
+    time_re["z"] = _STRPTIME_OFFSET_PATTERN
+    match = time_re.compile(format).match(string)
+    if match is None or match.end() != len(string):
+        return None
+    token = match.group("z")
+    if token == "z":
+        return None
+    if token == "Z":
+        compact, seconds, micros = "+0000", 0, 0
+    else:
+        offset_fields, _, fraction = token.partition(".")
+        colon = offset_fields[3] == ":"
+        digits = offset_fields.replace(":", "")
+        if len(digits) == 7 and (colon and len(offset_fields) != 9 or not colon and ":" in offset_fields):
+            return None
+        compact = digits[:5]
+        seconds = int(digits[5:] or "0")
+        micros = int(fraction.ljust(6, "0"))
+
+    marker = "\0"
+    while marker in string or marker in format:
+        marker += "\0"
+    pattern = format[:directive.end() - 2] + marker + format[directive.end():] + " %z"
+    start, end = match.span("z")
+    value = _dt.datetime.strptime(string[:start] + marker + string[end:] + " " + compact, pattern)
+    if seconds or micros:
+        raise ValueError("Python before 3.7 cannot represent a UTC offset with seconds or fractions")
+    return value
+
+
+def _initialize_time_locale(name=""):
+    if not _core_at_least(2, 14):
+        return
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_TIME, name)
+    except locale.Error:
+        # The target may not have the locale installed.
+        pass
+
+
 def _f_unique(seq):
     out = []
     for x in seq or []:
@@ -1819,6 +1910,8 @@ _ANSIBLE_FILTERS = {
     "hash": _f_hash,
     "checksum": lambda v: _f_hash(v, "sha1"),
     "to_uuid": _f_to_uuid,
+    "to_datetime": _f_to_datetime,
+    "ansible.builtin.to_datetime": _f_to_datetime,
     "unique": _f_unique,
     "union": _f_union,
     "intersect": _f_intersect,
@@ -3277,6 +3370,23 @@ def _concretize(value):
     return value
 
 
+def _contains_datetime_value(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (_dt.date, _dt.time, _dt.timedelta)):
+            return True
+        if type(item) in (dict, list, tuple) and id(item) not in seen:
+            seen.add(id(item))
+            if type(item) is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            else:
+                pending.extend(item)
+    return False
+
+
 def _legacy_unsafe_preserves_type():
     # These releases made unsafe text retain its type across string operations.
     return (_core_at_least(2, 16, 1)
@@ -3644,11 +3754,17 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
     def __contains__(self, item):
         self._fail_with_undefined_error()
 
+    def __repr__(self):
+        if _core_at_least(2, 10) and not _core_at_least(2, 13):
+            return "AnsibleUndefined"
+        return jinja2.Undefined.__repr__(self)
+
 
 class _StrictAnsirollUndefined(jinja2.StrictUndefined):
     # Keep nested default filters working while rejecting undefined output.
     __getattr__ = _AnsirollUndefined.__getattr__
     __getitem__ = _AnsirollUndefined.__getitem__
+    __repr__ = _AnsirollUndefined.__repr__
 
     def __init__(self, hint=None, obj=jinja2.utils.missing, name=None,
                  exc=jinja2.exceptions.UndefinedError):
@@ -4591,6 +4707,8 @@ class _Templater:
                 result = list(result)
             if native_bare:
                 result = _finalize_legacy_native_text(result, text)
+            if _legacy_non_native(ctx) and _contains_datetime_value(result):
+                result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -9091,6 +9209,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
          extra_vars=None, pretty=False, profile=False, module_bundle=None,
          resource_reader=None, engine_bootstrap=None, native_only=False):
     runtime_started = time.monotonic()
+    _initialize_time_locale()
     host_vars = dict(host_vars or {})
     host = host_vars.get("inventory_hostname") or _hostname()
     inventory_defaults = {
@@ -9889,6 +10008,7 @@ def agent_main():
     (baked into the shipped source), runs the play streaming results, and services
     delegated tasks by asking the controller."""
     g = globals()
+    _initialize_time_locale(g.get("_INJECTED_TIME_LOCALE", ""))
     plays = g["PLAYS"]
     modules = g["MODULES"]
     ansiballz = g["ANSIBALLZ_CODE"]
