@@ -95,9 +95,13 @@ def _rendered_number(value, source, ctx):
     return value
 
 
-def _legacy_setup_null_value(source, ctx):
+def _legacy_setup_literal_input(source, ctx):
     bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source)
-    if bare and dict.get(ctx, bare.group(1), _MISSING_VARS_FILE_INPUT) is None:
+    return dict.get(ctx, bare.group(1), _MISSING_VARS_FILE_INPUT) if bare else _MISSING_VARS_FILE_INPUT
+
+
+def _legacy_setup_null_value(source, ctx):
+    if _legacy_setup_literal_input(source, ctx) is None:
         return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
     # The expression contributes no text, but Jinja still emits its surrounding data.
     env = jinja2.Environment(keep_trailing_newline=True)
@@ -840,8 +844,16 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                         config = template_variables.get("__ansiroll_controller_config", {})
                         if config.get("DEFAULT_UNDEFINED_VAR_BEHAVIOR") is False:
                             return _selector_literal(value)
-                    if rendered is None and legacy_setup and _legacy_non_native(template_variables):
-                        return _legacy_setup_null_value(value, template_variables)
+                    if legacy_setup:
+                        if rendered is None and (_legacy_non_native(template_variables)
+                                                 or _legacy_setup_literal_input(value, template_variables) is None):
+                            return _legacy_setup_null_value(value, template_variables)
+                        if value != value.strip():
+                            return unknown
+                        if isinstance(rendered, str):
+                            if _legacy_non_native(template_variables):
+                                return _convert_legacy_setup_text(rendered)
+                            return _finalize_legacy_native_text(rendered, value)
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
@@ -4400,6 +4412,12 @@ class _Templater:
             if file_newline is not None and _legacy_templating():
                 return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", file_newline)
             return text
+        if legacy_setup:
+            raw = _legacy_setup_literal_input(text, ctx)
+            if raw is None:
+                return _legacy_setup_null_value(text, ctx)
+            if isinstance(raw, Number):
+                return raw
         ctx = self._play_var_scope(ctx, strict)
         previous = self._current_ctx
         scope = ctx.get("vars")
@@ -4694,7 +4712,7 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not (legacy_header or setup_header) and native_setup_filters is None
+        if (not (legacy_header or legacy_setup)
                 and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
@@ -4819,7 +4837,7 @@ class _Templater:
                 # Core 2.14–2.18 restore using the overlay's newline sequence.
                 restored_newline = env.newline_sequence if not native_file and _core_at_least(2, 14) else file_newline
                 result += restored_newline * (source_newlines - result_newlines)
-            if setup_header and isinstance(result, str) and not isinstance(result, _Omit):
+            if legacy_setup and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(template_source) - len(template_source.rstrip("\n"))
                 result_newlines = len(result) - len(result.rstrip("\n"))
                 if source_newlines > result_newlines:
