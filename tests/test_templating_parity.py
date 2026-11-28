@@ -337,6 +337,27 @@ def test_legacy_setup_keeps_nested_undefined_alias_sources(tmp_path, monkeypatch
     assert recap[3] == "0"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_keeps_only_header_body_when_alias_is_undefined(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    flag: |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ missing_flag ]]
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag == "[[ missing_flag ]]" else missing | mandatory }}'
+  tasks: []
+""")
+    assert recap[3] == "0"
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy Core using qualified gather_facts defaults")
 @pytest.mark.parametrize(("expression", "expected_failure"), [
     ('{{ lookup("file", "missing-setup-fixture.txt", errors="ignore") }}', "1"),
@@ -361,6 +382,8 @@ def test_legacy_gather_defaults_preserve_null_rendering(tmp_path, monkeypatch, e
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
 @pytest.mark.parametrize(("expression", "expected_failure"), [
     ("{{ 'Synthetic note' | comment('cblock') }}", "0"),
+    ("{{ 'Synthetic note' | ansible.legacy.comment }}",
+     "0" if Version(__version__) >= Version("2.14") else "1"),
     ("{# unterminated", "1"),
     ("{# {{ unused_comment_name | mandatory }} #}", "0"),
     ("#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ missing_owner ]]",
@@ -398,6 +421,26 @@ def test_legacy_setup_renders_mapping_defaults_with_custom_delimiters(tmp_path):
 """.replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
        .replace("FILTER", "ansible_distribution" if LEGACY_SETUP else "[ansible_distribution]"))
     assert messages == ["filtered"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+@pytest.mark.parametrize(("value", "type_test"), [("'23' | string", "string"), ("'23'", "number")])
+def test_legacy_native_setup_preserves_explicit_strings_in_inline_headers(tmp_path, monkeypatch, value, type_test):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    flag: |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ VALUE ]]
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag is TYPE_TEST else missing | mandatory }}'
+  tasks: []
+""".replace("VALUE", value).replace("TYPE_TEST", type_test))
+    assert recap[3] == "0"
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
@@ -583,6 +626,27 @@ def test_implicit_setup_replays_missing_controller_file(tmp_path, monkeypatch, m
         assert expected[0] == ["filtered"]
         assert sum(line.startswith("[WARNING]:") and "missing.txt" in line for line in proc.stderr.splitlines()) == (
             1 if mode == "warn" else 0)
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+def test_legacy_setup_deduplicates_file_warnings_across_lookup_aliases(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ [lookup('file', 'missing-alias-fixture.txt', errors='warn'),
+            lookup('ansible.builtin.file', 'missing-alias-fixture.txt', errors='warn')] }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(path))[0])
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                          env=_env(), capture_output=True, text=True, timeout=30)
+    assert _summary(proc.stdout, proc.stderr)[1][3] == "0"
+    assert sum(line.startswith("[WARNING]:") and "missing-alias-fixture.txt" in line
+               for line in proc.stderr.splitlines()) == 1
 
 
 @pytest.mark.parametrize(("lookup", "term", "errors", "branch"), [
