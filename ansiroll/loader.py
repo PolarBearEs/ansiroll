@@ -1008,7 +1008,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if legacy_defaults:
-        config_names.update(("DEFAULT_UNDEFINED_VAR_BEHAVIOR", "DEFAULT_NULL_REPRESENTATION"))
+        config_names.update(("DEFAULT_UNDEFINED_VAR_BEHAVIOR", "DEFAULT_NULL_REPRESENTATION", "STRING_TYPE_FILTERS"))
     if core_version >= (2, 19):
         config_names.add("DISPLAY_TRACEBACK")
     controller_config = _controller_config_values(config_names)

@@ -15,6 +15,7 @@ Python standard library. Importing this module directly uses the controller's
 installed Jinja2.
 """
 
+import ast
 import datetime as _dt
 import base64
 from decimal import Decimal
@@ -269,6 +270,10 @@ class _UnsafeText(str):
     wrapped, so ordinary values keep their plain ``str`` type."""
 
 
+class _LegacySetupText(_UnsafeText):
+    """An explicit string result from a legacy native filter."""
+
+
 # Strings the templater returns verbatim.
 _NO_TEMPLATE = (_UnsafeText, _UnsafeTemplate, _UntrustedConditionValue)
 
@@ -309,6 +314,7 @@ def _legacy_setup_template_parts(source, env, warn=lambda _message: None):
         return source, env
     source, options, _ = _template_file_options(source, {}, warn)
     overlay = env.overlay()
+    overlay.keep_trailing_newline = False
     for name, value in options:
         setattr(overlay, name, value)
     return source, overlay
@@ -1818,12 +1824,13 @@ def _legacy_setup_supports_lookup(name):
     return _setup_builtin_lookup(name) is not None or (namespace in ("", "ansible.builtin", "ansible.legacy") and local)
 
 
-def _warn_setup_template(ctx, message):
+def _warn_setup_template(ctx, message, *, key=None):
     warnings = ctx.get(_LEGACY_SETUP_TEMPLATE)
     if warnings is not None:
-        if message in warnings:
+        key = message if key is None else key
+        if key in warnings:
             return
-        warnings.add(message)
+        warnings.add(key)
     sys.stderr.write("[WARNING]: %s\n" % message)
 
 
@@ -1890,7 +1897,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
                         qualified_name, term, failures[term])
                     mode = kwargs.get("errors", "strict")
                     if mode == "warn":
-                        _warn_setup_template(ctx, message)
+                        _warn_setup_template(ctx, message, key=(term, failures[term]))
                     elif mode != "ignore":
                         raise ValueError(message)
                     return None
@@ -3611,6 +3618,34 @@ def _concat_file_output(nodes):
                    for value in values if not isinstance(value, _Omit))
 
 
+def _concat_legacy_setup_native(nodes):
+    values = list(nodes)
+    if not values:
+        return None
+    if len(values) == 1:
+        text = _fail_on_undef(values[0])
+        if not isinstance(text, str) or isinstance(text, _LegacySetupText):
+            return text
+    else:
+        text = "".join(str(_fail_on_undef(value)) for value in values)
+    try:
+        result = ast.literal_eval(ast.parse(text, mode="eval"))
+    except (TypeError, ValueError, SyntaxError):
+        return text
+    if isinstance(result, str):
+        quote = text[0]
+        return quote + result + quote
+    return result
+
+
+def _legacy_setup_string_filter(fn):
+    @wraps(fn)
+    def preserve_string(*args, **kwargs):
+        return _LegacySetupText(fn(*args, **kwargs))
+
+    return preserve_string
+
+
 def _native_file_text(value):
     if value is None:
         return ""
@@ -3788,6 +3823,8 @@ class _Templater:
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
             self.env.filters.setdefault(fname, _wrap_filter(func))
+        if _core_at_least(2, 14):
+            self.env.filters["ansible.legacy.comment"] = self.env.filters["ansible.builtin.comment"]
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4084,7 +4121,8 @@ class _Templater:
                     except _CapturedTemplateError:
                         raise
                     except jinja2.UndefinedError:
-                        return _UnsafeText(text)
+                        source = text.partition("\n")[2] if text.startswith("#jinja2:") else text
+                        return _UnsafeText(source)
                 if result is None and _legacy_non_native(ctx):
                     return _legacy_setup_null_value(text, ctx)
             if alias:
@@ -4103,7 +4141,7 @@ class _Templater:
             # A nested render (a lazily templated variable, a lookup term)
             # must not leave its context behind for the outer template.
             self._current_ctx = previous
-        if isinstance(result, _UntrustedConditionValue):
+        if isinstance(result, (_UntrustedConditionValue, _LegacySetupText)):
             return result
         if isinstance(result, str):
             # Rendered output is data: like Ansible, it is never templated
@@ -4315,10 +4353,14 @@ class _Templater:
             env = self._strict_env if strict else self.env
         setup_header = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx and text.startswith("#jinja2:")
         template_source = text
+        native_setup_filters = None
         if setup_header:
             text, env = _legacy_setup_template_parts(text, env, partial(_warn_setup_template, ctx))
             if _core_at_least(2, 15, 2) and not _has_template_delimiter(text, env):
                 return template_source
+            config = ctx.get("__ansiroll_controller_config") or {}
+            if config.get("DEFAULT_JINJA2_NATIVE") is True:
+                native_setup_filters = tuple(config.get("STRING_TYPE_FILTERS", ("string",)))
         native_file = file_newline is not None and not _legacy_templating()
         if native_keyword:
             if env not in self._keyword_environments:
@@ -4353,7 +4395,7 @@ class _Templater:
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
-        template_key = (template_source, setup_header, *template_options)
+        template_key = (template_source, setup_header, native_setup_filters, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         if expr is not None:
@@ -4377,6 +4419,16 @@ class _Templater:
             try:
                 tmpl = self._template_cache.get(template_key)
                 if tmpl is None:
+                    if native_setup_filters is not None:
+                        env.code_generator_class = _ConditionalFileCodeGenerator
+                        env.concat = _concat_legacy_setup_native
+                        env.finalize = _concretize
+                        filters = _PluginDict("filter", self._plugin_errors["filter"])
+                        filters.update(env.filters)
+                        for name in native_setup_filters:
+                            if name in filters:
+                                filters[name] = _legacy_setup_string_filter(filters[name])
+                        env.filters = filters
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
                 if native_file:
@@ -4385,12 +4437,11 @@ class _Templater:
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
                     result = _concat_keyword_segments(tmpl.generate(**ctx))
+                elif native_setup_filters is not None:
+                    result = _concat_legacy_setup_native(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(**ctx)
-                    if setup_header and (not _legacy_non_native(ctx) or result.startswith(("{", "["))
-                                         or result in ("True", "False")):
-                        import ast
-
+                    if setup_header and (result.startswith(("{", "[")) or result in ("True", "False")):
                         try:
                             result = ast.literal_eval(ast.parse(result, mode="eval"))
                         except (TypeError, SyntaxError, ValueError):
@@ -4433,6 +4484,11 @@ class _Templater:
                 # Core 2.14–2.18 restore using the overlay's newline sequence.
                 restored_newline = env.newline_sequence if not native_file and _core_at_least(2, 14) else file_newline
                 result += restored_newline * (source_newlines - result_newlines)
+            if setup_header and isinstance(result, str) and not isinstance(result, _Omit):
+                source_newlines = len(template_source) - len(template_source.rstrip("\n"))
+                result_newlines = len(result) - len(result.rstrip("\n"))
+                if source_newlines > result_newlines:
+                    result += env.newline_sequence * (source_newlines - result_newlines)
             if self._untrusted_task_interpolation and type(result) in (dict, list, tuple):
                 # Filter-produced containers can outlive this member's tracking
                 # when a later assertion member reads a cached alias.
