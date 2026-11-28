@@ -444,6 +444,45 @@ def test_legacy_native_setup_preserves_explicit_strings_in_inline_headers(tmp_pa
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core with inline custom delimiters")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("header", [False, True])
+def test_legacy_setup_converts_aliases_and_json_literals(tmp_path, monkeypatch, native, header):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    value = "'23' | string" if native else "'[true, null]'"
+    template = "{{ alias }}"
+    if header:
+        template = "#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ alias ]]"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    alias: ALIAS
+    flag: FLAG
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag is TYPE_TEST else missing | mandatory }}'
+  tasks: []
+""".replace("ALIAS", json.dumps("{{ " + value + " }}"))
+       .replace("FLAG", json.dumps(template)).replace("TYPE_TEST", "string" if native else "sequence and flag is not string"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core eagerly templates unrelated defaults")
+def test_legacy_setup_keeps_backslash_in_lookup_filename(tmp_path):
+    _, recap = _assert_parity(tmp_path, r"""
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ lookup('file', 'probe\name.txt') }}
+  tasks: []
+""", {"probe\\name.txt": "fixture\n"})
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
                     reason="legacy Core that detects inline custom delimiters")
 def test_legacy_setup_reports_invalid_inline_delimiters_at_gathering(tmp_path):
     path = _write(tmp_path, """

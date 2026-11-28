@@ -318,14 +318,21 @@ def _looks_setup_template(value):
 
 
 def _legacy_setup_template_parts(source, env, warn=lambda _message: None):
-    if not source.startswith("#jinja2:"):
-        return source, env
-    source, options, _ = _template_file_options(source, {}, warn)
-    overlay = env.overlay()
-    overlay.keep_trailing_newline = False
-    for name, value in options:
-        setattr(overlay, name, value)
-    return source, overlay
+    if source.startswith("#jinja2:"):
+        source, options, _ = _template_file_options(source, {}, warn)
+        env = env.overlay()
+        env.keep_trailing_newline = False
+        for name, value in options:
+            setattr(env, name, value)
+    if "\\" in source and _has_template_delimiter(source, env) and env.variable_start_string in source:
+        parts = []
+        in_variable = False
+        for _, kind, token in env.lex(env.preprocess(source)):
+            if kind in ("variable_begin", "variable_end"):
+                in_variable = kind == "variable_begin"
+            parts.append(token.replace("\\", "\\\\") if in_variable and kind == "string" else token)
+        source = "".join(parts)
+    return source, env
 
 
 def _has_template_delimiter(source, env):
@@ -3751,9 +3758,22 @@ def _concat_legacy_setup_native(nodes):
     except (TypeError, ValueError, SyntaxError):
         return text
     if isinstance(result, str):
-        quote = text[0]
-        return quote + result + quote
+        if _core_at_least(2, 14, 1):
+            quote = text[0]
+            return quote + result + quote
     return result
+
+
+def _convert_legacy_setup_text(text):
+    if isinstance(text, str) and (text.startswith(("{", "[")) or text in ("True", "False")):
+        try:
+            return ast.literal_eval(ast.parse(text, mode="eval"))
+        except (TypeError, SyntaxError, ValueError):
+            try:
+                return json.loads(text)
+            except ValueError:
+                pass
+    return text
 
 
 def _legacy_setup_string_filter(fn):
@@ -4473,12 +4493,14 @@ class _Templater:
             env = self._strict_conditional_env if strict else self._conditional_env
         else:
             env = self._strict_env if strict else self.env
-        setup_header = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx and text.startswith("#jinja2:")
+        legacy_setup = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx
+        setup_header = legacy_setup and text.startswith("#jinja2:")
         template_source = text
         native_setup_filters = None
-        if setup_header:
+        if legacy_setup:
             text, env = _legacy_setup_template_parts(text, env, partial(_warn_setup_template, ctx))
-            if _core_at_least(2, 15, 2) and not _has_template_delimiter(text, env):
+            stripped = text.strip()
+            if setup_header and _core_at_least(2, 15, 2) and not _has_template_delimiter(text, env):
                 return template_source
             config = ctx.get("__ansiroll_controller_config") or {}
             if config.get("DEFAULT_JINJA2_NATIVE") is True:
@@ -4513,10 +4535,11 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not (legacy_header or setup_header) and (check_mode_template is None or text == stripped)
+        if (not (legacy_header or setup_header) and native_setup_filters is None
+                and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword, legacy_setup)
         template_key = (template_source, setup_header, native_setup_filters, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
@@ -4542,6 +4565,7 @@ class _Templater:
                 tmpl = self._template_cache.get(template_key)
                 if tmpl is None:
                     if native_setup_filters is not None:
+                        env = env.overlay()
                         env.code_generator_class = _ConditionalFileCodeGenerator
                         env.concat = _concat_legacy_setup_native
                         env.finalize = _concretize
@@ -4563,11 +4587,6 @@ class _Templater:
                     result = _concat_legacy_setup_native(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(**ctx)
-                    if setup_header and (result.startswith(("{", "[")) or result in ("True", "False")):
-                        try:
-                            result = ast.literal_eval(ast.parse(result, mode="eval"))
-                        except (TypeError, SyntaxError, ValueError):
-                            pass
             except jinja2.TemplateError as e:
                 return _captured_jinja_error(
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
@@ -4580,6 +4599,8 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if legacy_setup and native_setup_filters is None:
+                result = _convert_legacy_setup_text(result)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -4886,7 +4907,7 @@ class Runtime:
             # set_fact: they outrank play/role/block/task vars.
             self._set_fact_overrides[name] = self.vars[name]
 
-    def template(self, value, ctx, _seen=None, strict=False):
+    def template(self, value, ctx, _seen=None, strict=False, *, fail_fast=False):
         if isinstance(value, (dict, list, tuple)):
             if _seen is None:
                 _seen = set()
@@ -4901,12 +4922,12 @@ class Runtime:
             if set(value.keys()) == {"__ansiroll_vault__"}:
                 return value
             # Ansible leaves mapping keys literal.
-            return {_mark_unsafe_key(k): self.template(v, ctx, _seen, strict)
+            return {_mark_unsafe_key(k): self.template(v, ctx, _seen, strict, fail_fast=fail_fast)
                     for k, v in value.items()}
         if isinstance(value, list):
-            return [self.template(v, ctx, _seen, strict) for v in value]
+            return [self.template(v, ctx, _seen, strict, fail_fast=fail_fast) for v in value]
         if isinstance(value, tuple):
-            return tuple(self.template(v, ctx, _seen, strict) for v in value)
+            return tuple(self.template(v, ctx, _seen, strict, fail_fast=fail_fast) for v in value)
         if isinstance(value, str):
             out = self.templater.render_string(value, ctx, strict=strict)
             if isinstance(out, (dict, list, tuple, _RawSnapshotMapping, _RawSnapshotList)) and out is not value:
@@ -4914,8 +4935,8 @@ class Runtime:
                 # variable views -- resolve them now that it is used.  The
                 # result is data and is never templated again.
                 out = _mark_unsafe(out)
-            return out
-        return value
+            return _fail_on_undef(out) if fail_fast else out
+        return _fail_on_undef(value) if fail_fast else value
 
     def template_vars(self, d, ctx, dynamic=False, higher_vars=None, defer=False, block_vars=False):
         """Prepare variables with lazy containers and optional deferred templates.
@@ -8380,7 +8401,7 @@ class Runtime:
         if legacy_defaults:
             # Legacy Core templates the whole defaults map before selecting an action.
             self._check_setup_default_dependencies(legacy_defaults, ctx, blocked)
-            rendered = _fail_on_undef(self.template(legacy_defaults, ctx, strict=True))
+            rendered = self.template(legacy_defaults, ctx, strict=True, fail_fast=True)
             layers = [rendered[key] for key in layers or ()]
         defaults = {}
         modern = _core_at_least(2, 19)

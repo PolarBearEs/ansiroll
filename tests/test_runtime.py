@@ -20,6 +20,24 @@ from ansiroll.runtime import (
 )
 
 
+def test_legacy_setup_defaults_stop_before_rendering_later_members(monkeypatch):
+    from jinja2 import UndefinedError
+
+    from ansiroll.runtime import _AnsirollUndefined
+
+    rt = Runtime({}, "", {})
+    seen = []
+
+    def render(text, ctx, *, strict):
+        seen.append(text)
+        return _AnsirollUndefined(name=text)
+
+    monkeypatch.setattr(rt.templater, "render_string", render)
+    with pytest.raises(UndefinedError):
+        rt._render_setup_defaults([], {}, {}, (), legacy_defaults={"copy": {"owner": "first", "content": "later"}})
+    assert seen == ["first"]
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
