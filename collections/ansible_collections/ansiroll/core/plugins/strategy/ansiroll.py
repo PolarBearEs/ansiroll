@@ -899,6 +899,7 @@ class StrategyModule(StrategyBase):
         if action == "synchronize" or missing_archive:
             return self._run_native_controller_task(
                 frame, host, hv, task_map or {}, play_context, resolve_play_var,
+                use_original_args=missing_archive,
                 ignore_delegation=missing_archive and self._delegate_on_target)
         to = frame.get("to")
         to = self._t(templar, to) if isinstance(to, str) else to
@@ -928,7 +929,7 @@ class StrategyModule(StrategyBase):
             rt.become_user = previous_become_user
 
     def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None,
-                                    *, ignore_delegation=False):
+                                    *, use_original_args=False, ignore_delegation=False):
         """Run an action-plugin task with Ansible's official TaskExecutor."""
         task = task_map.get(frame.get("runtime_id"))
         if task is None:
@@ -946,11 +947,12 @@ class StrategyModule(StrategyBase):
             concrete = task.copy()
             if ignore_delegation:
                 concrete.delegate_to = None
-            omit_tokens = {"__omit_place_holder__ansiroll", (hv or {}).get("omit")}
-            concrete.args = _drop_omit_values(dict(frame.get("args") or {}), omit_tokens)
-            if _core_version() < (2, 19):
-                # The agent rendered these arguments before JSON removed their tags.
-                concrete.args = wrap_var(concrete.args)
+            if not use_original_args:
+                omit_tokens = {"__omit_place_holder__ansiroll", (hv or {}).get("omit")}
+                concrete.args = _drop_omit_values(dict(frame.get("args") or {}), omit_tokens)
+                if _core_version() < (2, 19):
+                    # The agent rendered these arguments before JSON removed their tags.
+                    concrete.args = wrap_var(concrete.args)
             concrete.when = []
             concrete.loop = None
             concrete.loop_with = None
@@ -967,13 +969,23 @@ class StrategyModule(StrategyBase):
             concrete.changed_when = []
             concrete.failed_when = []
             job_vars = dict(hv or {})
-            job_vars.update(frame.get("vars") or {})
+            agent_vars = frame.get("vars") or {}
+            # JSON values from the agent are data. Restore controller-authored
+            # templates for deferred aliases below.
+            job_vars.update(wrap_var(agent_vars) if use_original_args else agent_vars)
             if deferred := frame.get("deferred_vars"):
-                from ansiroll.loader import _tag_untrusted
+                from ansiroll.loader import _role_params, _role_vars, _tag_untrusted
 
                 # Restore the controller's tagged source for each deferred
                 # alias. Values supplied only by the agent remain data.
                 sources = {"task": task.get_vars(), "play": hv or {}}
+                if use_original_args:
+                    defaults, role_vars = _role_vars(task)
+                    included = self._variable_manager._vars_cache.get(host.name, {})
+                    original = {**defaults, **(hv or {}), **role_vars, **sources["task"],
+                                **included, **_role_params(task), **task.get_include_params(),
+                                **_extra_vars(self._variable_manager)}
+                    sources["original"] = sources["task"] = original
                 play_fallbacks = frame.get("play_var_fallbacks") or {}
                 play_undefined = frame.get("play_var_undefined") or {}
                 lazy_play = set(frame.get("lazy_play_vars") or ()) if resolve_play_var else set()
@@ -1035,10 +1047,15 @@ class StrategyModule(StrategyBase):
             from ansible.plugins import loader as plugin_loader
             queue = _QuietQueue()
             parameters = inspect.signature(TaskExecutor).parameters
+            if use_original_args:
+                job_vars.pop("vars", None)
+                job_vars["vars"] = job_vars.copy()
             if "task" in parameters:
                 delegate_vars = getattr(self._variable_manager, "_get_delegated_vars", None)
                 if getattr(concrete, "delegate_to", None) and delegate_vars is not None:
                     job_vars["ansible_delegated_vars"], _ = delegate_vars(self._cur_play, concrete, job_vars)
+                    if use_original_args:
+                        job_vars["vars"]["ansible_delegated_vars"] = job_vars["ansible_delegated_vars"]
                 args = [host, concrete, job_vars, play_context]
                 if "new_stdin" in parameters:
                     args.append(None)

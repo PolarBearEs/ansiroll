@@ -5897,6 +5897,95 @@ def test_strategy_missing_literal_unarchive_source_keeps_delegation_on_target(tm
     assert (tmp_path / "result").is_file()
 
 
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_strategy_missing_literal_unarchive_source_uses_native_delegated_vars(tmp_path, use_alias):
+    (tmp_path / "marker").touch()
+    inventory = tmp_path / "inventory"
+    inventory.write_text(
+        "target ansible_connection=local\n"
+        "delegate ansible_connection=local marker_dir=%s\n" % tmp_path
+    )
+    marker_var = "marker_alias" if use_alias else "marker_name"
+    playbook = """- hosts: target
+  gather_facts: false
+  tasks:
+    - ansible.builtin.set_fact:
+        marker_name: marker
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: "{{ playbook_dir }}"
+        creates: "{{ ansible_delegated_vars['delegate'].marker_dir }}/{{ %s }}"
+      delegate_to: delegate
+""" % marker_var
+    if use_alias:
+        playbook += '      vars:\n        marker_alias: "{{ marker_name }}"\n'
+
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(
+            tmp_path, playbook, "-v", inventory=str(inventory),
+            environment={"ANSIBLE_STRATEGY": strategy},
+        )
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, "%s: %s" % (strategy, output)
+        assert "skipped, since %s exists" % (tmp_path / "marker") in output, output
+
+
+@pytest.mark.parametrize("explicit_omit", [False, True])
+def test_strategy_missing_literal_unarchive_source_preserves_module_defaults(tmp_path, explicit_omit):
+    (tmp_path / "marker").touch()
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  module_defaults:
+    ansible.builtin.unarchive:
+      creates: "{{ playbook_dir }}/marker"
+  tasks:
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: "{{ playbook_dir }}"
+"""
+    if explicit_omit:
+        playbook += '        creates: "{{ omit }}"\n'
+
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-v", environment={"ANSIBLE_STRATEGY": strategy})
+        output = result.stdout + result.stderr
+        if explicit_omit:
+            assert result.returncode != 0, output
+            assert "Could not find or access 'missing.tar.gz'" in output, output
+        else:
+            assert result.returncode == 0, output
+            assert "skipped, since %s exists" % (tmp_path / "marker") in output, output
+
+
+def test_strategy_missing_literal_unarchive_source_keeps_role_and_runtime_vars(tmp_path):
+    (tmp_path / "marker").touch()
+    role = tmp_path / "roles" / "archive"
+    (role / "vars").mkdir(parents=True)
+    (role / "vars" / "main.yml").write_text('marker_path: "{{ playbook_dir }}/marker"\n')
+    (tmp_path / "included.yml").write_text('included_marker: "{{ marker_path }}"\n')
+    (role / "tasks").mkdir()
+    (role / "tasks" / "main.yml").write_text("""- ansible.builtin.include_vars: "{{ playbook_dir }}/included.yml"
+- ansible.builtin.set_fact:
+    current_suffix: ""
+- ansible.builtin.unarchive:
+    src: missing.tar.gz
+    dest: "{{ playbook_dir }}"
+    creates: "{{ included_marker }}{{ vars.current_suffix }}"
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  roles: [archive]
+"""
+
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-v", environment={"ANSIBLE_STRATEGY": strategy})
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, "%s: %s" % (strategy, output)
+        assert "skipped, since %s exists" % (tmp_path / "marker") in output, output
+
+
 def test_standalone_task_omit_preserves_invocation_check_mode(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost

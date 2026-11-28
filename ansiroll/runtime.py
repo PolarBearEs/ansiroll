@@ -5715,7 +5715,8 @@ class Runtime:
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or include_aliases or check_mode_aliases))
+                                      or include_aliases or check_mode_aliases
+                                      or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -6457,8 +6458,7 @@ class Runtime:
                             or not (self.delegate_fn and task.get("delegate_to"))):
                 res = self._run_special(special, task, ctx, become, args_cache)
             elif delegated:
-                # Run on the controller (or delegated host): template args here where
-                # the vars live, then hand the concrete call to the controller.
+                # Forward the call to the controller or delegated host.
                 reason = (
                     "delegate_to %s" % task.get("delegate_to")
                     if task.get("delegate_to")
@@ -6478,12 +6478,16 @@ class Runtime:
                         ),
                     }
                 else:
-                    args = _fail_on_undef(_strip_omit(
-                        self._render_action_args(task.get("args") or {}, ctx, args_cache)
-                    ))
-                    if self._is_builtin_unarchive(task) and not missing_archive:
-                        self._normalize_unarchive_options(args)
-                    self._executed_task_args = args
+                    # Native unarchive needs its original arguments so Ansible can
+                    # resolve delegated vars and apply defaults before removing omit.
+                    args = None
+                    if not missing_archive:
+                        args = _fail_on_undef(_strip_omit(
+                            self._render_action_args(task.get("args") or {}, ctx, args_cache)
+                        ))
+                        if self._is_builtin_unarchive(task):
+                            self._normalize_unarchive_options(args)
+                        self._executed_task_args = args
                     res = delegate_fn(task, args, become, ctx)
                     action = task["action"].rsplit(".", 1)[-1]
                     if action == "group_by":
@@ -9064,7 +9068,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
         return {"error": "%s: %s" % (type(error).__name__, error)}
 
 
-def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, lazy_play=None, controller_vars=None):
+def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
+                   lazy_play=None, controller_vars=None, use_original_args=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -9085,6 +9090,10 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, laz
                 elif isinstance(value, _RegisteredResult) or (
                         isinstance(value, _NO_TEMPLATE) and _looks_templated(value)):
                     deferred[key] = "data"
+                elif use_original_args and key != "hostvars" and value == _delegate_template_value(value):
+                    # The controller can reuse an identical authored value, provided
+                    # serialization is not erasing runtime template-data markers.
+                    deferred[key] = "original"
                 if (lazy_play is not None and deferred.get(key) == "play"
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
@@ -9231,7 +9240,8 @@ def agent_main():
             "runtime_id": task.get("runtime_id"),
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
-                                   controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play),
+                                   controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
+                                   use_original_args=missing_archive),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
