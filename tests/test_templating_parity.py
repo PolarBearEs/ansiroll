@@ -1965,6 +1965,72 @@ def test_template_file_does_not_overwrite_destination_for_undefined_collection_m
     assert output.read_text() == "existing content\n"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core materializes mapping views on call")
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ alias.values() | first }}\n", None),
+    ("{{ (alias.items() | first)[1] }}\n", None),
+    ("{% set read = alias.values %}{{ read() | first }}\n", None),
+    ("{{ alias.values() | default(['fallback']) | first }}\n", "fallback\n"),
+    ("{{ (alias.items() | default([['name', 'fallback']]) | first)[1] }}\n", "fallback\n"),
+    ("{{ alias.values() | first | default('fallback') }}\n", "fallback\n"),
+    ("{{ (alias.items() | first)[1] | default('fallback') }}\n", "fallback\n"),
+    ("{{ alias.values() | list | d(['fallback']) | first }}\n", "fallback\n"),
+    ("{{ alias.values() | view_consumer }}\n", None),
+    ("{{ alias.values() | view_recovery }}\n", "fallback\n"),
+    ("{{ alias.values() is sequence }}\n", None),
+    ("{{ (alias.values() is sequence) | default('fallback') }}\n", "fallback\n"),
+    ("{{ alias.values() is undefined }} {{ alias.items() is defined }}\n", "True False\n"),
+    ("{{ namespace(view=alias.values(), ready='present').ready }}\n", None),
+    ("{{ dict(alias.items()) | default('fallback') }}\n", "fallback\n"),
+    ("{{ alias.values().unused() | default('fallback') }}\n", "fallback\n"),
+    ("{% macro discard(view) %}present{% endmacro %}{{ discard(alias.values()) }}\n", "present\n"),
+    ("{{ alias.ready }} {{ alias.absent | default('fallback') }} {{ alias.keys() | first }}\n",
+     "present fallback ready\n"),
+])
+def test_standalone_template_materializes_ordinary_mapping_views(tmp_path, source, expected):
+    output = tmp_path / "rendered.txt"
+    sentinel = "existing content\n"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    probe:
+      ready: present
+      absent: "{{ missing_view_probe }}"
+    alias: "{{ probe }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {
+        "sample.j2": source,
+        "filter_plugins/mapping_view.py": """
+def consume(value):
+    return 'fallback'
+
+
+def recover(value):
+    return 'fallback'
+
+
+recover.accept_args_markers = True
+
+
+class FilterModule:
+    def filters(self):
+        return {'view_consumer': consume, 'view_recovery': recover}
+""",
+    })
+    output.write_text(sentinel)
+    reference = _ansible(path, tmp_path)
+    assert reference[1][3] == ("1" if expected is None else "0")
+    assert output.read_text() == (sentinel if expected is None else expected)
+
+    output.write_text(sentinel)
+    assert _ansiroll(path, tmp_path) == reference
+    assert output.read_text() == (sentinel if expected is None else expected)
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy templates render omit placeholder text")
 @pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
 def test_legacy_template_file_keeps_omit_text_between_whitespace(tmp_path, delegated):
