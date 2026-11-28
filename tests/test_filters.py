@@ -142,6 +142,20 @@ def test_to_datetime_legacy_offset_leaves_trailing_format_fields(monkeypatch):
     assert result.second == 0
 
 
+@pytest.mark.parametrize("offset", ["+02:30:45.123", "-00:00:00.2", "-023045.12"])
+def test_to_datetime_legacy_offset_seconds_preserve_instant(monkeypatch, offset):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    stamp = "2024-02-29 " + offset
+    pattern = "%Y-%m-%d %z"
+    assert runtime._f_to_datetime(stamp, pattern) == datetime.strptime(stamp, pattern)
+
+
+def test_to_datetime_legacy_offset_rejects_inconsistent_colons(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("+02:00000", "%z%f")
+
+
 @pytest.mark.parametrize("expr,ctx,expected", [
     ("{{ '10' is version('9', '>=') }}", {}, True),
     ("{{ '8' is version('10', '>=') }}", {}, False),
