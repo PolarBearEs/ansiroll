@@ -135,6 +135,13 @@ def test_inline_template_whitespace_matches_linear(tmp_path, monkeypatch, use_st
     elif legacy_native:
         expected = '"hello"' if Version(__version__) >= Version("2.14.1") else "hello"
         cases.append(("{{ '\"hello\"' }} ", expected))
+    if not MODERN_TEMPLATING:
+        cases.append(("{{ range(2) }} ", [0, 1]))
+        if not legacy_native and Version(__version__) < Version("2.13"):
+            cases.extend([
+                ("{{ [1] | string }} ", "[1] "),
+                ("{{ [missing] }} ", "[AnsibleUndefined] "),
+            ])
     tasks = []
     for source, _ in cases:
         tasks.extend([

@@ -743,7 +743,7 @@ def _selector_alias_value(source, variables, aliases):
         segment = _finalize_text_segment(variables, value) if legacy else _finalize_padded_inline_segment(value)
         value = "".join(part.data if isinstance(part, jinja2.nodes.TemplateData) else str(segment) for part in parts)
         if legacy:
-            value = _legacy_padded_expression_value(value, variables)
+            value = _legacy_padded_expression_value(value, source, variables)
     else:
         value = _rendered_number(value, source, variables)
     if source.endswith("\n") and isinstance(value, str) and not isinstance(value, _Omit):
@@ -3483,7 +3483,10 @@ def _finalize_text_segment(context, value):
 
 
 def _finalize_padded_legacy_segment(context, value):
-    return _fail_on_undef(_finalize_text_segment(context, value))
+    if isinstance(value, range):
+        return list(value)
+    allow_missing = not _core_at_least(2, 13) and _legacy_non_native(context)
+    return _fail_on_undef(_finalize_text_segment(context, value), allow_missing=allow_missing)
 
 
 def _modern_inline_collection(value):
@@ -3504,12 +3507,19 @@ def _finalize_padded_inline_segment(value):
     return _modern_inline_collection(_concretize(value))
 
 
-def _legacy_padded_expression_value(result, ctx):
+def _legacy_padded_expression_value(result, source, ctx):
     """Restore the native values legacy Core parses from concatenated text."""
     import ast
 
-    if _legacy_non_native(ctx) and not result.startswith(("[", "{")):
-        return result
+    if _legacy_non_native(ctx):
+        if not result.startswith(("[", "{")):
+            return result
+        if not _core_at_least(2, 13):
+            config = ctx.get("__ansiroll_controller_config") or {}
+            filters = config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)
+            names = "|".join(map(re.escape, filters))
+            if names and re.match(r".*?\|\s*(?:%s)(?:\([^|]*\))?\s*\)?\s*\}\}" % names, source):
+                return result
     try:
         value = ast.literal_eval(ast.parse(result, mode="eval"))
     except (ValueError, SyntaxError):
@@ -4761,7 +4771,7 @@ class _Templater:
                               else str(_as_text(result)))
             if inline:
                 if padded_inline and isinstance(result, str) and _legacy_templating():
-                    result = _legacy_padded_expression_value(result, ctx)
+                    result = _legacy_padded_expression_value(result, text, ctx)
                 if text.endswith("\n"):
                     # Native restores source newlines only for text, after
                     # converting numbers in legacy non-native mode.
