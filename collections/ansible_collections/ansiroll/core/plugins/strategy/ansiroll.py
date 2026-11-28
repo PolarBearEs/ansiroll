@@ -1108,11 +1108,10 @@ class StrategyModule(StrategyBase):
 
     def _native_archive_hostvars(self, frame, host, hostvars):
         from ansible.utils.unsafe_proxy import wrap_var
-        from ansiroll.loader import _tag_untrusted
         from ansiroll.runtime import _restore_delegated_mapping_keys
 
-        # Use Ansible's host view and merge only state written at host scope
-        # since the agent began. Task vars never enter the inventory view.
+        # The controller already mirrors module facts and include_vars into
+        # their native caches. Only overlay the agent's set_fact values here.
         original_manager = hostvars._variable_manager
         manager = object.__new__(type(original_manager))
         vars(manager).update(vars(original_manager))
@@ -1120,13 +1119,8 @@ class StrategyModule(StrategyBase):
         values = frame["host_updates"]
         for name, keys in (frame.get("host_mapping_keys") or {}).items():
             _restore_delegated_mapping_keys(values[name], keys)
-        included = manager._vars_cache.get(host.name, {})
-        updates = wrap_var(values)
-        for name in included.keys() & values.keys() & set(frame.get("host_included_vars") or ()):
-            if _tag_untrusted(included[name], template_syntax_only=True) == values[name]:
-                updates[name] = included[name]
         manager._nonpersistent_fact_cache[host.name] = {
-            **manager._nonpersistent_fact_cache.get(host.name, {}), **updates,
+            **manager._nonpersistent_fact_cache.get(host.name, {}), **wrap_var(values),
         }
         return type(hostvars)(hostvars._inventory, manager, self._loader)
 

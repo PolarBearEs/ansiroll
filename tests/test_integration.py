@@ -6066,6 +6066,38 @@ def test_strategy_missing_literal_unarchive_source_uses_native_variable_scope(tm
         assert "skipped, since %s exists" % marker in output, output
 
 
+@pytest.mark.parametrize("inject_facts", [False, True])
+def test_strategy_missing_literal_unarchive_source_respects_host_fact_injection(tmp_path, inject_facts):
+    marker = tmp_path / "marker"
+    marker.touch()
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: true
+  tasks:
+    - ansible.builtin.set_fact:
+        live_marker: "{{ playbook_dir }}/marker"
+    - ansible.builtin.unarchive:
+        src: missing.tar.gz
+        dest: "{{ playbook_dir }}"
+        creates: >-
+          {{ hostvars[inventory_hostname].live_marker
+             if hostvars[inventory_hostname].ansible_os_family is defined
+                and hostvars[inventory_hostname].ansible_facts.os_family is defined
+             else playbook_dir ~ '/absent' }}
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-v", environment={
+            "ANSIBLE_STRATEGY": strategy,
+            "ANSIBLE_INJECT_FACT_VARS": str(inject_facts),
+        })
+        output = result.stdout + result.stderr
+        assert result.returncode == (0 if inject_facts else 2), (strategy, output)
+        if inject_facts:
+            assert "skipped, since %s exists" % marker in output, (strategy, output)
+        else:
+            assert "missing.tar.gz" in output and "could not find or access" in output.lower(), (strategy, output)
+
+
 def test_standalone_task_omit_preserves_invocation_check_mode(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost

@@ -9272,13 +9272,9 @@ def agent_main():
         }
         if missing_archive:
             frame["var_mapping_keys"] = mapping_keys
-            host_updates = {**rt._module_fact_layer, **rt._include_vars_layer, **rt._set_fact_overrides}
-            if rt._module_fact_layer:
-                host_updates.setdefault("ansible_facts", rt.vars.get("ansible_facts", {}))
             host_mapping_keys = {}
-            frame["host_updates"] = _delegate_vars(host_updates, mapping_keys=host_mapping_keys)
+            frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, mapping_keys=host_mapping_keys)
             frame["host_mapping_keys"] = host_mapping_keys
-            frame["host_included_vars"] = sorted(rt._include_vars_layer.keys() - rt._set_fact_overrides.keys())
         if action == "template" and rt._copy_transfer_check_mode is not None:
             frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
         if lazy_play is not None and deferred:
