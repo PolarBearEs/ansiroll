@@ -501,6 +501,8 @@ def test_legacy_gather_defaults_preserve_null_rendering(tmp_path, monkeypatch, e
 @pytest.mark.parametrize(("expression", "expected_failure"), [
     ("{{ 'Synthetic note' | comment('cblock') }}", "0"),
     ("{{ 'a' | ansible.builtin.regex_replace('a', 'b') }}", "0"),
+    ("{{ 'a' | ansible.legacy.regex_replace('a', 'b') }}",
+     "0" if Version(__version__) >= Version("2.14") else "1"),
     ("{{ 'Synthetic note' | ansible.legacy.comment }}",
      "0" if Version(__version__) >= Version("2.14") else "1"),
     ("{# unterminated", "1"),
@@ -720,6 +722,44 @@ def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, 
   module_defaults:
     COPY_ACTION:
       content: "{{ missing_first }} / {{ missing_second | mandatory }}"
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core setup lookup wrapping")
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.setenv("ANSIROLL_SETUP_UNSAFE_FIXTURE", "synthetic")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') }}"
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if alias | type_debug == 'AnsibleUnsafeText'
+           and lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') | type_debug == 'AnsibleUnsafeText'
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.13"),
+                    reason="Core 2.13 through 2.18 convert non-native macro output")
+def test_legacy_non_native_setup_converts_macro_results(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {% macro flag() %}{{ false }}{% endmacro %}
+        {{ 'valid' if flag() is boolean else missing | mandatory }}
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
     assert recap[3] == "0"
