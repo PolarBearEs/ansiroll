@@ -17,6 +17,7 @@ installed Jinja2.
 
 import datetime as _dt
 import base64
+import collections.abc
 from decimal import Decimal
 import json
 import operator
@@ -34,6 +35,7 @@ from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
 from numbers import Number
+from types import MethodType
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -3124,6 +3126,7 @@ def _preserve_captured_errors(function):
         _raise_captured_template_error(value)
         return function(value, *args, **kwargs)
 
+    checked.accept_args_markers = True
     return checked
 
 
@@ -3401,6 +3404,17 @@ class _StrictAnsirollUndefined(jinja2.StrictUndefined):
         jinja2.StrictUndefined.__init__(self, _undefined_hint(hint, obj, name), obj, name, exc)
 
 
+class _UndefinedMappingView(_AnsirollUndefined):
+    """An undefined result from materializing a template-file mapping view."""
+
+
+def _undefined_mapping_view_arg(args, kwargs):
+    for value in (*args, *kwargs.values()):
+        if type(value) is _UndefinedMappingView:
+            return value
+    return None
+
+
 class _ConditionalName:
     def __init__(self, context, key):
         self.context = context
@@ -3531,6 +3545,38 @@ class _AnsirollContext(jinja2.runtime.Context):
         return _keyword_omit_value(value, self.parent)
 
 
+class _FileMappingViewCalls:
+    """Wrap the Jinja call boundary of modern standalone template files."""
+
+    def call(__self, __obj, *args, **kwargs):
+        if type(__obj) is _UndefinedMappingView:
+            return __obj
+        function = __obj.__func__ if isinstance(__obj, MethodType) else None
+        # Macros and Core's direct globals handle their own arguments.
+        if (not isinstance(__obj, jinja2.runtime.Macro) and __obj is not _jinja_undef
+                and function not in (_Templater._g_lookup, _Templater._g_query)):
+            marker = _undefined_mapping_view_arg(args, kwargs)
+            if marker is not None:
+                return marker
+        if (function in (_LazyTplDict.items, _LazyTplDict.values)
+                and type(__obj.__self__) in (_LazyTplDict, _LazyMappingSnapshot)):
+            __obj = partial(_materialize_file_mapping_view, __obj.__self__, function is _LazyTplDict.items)
+        return super().call(__obj, *args, **kwargs)
+
+
+def _materialize_file_mapping_view(mapping, include_keys):
+    # Core materializes the view before passing it to a filter. Check only
+    # immediate members, and leave an undefined result available to default.
+    entries = []
+    keys = iter(mapping) if include_keys else dict.keys(mapping)
+    for key in keys:
+        value = mapping[key]
+        if _is_undef(value):
+            return _UndefinedMappingView(hint=value._undefined_message, exc=value._undefined_exception)
+        entries.append((key, value) if include_keys else value)
+    return entries
+
+
 class _KeywordContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
@@ -3561,6 +3607,39 @@ class _PluginDict(dict):
     def __getitem__(self, name):
         self._check(name)
         return dict.__getitem__(self, name)
+
+
+class _TemplateFilePlugins(collections.abc.Mapping):
+    """Propagate undefined views while retaining each play's current plugins."""
+
+    def __init__(self, plugins):
+        self._plugins = plugins
+        self._wrapped = {}
+
+    def __iter__(self):
+        return iter(self._plugins)
+
+    def __len__(self):
+        return len(self._plugins)
+
+    def __getitem__(self, name):
+        function = self._plugins[name]
+        if getattr(function, "accept_args_markers", False):
+            return function
+        wrapped = self._wrapped.get(name)
+        if wrapped is None or wrapped.__wrapped__ is not function:
+            wrapped = self._wrapped[name] = self._propagate_undefined_view(function)
+        return wrapped
+
+    @staticmethod
+    def _propagate_undefined_view(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            marker = _undefined_mapping_view_arg(args, kwargs)
+            if marker is not None:
+                return marker
+            return function(*args, **kwargs)
+        return wrapped
 
 
 def _captured_jinja_error(error, syntax=False):
@@ -3789,12 +3868,15 @@ class _Templater:
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
-                    getattr(fn, "accept_args_markers", None)
+                    accepts_markers = getattr(fn, "accept_args_markers", False)
                 except Exception as e:
                     self._plugin_errors[kind][pname] = str(e)
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
-                target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if kind == "filter":
+                    wrapped = _wrap_filter(wrapped)
+                wrapped.accept_args_markers = accepts_markers
+                target[pname] = wrapped
 
     def _plugin_lookup(self, name, args, kwargs):
         """Run a baked lookup plugin; errors come back captured."""
@@ -4179,6 +4261,11 @@ class _Templater:
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
+                    if _core_at_least(2, 19):
+                        file_env.context_class = type(
+                            "_FileMappingViewContext", (_FileMappingViewCalls, file_env.context_class), {})
+                        file_env.filters = _TemplateFilePlugins(env.filters)
+                        file_env.tests = _TemplateFilePlugins(env.tests)
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None
