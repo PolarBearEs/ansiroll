@@ -3163,7 +3163,7 @@ def test_bare_inline_typed_fact_keys_in_standalone_json(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
-def test_bare_inline_native_text_reaches_delegated_template(tmp_path, monkeypatch):
+def test_bare_inline_native_values_reach_delegated_template(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     path = _write(tmp_path, """
 - hosts: localhost
@@ -3171,6 +3171,8 @@ def test_bare_inline_native_text_reaches_delegated_template(tmp_path, monkeypatc
   tasks:
     - set_fact:
         saved: "{{ 42 | string }}"
+        payload: >-
+          {{ "b'abc'" }}
     - template:
         src: kind.j2
         dest: "{{ playbook_dir }}/kind"
@@ -3182,10 +3184,36 @@ def test_bare_inline_native_text_reaches_delegated_template(tmp_path, monkeypatc
           delegate_to: localhost
       vars:
         alias: "{{ saved }}"
-""", {"kind.j2": "{{ saved | type_debug }}\n", "alias.j2": "{{ alias | type_debug }}\n"})
+        data_alias: "{{ payload }}"
+""", {"kind.j2": "{{ saved | type_debug }},{{ payload | type_debug }}\n",
+      "alias.j2": "{{ alias | type_debug }},{{ data_alias | type_debug }}\n"})
     _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
-    assert (tmp_path / "kind").read_text().strip() == "NativeJinjaText"
-    assert (tmp_path / "alias").read_text().strip() == "NativeJinjaText"
+    assert (tmp_path / "kind").read_text().strip() == "NativeJinjaText,bytes"
+    assert (tmp_path / "alias").read_text().strip() == "NativeJinjaText,bytes"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_bare_inline_authored_fact_members_stay_templatable(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    sample: authored-value
+    literal_data: !unsafe "{'key': '{{ sample }}'}"
+  tasks:
+    - set_fact:
+        saved: >-
+          {{ "{'key': '{{ sample }}'}" }}
+    - set_fact:
+        untrusted: "{{ literal_data }}"
+    - debug:
+        msg: "{{ saved.key }}"
+    - debug:
+        msg: "{{ untrusted.key }}"
+""", use_strategy=use_strategy)
+    assert messages == ["authored-value", "{{ sample }}"]
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")

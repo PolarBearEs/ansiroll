@@ -247,6 +247,10 @@ class _TrustedAsTemplateValue(str):
     """A string produced by set_fact and trusted for later templating."""
 
 
+class _AuthoredNativeFactText(_TrustedAsTemplateValue):
+    """A template member parsed from a literal in an authored set_fact argument."""
+
+
 class _LegacyNativeText(str):
     """Legacy Core string filter output protected from native conversion."""
 
@@ -988,6 +992,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         raise ValueError("The variable contains an undecryptable variable")
     if isinstance(value, _LegacyNativeText):
         return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
+    if isinstance(value, _AuthoredNativeFactText):
+        return value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
             return _UntrustedConditionValue(value)
@@ -1070,7 +1076,7 @@ def _decode_frozen_value(value):
 def _trust_set_fact_value(value):
     if isinstance(value, _LegacyNativeUnsafeText):
         return _legacy_native_text(value, unsafe=True)
-    if isinstance(value, (_FactKeyTemplate, _LegacyNativeText) + _NO_TEMPLATE):
+    if isinstance(value, (_FactKeyTemplate, _LegacyNativeText, _AuthoredNativeFactText) + _NO_TEMPLATE):
         return value
     if isinstance(value, str):
         return _TrustedAsTemplateValue(value)
@@ -3124,7 +3130,7 @@ def _type_name(value):
     if isinstance(value, _LegacyNativeText):
         return "NativeJinjaText"
     if type(value) in (_FactKeyTemplate, _UnsafeText, _UnsafeTemplate, _UntrustedConditionValue,
-                       _TrustedAsTemplateValue):
+                       _TrustedAsTemplateValue, _AuthoredNativeFactText):
         return "str"
     return type(value).__name__
 
@@ -7194,8 +7200,40 @@ class Runtime:
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)
             if normalized is not _OMIT:
+                if (isinstance(normalized, (dict, list, tuple)) and type(value) is str
+                        and _legacy_templating()
+                        and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                        and _contains_wire_types(normalized, _UnsafeText)):
+                    normalized = self._preserve_authored_native_fact(value, normalized)
                 args[_FactKeyTemplate(key) if key in explicit_templates else key] = normalized
         return _mark_unsafe(args)
+
+    def _preserve_authored_native_fact(self, source, value):
+        # Only the text in an authored Jinja literal can be restored as
+        # template source. Never infer trust from the rendered value alone.
+        try:
+            parsed = self.templater.env.parse(source)
+        except jinja2.TemplateSyntaxError:
+            return value
+        nodes = jinja2.nodes
+        if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
+            return value
+        output = parsed.body[0].nodes
+        if len(output) != 1 or not isinstance(output[0], nodes.Const) or not isinstance(output[0].value, str):
+            return value
+
+        def restore(member):
+            if isinstance(member, dict):
+                return {key: restore(item) for key, item in member.items()}
+            if isinstance(member, list):
+                return [restore(item) for item in member]
+            if isinstance(member, tuple):
+                return tuple(map(restore, member))
+            if type(member) is _UnsafeText:
+                return _AuthoredNativeFactText(member)
+            return member
+
+        return restore(value)
 
     def _run_accelerated_action(self, task, args, become=False):
         name = str(task.get("action") or "").split(".")[-1]
@@ -9409,8 +9447,9 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
                     metadata[key] = packed
-            elif template_metadata is not None and _contains_wire_types(value, _LegacyNativeText):
-                packed = _pack_delegated_value(value, native_text_type=_LegacyNativeText)
+            elif template_metadata is not None and _contains_wire_types(
+                    value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES):
+                packed = _pack_delegated_value(value, preserve_scalars=True, native_text_type=_LegacyNativeText)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
@@ -9605,10 +9644,11 @@ def agent_main():
                             template_vars[key] = _decode_iso_datetime(template_vars[key])
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                 fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
-                                                       preserve_scalars=missing_archive,
+                                                       preserve_scalars=missing_archive or template_native_text,
                                                        native_text_type=native_text_type)
             elif members is not None and type(member) is int and 0 <= member < len(members):
                 fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
+                                                       preserve_scalars=template_native_text,
                                                        native_text_type=native_text_type)
             _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()
