@@ -4297,39 +4297,44 @@ class _Templater:
             return result
         return wrapped
 
-    def _lookup_ctx(self, name, terms):
+    def _lookup_ctx(self, name, terms, kwargs):
         """The vars lookup templates trusted values like a variable reference."""
         ctx = self._current_ctx
-        if str(name).rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
+        qualified_name = str(name)
+        if qualified_name.rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
+            return ctx
+        legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
+        if legacy_setup and not _legacy_setup_supports_lookup(qualified_name):
             return ctx
         view = dict(ctx)
         for term in terms:
             key = str(term)
             if key in ctx and not key.startswith("__ansiroll"):
-                value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
+                try:
+                    value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
+                except _EagerSetupLookupError as error:
+                    mode = _setup_lookup_error_mode(kwargs.get("errors"))
+                    if not legacy_setup or mode == "strict":
+                        raise
+                    if mode == "warn":
+                        _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
+                    return None
                 view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
         return view
 
     def _keyword_member(self, access, container, key):
         return _keyword_omit_value(access(container, key), self._current_ctx)
 
-    def _setup_vars_lookup_fallback(self, name, kwargs, error, *, wantlist=False):
-        ctx = self._current_ctx
-        mode = _setup_lookup_error_mode(kwargs.get("errors"))
-        if (_LEGACY_SETUP_TEMPLATE not in ctx or str(name).rsplit(".", 1)[-1] != "vars"
-                or mode == "strict"):
-            raise error
-        if mode == "warn":
-            _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
-        return [] if wantlist else None
-
     def _g_lookup(self, name, *a, **k):
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
+            ctx = self._lookup_ctx(name, a, k)
+            if ctx is None:
+                return [] if k.get("wantlist", False) else None
             # Lookup output is data and is never templated again.
             return _mark_unsafe(
-                _lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+                _lookup(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4338,8 +4343,8 @@ class _Templater:
             if k.pop("wantlist", False):
                 return vals
             return vals[0] if len(vals) == 1 else ",".join(str(v) for v in vals)
-        except _EagerSetupLookupError as error:
-            return self._setup_vars_lookup_fallback(name, k, error, wantlist=k.get("wantlist", False))
+        except _EagerSetupLookupError:
+            raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:
@@ -4349,13 +4354,16 @@ class _Templater:
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
+            ctx = self._lookup_ctx(name, a, k)
+            if ctx is None:
+                return []
             return _mark_unsafe(
-                _query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+                _query(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
-        except _EagerSetupLookupError as error:
-            return self._setup_vars_lookup_fallback(name, k, error, wantlist=True)
+        except _EagerSetupLookupError:
+            raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:

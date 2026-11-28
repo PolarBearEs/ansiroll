@@ -917,6 +917,8 @@ def test_implicit_setup_cannot_suppress_uncaptured_controller_file(tmp_path):
     ('lookup("file", missing_name | lower, errors=missing_mode) | default("fallback")', True),
     ('lookup("vars", "alias", errors="ignore")', False),
     ('query("vars", "alias", errors="warn")', False),
+    ('''lookup('vars', '{{ lookup("file", "missing-fixture.txt") }}', errors='ignore')''', True),
+    ('query("example.custom.vars", "alias", errors="ignore")', True),
     ("vars.alias", False),
 ])
 def test_legacy_setup_respects_file_lookup_scope_and_errors(tmp_path, expression, failed):
