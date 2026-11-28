@@ -3412,14 +3412,15 @@ def test_vars_file_replay_does_not_cache_templated_vars_lookup_terms():
 @pytest.mark.parametrize(("alias", "path", "expected"), [
     ("{{ 'fast' }}", ("fast",), 1),
     (" {{- 'fast' -}} ", ("fast",), 1),
-    (" {{ 'fast' }} ", (), 2),
+    (" {{ 'fast' }} ", (" fast ",), 2),
     ("{{ 'fast' }}\n", ("fast\n",), 3),
+    ("{{ 'fast' }}\n\n", ("fast\n\n",), 5),
     (" {{- 'fast' -}}\n", ("fast\n",), 3),
     ("{{ 0 }}\n", (0,), 4),
 ])
 def test_selector_input_paths_respect_inline_alias_whitespace(alias, path, expected):
     runtime = Runtime({}, "", {})
-    context = {"key": alias, "choices": {"fast": 1, " fast ": 2, "fast\n": 3, 0: 4}}
+    context = {"key": alias, "choices": {"fast": 1, " fast ": 2, "fast\n": 3, 0: 4, "fast\n\n": 5}}
     source = "{{ choices[key] }}"
     paths = set()
 
@@ -3428,7 +3429,7 @@ def test_selector_input_paths_respect_inline_alias_whitespace(alias, path, expec
     assert runtime.templater.render_string(source, context) == expected
 
 
-@pytest.mark.parametrize("profile", [" {{- 'fast' -}} ", "{{ 'fast' }}\n"])
+@pytest.mark.parametrize("profile", [" {{- 'fast' -}} ", "{{ 'fast' }}\n", "{{ 'fast' }}\n\n"])
 def test_standalone_gather_timeout_ignores_unused_member_with_whitespace_alias(tmp_path, monkeypatch, profile):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""
@@ -3442,6 +3443,7 @@ def test_standalone_gather_timeout_ignores_unused_member_with_whitespace_alias(t
         "settings": {
             "fast": 23,
             "fast\n": 23,
+            "fast\n\n": 23,
             "unused": "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}",
         },
     }))

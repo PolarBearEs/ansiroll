@@ -645,6 +645,35 @@ def _selector_default_uses_fallback(value, boolean):
     return not truth if boolean is True and truth is not None else None
 
 
+def _selector_alias_value(source, variables, aliases):
+    unknown = _UNRESOLVED_SELECTOR_KEY
+    env = jinja2.Environment(**_INLINE_TEMPLATE_OPTIONS)
+    if _bare_template_expression(source, lex=env.lex) is None:
+        return unknown
+    try:
+        body = env.parse(source).body
+    except jinja2.TemplateSyntaxError:
+        return unknown
+    if len(body) != 1 or not isinstance(body[0], jinja2.nodes.Output):
+        return unknown
+    parts = body[0].nodes
+    expressions = [part for part in parts if not isinstance(part, jinja2.nodes.TemplateData)]
+    if len(expressions) != 1:
+        return unknown
+    value = _selector_vars_key(expressions[0], variables, aliases)
+    if len(parts) > 1:
+        if not isinstance(value, str) or isinstance(value, _Omit):
+            return unknown
+        value = "".join(part.data if isinstance(part, jinja2.nodes.TemplateData) else value for part in parts)
+        if _legacy_templating():
+            value = _legacy_padded_expression_value(value, variables)
+    else:
+        value = _rendered_number(value, source, variables)
+    if source.endswith("\n") and isinstance(value, str) and not isinstance(value, _Omit):
+        return _with_inline_newlines(source, value)
+    return value
+
+
 def _selector_vars_key(node, variables, aliases=None, *, template_variables=None):
     """Resolve known values without running template plugins."""
     if template_variables is None:
@@ -684,18 +713,7 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
         if isinstance(value, (int, float, dict, list, tuple)):
             return value
         if aliases is not None and len(aliases) < 64 and node.name not in aliases and isinstance(value, str):
-            source = _bare_template_expression(value, preserve_outer=True)
-            if source is not None:
-                try:
-                    body = jinja2.Environment().parse("{{ " + source + " }}").body
-                except jinja2.TemplateSyntaxError:
-                    return unknown
-                if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
-                    rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
-                    rendered = _rendered_number(rendered, value, template_variables)
-                    if value.endswith("\n") and isinstance(rendered, str) and not isinstance(rendered, _Omit):
-                        return _with_inline_newlines(value, rendered)
-                    return rendered
+            return _selector_alias_value(value, template_variables, (*aliases, node.name))
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
         # semantics. Evaluate chained operands only when needed.

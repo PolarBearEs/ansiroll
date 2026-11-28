@@ -3916,6 +3916,50 @@ def _literal_head(src):
     return src[:m.start()] if m else src
 
 
+def _legacy_native_source_padding_is_optional(src):
+    from .runtime import _bare_template_expression, _legacy_templating
+
+    if src == src.strip() or not _legacy_templating():
+        return False
+    from ansible import constants as C
+
+    return (C.DEFAULT_JINJA2_NATIVE is True
+            and _bare_template_expression(src) is not None
+            and _bare_template_expression(src, preserve_outer=True) is None)
+
+
+def _legacy_native_source_can_convert(prefix):
+    # A known literal prefix such as "sites/" rules out parsing as a Python
+    # string literal. The wildcard can complete an unfinished string prefix.
+    return bool(re.match(r"""^\s*(?:['"(#\\]|[ru](?:['"]|$)|$)""", prefix, re.I))
+
+
+def _role_source_prefix_parts(node):
+    from jinja2 import nodes
+
+    if isinstance(node, nodes.TemplateData):
+        yield node.data
+    elif isinstance(node, nodes.Const) and isinstance(node.value, str):
+        yield node.value
+    elif isinstance(node, (nodes.Output, nodes.Concat)):
+        for part in node.nodes:
+            yield from _role_source_prefix_parts(part)
+    elif isinstance(node, nodes.Add):
+        yield from _role_source_prefix_parts(node.left)
+        yield from _role_source_prefix_parts(node.right)
+    else:
+        yield None
+
+
+def _legacy_native_source_variant(path):
+    from .runtime import _legacy_padded_expression_value
+
+    prefix, dynamic, _ = path.partition("\0")
+    if not dynamic:
+        return _legacy_padded_expression_value(path, {})
+    return "\0" if _legacy_native_source_can_convert(prefix) else path
+
+
 def _literal_role_source_edges(src):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
@@ -3934,6 +3978,12 @@ def _literal_role_source_edges(src):
         output = body[-1].nodes
         if output and isinstance(output[-1], nodes.TemplateData):
             tail = output[-1].data
+    if _legacy_native_source_padding_is_optional(src):
+        from itertools import takewhile
+
+        prefix = "".join(takewhile(lambda part: part is not None, _role_source_prefix_parts(body[0])))
+        if _legacy_native_source_can_convert(prefix):
+            head = tail = ""
     return head, _with_inline_newlines(src, tail)
 
 
@@ -4495,8 +4545,13 @@ def _linked_role_source_patterns(src):
         candidates = expand(body, {})
     except (ValueError, OverflowError):
         return None
+    paths = (path for path, _ in candidates)
+    if _legacy_native_source_padding_is_optional(src):
+        # Legacy native conversion can remove authored padding and reconstruct
+        # quotes after parsing the expression's rendered value.
+        paths = map(_legacy_native_source_variant, paths)
     patterns = []
-    for candidate in dict.fromkeys(_with_inline_newlines(src, path) for path, _ in candidates):
+    for candidate in dict.fromkeys(_with_inline_newlines(src, path) for path in paths if isinstance(path, str)):
         if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
             continue
         # These spellings require a directory, even after the variables render.
