@@ -501,7 +501,8 @@ def test_legacy_setup_reports_invalid_inline_delimiters_at_gathering(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
-@pytest.mark.parametrize("condition", ["literal", "header", "undefined-alias", "null-alias", "spaced-null-alias"])
+@pytest.mark.parametrize("condition", ["literal", "header", "undefined-alias", "null-alias", "spaced-null-alias",
+                                      "non-native-boolean", "native-number"])
 def test_legacy_setup_limits_controller_lookup_values_to_setup(tmp_path, monkeypatch, condition):
     from ansiroll.runtime import Runtime
 
@@ -521,6 +522,12 @@ def test_legacy_setup_limits_controller_lookup_values_to_setup(tmp_path, monkeyp
         spaced = condition == "spaced-null-alias"
         flag = " {{ none }} " if spaced else "{{ none }}"
         check = "flag != '  '" if spaced else "flag != ''"
+    if condition == "non-native-boolean":
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+        flag = "{{ 'False' }}"
+    if condition == "native-number":
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+        flag, check = "{{ '0' }}", "flag != 0"
     value = "lookup('env', 'ANSIROLL_SETUP_FIXTURE')"
     expression = "'unused branch' if %s else ('captured' if %s == 'synthetic' else missing | mandatory)" % (check, value)
     if via_header:
@@ -552,6 +559,36 @@ def test_legacy_setup_limits_controller_lookup_values_to_setup(tmp_path, monkeyp
     assert not runtime.failed
     assert runtime.templater.render_string("{{ lookup('env', key) }}",
                                           runtime.ctx({"key": "ANSIROLL_SETUP_FIXTURE"})) == ""
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_preserves_text_and_configured_null(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    check = "alias is none"
+    if Version(__version__) >= Version("2.14"):
+        monkeypatch.setenv("ANSIBLE_NULL_REPRESENTATION", "configured-null")
+        check = "alias == 'configured-null'"
+    check += " and newline == expected_newline"
+    if not native:
+        check += " and padded == ' False ' and tuple_text == '(1, 2)'"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    input_null: null
+    alias: "{{ input_null }}"
+    newline: "{{ 'hello' }}\\n"
+    expected_newline: "hello\\n"
+    padded: " {{ false }} "
+    tuple_text: "{{ (1, 2) }}"
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("EXPRESSION", json.dumps("{{ 'valid' if %s else missing | mandatory }}" % check)))
+    assert recap[3] == "0"
 
 
 @pytest.mark.skipif(Version(__version__) >= Version("2.12"), reason="only older cores use legacy setup")
