@@ -3872,6 +3872,34 @@ def test_strategy_include_register_preserves_typed_mapping_keys_across_plays(tmp
     assert recap[4] == "1"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="requires legacy native literal conversion")
+@pytest.mark.parametrize("no_log", [False, True])
+def test_legacy_include_register_preserves_native_bytes(tmp_path, monkeypatch, no_log):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: child.yml
+      loop: "{{ [payload] }}"
+      vars:
+        payload: >-
+          {{ "b'abc'" }}
+      when: false
+      register: selected
+      no_log: NO_LOG
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        quiet: true
+        that: selected.results[0].item | type_debug == 'bytes'
+""".replace("NO_LOG", str(no_log).lower()), {"child.yml": "- debug: {msg: unexpected body}\n"})
+    messages, recap = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
+    assert messages == []
+    assert recap[3:5] == ("0", "1")
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern native tuple keys")
 def test_other_strategy_host_reads_tuple_keys_from_an_include_register(tmp_path):
     path = _write(tmp_path, """
