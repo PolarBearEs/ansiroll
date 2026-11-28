@@ -2896,23 +2896,25 @@ def test_legacy_inline_datetime_debug_preserves_loop_labels(tmp_path, monkeypatc
     def summary(text, stderr=""):
         _, recap = _summary(text, stderr)
         labels = re.findall(r"\(item=([^)]*)\)", text)
-        return [label.strip('"') for label in labels], recap
+        items = re.findall(r'^\s*"item": (".*"),?\s*$', text, re.M)
+        return ([label.strip('"') for label in labels], [json.loads(item) for item in items]), recap
 
-    labels, recap = _assert_parity(tmp_path, """
+    (labels, items), recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
   vars:
     stamp: >-
       {{ now().replace(year=2025, month=1, day=1, hour=12, minute=30, second=0, microsecond=0) }}
   tasks:
-    - debug: {msg: default label}
+    - debug: {var: stamp}
       loop: "{{ [stamp] }}"
-    - debug: {msg: explicit label}
-      loop: [other item]
+    - debug: {var: stamp}
+      loop: "{{ [stamp] }}"
       loop_control:
         label: "{{ stamp }}"
 """, use_strategy=use_strategy, summary=summary)
     assert labels == ["2025-01-01 12:30:00", "2025-01-01 12:30:00"]
+    assert items == ["2025-01-01T12:30:00", "2025-01-01T12:30:00"]
     assert recap == ("2", "0", "0", "0", "0", "0", "0")
 
 

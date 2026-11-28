@@ -4917,12 +4917,11 @@ class Runtime:
         json_default = self._debug_json_default() if action == "debug" else str
         if json_default is not str and frame.get("is_item"):
             result = frame["result"]
-            key = "_ansible_item_label" if "_ansible_item_label" in result else "item"
-            label = result.get(key)
+            label = result.get("_ansible_item_label", result.get("item"))
             if isinstance(label, (_dt.date, dict, list, tuple)):
                 # The callback uses the label as text outside the JSON payload.
                 label = json.loads(json.dumps(label, default=str))
-                frame = dict(frame, result={**result, key: label})
+                frame = dict(frame, result=dict(result, _ansible_item_label=label))
         return frame, json_default
 
     def _emit_pretty(self, frame):
