@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import collections
 import base64
+import errno
 import json
 import inspect
 import os
@@ -34,6 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
+from functools import wraps
 from itertools import count
 
 DOCUMENTATION = """
@@ -103,12 +105,12 @@ class _DelegatedMemberError(StrictUndefined):
         self._fail_with_undefined_error()
 
 
-def _wrap_legacy_rescue_value(value):
+def _wrap_legacy_task_value(value, *, native_text_type=None):
     from ansible.utils.unsafe_proxy import wrap_var
 
     def wrap(member):
         # Legacy wrap_var rebuilds ranges from a generator, which range does not accept.
-        if isinstance(member, range):
+        if isinstance(member, range) or (native_text_type is not None and isinstance(member, native_text_type)):
             return member
         if isinstance(member, Mapping):
             return {wrap(key): wrap(item) for key, item in member.items()}
@@ -437,7 +439,7 @@ class StrategyModule(StrategyBase):
     def _compile(self, play, play_vars, gather_task):
         from ansiroll.loader import _conditions, _convert_play
         from ansiroll.embed import ModuleEmbedder, SPECIAL_ACTIONS
-        from ansiroll.compiler import _render_source
+        from ansiroll.compiler import _render_source, _walk_play_nodes
 
         actions = set()
         only_tags = set(context.CLIARGS.get("tags") or [])
@@ -470,6 +472,10 @@ class StrategyModule(StrategyBase):
             from ansiroll.compiler import _mark_unsupported
             _mark_unsupported([play_node], unsupported)
         self._compiled_controller_fallbacks = _controller_fallbacks(play_node)
+        self._missing_literal_unarchive_tasks = {
+            node["runtime_id"] for node in _walk_play_nodes([play_node])
+            if node.get("_missing_literal_unarchive_source")
+        }
         self._deferred_vars_file_keys = (
             set(play_node.get("vars") or {}) if play_node.get("deferred_vars_files") else None
         )
@@ -677,11 +683,12 @@ class StrategyModule(StrategyBase):
                 chan.send({"t": "gather_setup_result", "setup": data})
             elif t == "delegate":
                 delegate_started = time.monotonic()
-                chan.send({"t": "delegate_result",
-                           "result": self._run_delegated(
-                               frame, host, hv, templar, become_pass,
-                               task_map, play_context, included_vars_by_task, resolve_play_var
-                           )})
+                reply = {"t": "delegate_result"}
+                reply["result"] = self._run_delegated(
+                    frame, host, hv, templar, become_pass,
+                    task_map, play_context, included_vars_by_task, resolve_play_var, reply=reply,
+                )
+                chan.send(reply)
                 self._profile("%s delegate +%.3fs %s"
                               % (host.name, time.monotonic() - delegate_started,
                                  frame.get("name") or frame.get("action")))
@@ -716,14 +723,21 @@ class StrategyModule(StrategyBase):
             last_frame = now
         return host_failed
 
-    def _restore_rescue_value(self, packed):
-        from ansiroll.runtime import _restore_rescue_scalars
+    def _restore_rescue_value(self, packed, *, preserve_native_text=False):
+        from ansiroll.runtime import _restore_loop_allitems, _restore_wire_scalars
 
-        value = _restore_rescue_scalars(packed)
+        scalars = packed.get("scalars", ())
+        value = _restore_wire_scalars(packed["value"], scalars, native_text=_controller_native_text)
         if _UnifiedTaskResult is None:
-            value = _wrap_legacy_rescue_value(value)
-        return self._restore_play_fallback(
-            value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()))
+            native_text_type = (_native_jinja_text_type()
+                                if preserve_native_text and any("native_text" in scalar for _, scalar in scalars)
+                                else None)
+            value = _wrap_legacy_task_value(value, native_text_type=native_text_type)
+        value = self._restore_play_fallback(
+            value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()),
+            native_text=_controller_native_text)
+        return _restore_loop_allitems(value, packed, lambda shared: self._restore_rescue_value(
+            shared, preserve_native_text=preserve_native_text))
 
     def _mirror_rescued_failure(self, host, task, result, args=None, name=None):
         # This is variable state for later plays. Display has already received
@@ -734,7 +748,7 @@ class StrategyModule(StrategyBase):
         if args is not None:
             failed_task["args"] = self._restore_rescue_value(args)
         if _UnifiedTaskResult is None:
-            failed_task = _wrap_legacy_rescue_value(failed_task)
+            failed_task = _wrap_legacy_task_value(failed_task)
         facts = {
             "ansible_failed_task": failed_task,
             "ansible_failed_result": self._restore_rescue_value(result),
@@ -743,40 +757,57 @@ class StrategyModule(StrategyBase):
 
     def _mirror_rescue_overrides(self, host_name, writes):
         manager = self._variable_manager
-        previously_private = set(_private_rescue_facts(manager, host_name))
-        # Apply accepted writes in item order. A public item must not stop a
-        # later censored item updating a fact that was private before the loop.
+        # Apply writes in item order. The agent only sends censored writes
+        # when the task succeeds.
         for packed, no_log, cacheable in writes:
-            facts = self._restore_rescue_value(packed)
-            if no_log:
-                accepted = {name: value for name, value in facts.items() if name in previously_private}
-                if accepted:
-                    self._save_rescue_facts(host_name, accepted, accepted.keys())
-            else:
-                if cacheable:
-                    manager.set_host_facts(host_name, dict(facts))
-                self._save_rescue_facts(host_name, facts, ())
+            facts = self._restore_rescue_value(packed, preserve_native_text=True)
+            if cacheable and not no_log:
+                manager.set_host_facts(host_name, dict(facts))
+            self._save_rescue_facts(host_name, facts, facts.keys() if no_log else ())
 
     def _save_rescue_facts(self, host_name, facts, private_names):
         manager = self._variable_manager
+        public = {key: value for key, value in facts.items() if key not in private_names}
+        if public:
+            self._publish_nonpersistent_facts(host_name, public)
+        if private_names:
+            cache = manager._nonpersistent_fact_cache
+            previous = cache.get(host_name, {})
+            if previous.keys() & private_names:
+                cache[host_name] = {key: value for key, value in previous.items() if key not in private_names}
+            private = vars(manager).setdefault("_ansiroll_private_rescue_facts", {})
+            private.setdefault(host_name, {}).update({key: facts[key] for key in private_names})
+            _enable_private_rescue_task_vars(manager)
+
+    def _publish_nonpersistent_facts(self, host_name, facts):
+        manager = self._variable_manager
         manager.set_nonpersistent_facts(host_name, facts)
-        private = vars(manager).setdefault("_ansiroll_private_rescue_facts", {})
-        tracked = private.setdefault(host_name, {})
-        for key in facts:
-            tracked.pop(key, None)
-        stored = manager._nonpersistent_fact_cache[host_name]
-        tracked.update({key: stored[key] for key in private_names})
+        _discard_private_rescue_facts(manager, host_name, facts)
 
     @staticmethod
     def _read_controller_source(path, *, role_task=None):
         """Read a runtime-created controller file for in-memory target transfer."""
-        if not path or (role_task is None and not os.path.isfile(path)):
+        if not path:
             return {"error": "controller source %r is not a regular file" % path}
-        fd = None
         try:
             if role_task is None:
-                source = open(path, "rb")
-                fullpath = os.path.abspath(path)
+                try:
+                    source_path = os.fspath(path)
+                    fullpath = os.path.abspath(source_path)
+                except (TypeError, ValueError):
+                    return {"error": "controller source %r is not a regular file" % path}
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+                # Give a transient write lease time to clear, with at most four short waits.
+                for attempt in range(5):
+                    if not os.path.isfile(source_path):
+                        return {"error": "controller source %r is not a regular file" % path}
+                    try:
+                        fd = os.open(source_path, flags)
+                        break
+                    except OSError as ex:
+                        if ex.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) or attempt == 4:
+                            raise
+                        time.sleep(0.05)
             else:
                 from ansiroll.loader import _open_linked_role_source, _role_source_roots, _visible_below
 
@@ -798,12 +829,14 @@ class StrategyModule(StrategyBase):
                                          or not any(_visible_below(realpath, root) for root in roots.values())):
                         return {"error": "controller role source %r is excluded" % path}
                 fd = _open_linked_role_source(realpath)
-                source = os.fdopen(fd, "rb", closefd=False)
-            with source as fh:
-                st = os.fstat(fh.fileno())
+            try:
+                st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     return {"error": "controller source %r is not a regular file" % path}
-                data = fh.read()
+                with os.fdopen(fd, "rb", closefd=False) as fh:
+                    data = fh.read()
+            finally:
+                os.close(fd)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {
@@ -815,9 +848,6 @@ class StrategyModule(StrategyBase):
             }
         except (OSError, AnsibleError) as ex:
             return {"error": "could not read controller source %r: %s" % (path, ex)}
-        finally:
-            if fd is not None:
-                os.close(fd)
 
     def _profile(self, msg):
         if getattr(self, "_profile_enabled", False):
@@ -841,7 +871,8 @@ class StrategyModule(StrategyBase):
         self._emit_provenance(provenance)
 
     def _run_delegated(self, frame, host, hv, templar, become_pass,
-                       task_map=None, play_context=None, included_vars_by_task=None, resolve_play_var=None):
+                       task_map=None, play_context=None, included_vars_by_task=None, resolve_play_var=None,
+                       *, reply=None):
         """Execute a delegated / controller-coupled task on the correct host and
         return its raw module result (the agent re-emits the framed result)."""
         action = str(frame.get("action") or "").rsplit(".", 1)[-1]
@@ -876,15 +907,43 @@ class StrategyModule(StrategyBase):
                     for key, value in facts.items():
                         self._variable_manager.set_host_variable(target.name, key, value)
             return result
-        if action == "synchronize":
+        missing_archive = (action == "unarchive"
+                           and frame.get("runtime_id") in self._missing_literal_unarchive_tasks)
+        if action == "synchronize" or missing_archive:
             return self._run_native_controller_task(
-                frame, host, hv, task_map or {}, play_context, resolve_play_var)
+                frame, host, hv, task_map or {}, play_context, resolve_play_var,
+                use_original_args=missing_archive,
+                ignore_delegation=missing_archive and self._delegate_on_target, reply=reply)
         to = frame.get("to")
         to = self._t(templar, to) if isinstance(to, str) else to
         local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
+        task_key = frame.get("runtime_id") or frame.get("uuid")
+        source_task = (task_map or {}).get(task_key)
+        if local and frame.get("become_omitted"):
+            from ansiroll.runtime import _boolean
+
+            # A local delegate uses its own connection variables and credentials.
+            become_pass = None
+            target = self._inventory.get_host(to)
+            if target is not None:
+                try:
+                    target_vars = self._variable_manager.get_vars(play=self._cur_play, host=target, task=source_task)
+                    target_vars["inventory_hostname"] = hv.get("inventory_hostname", host.name)
+                    target_templar = self._mk_templar(target_vars)
+                    inventory_become = target_vars.get("ansible_become")
+                    if inventory_become is not None:
+                        if target_templar is not None:
+                            inventory_become = target_templar.template(inventory_become)
+                        frame = dict(frame, become=_boolean(inventory_become, strict=True))
+                    if frame.get("become"):
+                        user = target_vars.get("ansible_become_user")
+                        if user is not None:
+                            user = target_templar.template(user) if target_templar is not None else user
+                            frame = dict(frame, become_user=user)
+                        become_pass = self._resolve_become_password(target_vars, target_templar)
+                except (AnsibleError, TypeError) as ex:
+                    return {"failed": True, "changed": False, "msg": "Failed to resolve ansible_become: %s" % ex}
         if action == "template" and local:
-            task_key = frame.get("runtime_id") or frame.get("uuid")
-            source_task = (task_map or {}).get(task_key)
             return self._run_local_template(frame, become_pass, resolve_play_var, source_task=source_task)
         if frame.get("fallback") or not local:
             reason = ("delegate_to: %s (non-local delegation)" % to if to
@@ -906,7 +965,8 @@ class StrategyModule(StrategyBase):
             rt.diff_mode = previous_diff
             rt.become_user = previous_become_user
 
-    def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None):
+    def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None,
+                                    *, use_original_args=False, ignore_delegation=False, reply=None):
         """Run an action-plugin task with Ansible's official TaskExecutor."""
         task = task_map.get(frame.get("runtime_id"))
         if task is None:
@@ -920,13 +980,22 @@ class StrategyModule(StrategyBase):
             from ansible.utils.unsafe_proxy import wrap_var
 
             from ansiroll.loader import _core_version
+            from ansiroll.runtime import _pack_include_value, _restore_rescue_scalars, _vars_snapshot
 
+            wrap_data = _wrap_legacy_task_value if use_original_args and _core_version() < (2, 19) else wrap_var
             concrete = task.copy()
-            omit_tokens = {"__omit_place_holder__ansiroll", (hv or {}).get("omit")}
-            concrete.args = _drop_omit_values(dict(frame.get("args") or {}), omit_tokens)
-            if _core_version() < (2, 19):
-                # The agent rendered these arguments before JSON removed their tags.
-                concrete.args = wrap_var(concrete.args)
+            original_args = concrete.args if use_original_args else None
+            if ignore_delegation:
+                concrete.delegate_to = None
+                target_vars = self._archive_target_vars
+                concrete.connection = target_vars["ansible_connection"]
+                concrete.remote_user = _first_str(getattr(play_context, "remote_user", None))
+            if not use_original_args:
+                omit_tokens = {"__omit_place_holder__ansiroll", (hv or {}).get("omit")}
+                concrete.args = _drop_omit_values(dict(frame.get("args") or {}), omit_tokens)
+                if _core_version() < (2, 19):
+                    # The agent rendered these arguments before JSON removed their tags.
+                    concrete.args = wrap_var(concrete.args)
             concrete.when = []
             concrete.loop = None
             concrete.loop_with = None
@@ -943,13 +1012,28 @@ class StrategyModule(StrategyBase):
             concrete.changed_when = []
             concrete.failed_when = []
             job_vars = dict(hv or {})
-            job_vars.update(frame.get("vars") or {})
+            agent_vars = frame.get("vars") or {}
+            var_metadata = frame.get("var_metadata") or {}
+            # JSON values from the agent are data. Restore controller-authored
+            # templates for deferred aliases below.
+            if var_metadata:
+                self._restore_archive_vars(agent_vars, var_metadata)
+            job_vars.update(wrap_data(agent_vars) if use_original_args else agent_vars)
+            if use_original_args and "hostvars" in job_vars and frame.get("host_updates"):
+                job_vars["hostvars"] = self._native_archive_hostvars(frame, host, job_vars["hostvars"], wrap_data)
             if deferred := frame.get("deferred_vars"):
-                from ansiroll.loader import _tag_untrusted
+                from ansiroll.loader import _role_params, _role_vars, _tag_untrusted
 
                 # Restore the controller's tagged source for each deferred
                 # alias. Values supplied only by the agent remain data.
                 sources = {"task": task.get_vars(), "play": hv or {}}
+                if use_original_args:
+                    defaults, role_vars = _role_vars(task)
+                    included = self._variable_manager._vars_cache.get(host.name, {})
+                    original = {**defaults, **(hv or {}), **role_vars, **sources["task"],
+                                **included, **_role_params(task), **task.get_include_params(),
+                                **_extra_vars(self._variable_manager)}
+                    sources["original"] = sources["task"] = original
                 play_fallbacks = frame.get("play_var_fallbacks") or {}
                 play_undefined = frame.get("play_var_undefined") or {}
                 lazy_play = set(frame.get("lazy_play_vars") or ()) if resolve_play_var else set()
@@ -960,7 +1044,8 @@ class StrategyModule(StrategyBase):
                         raise AnsibleError("unable to resolve delegated play variable %r" % name)
                     if "error" in resolved:
                         raise AnsibleError("delegated play variable %r: %s" % (name, resolved["error"]))
-                    return self._restore_play_fallback(wrap_var(resolved["value"]), resolved["undefined"],
+                    return self._restore_play_fallback(wrap_data(_restore_rescue_scalars(resolved)),
+                                                       resolved["undefined"],
                                                        resolved.get("errors", ()),
                                                        wrap_var(resolved.get("mapping_keys", ())))
 
@@ -978,7 +1063,9 @@ class StrategyModule(StrategyBase):
                     source_vars = sources.get(scope, {})
                     if name in source_vars:
                         source = source_vars[name]
-                        tagged_source = json.loads(json.dumps(_tag_untrusted(source), default=str))
+                        tagged_source = _tag_untrusted(source)
+                        if name not in var_metadata:
+                            tagged_source = json.loads(json.dumps(tagged_source, default=str))
                         if tagged_source == value:
                             job_vars[name] = source
                             continue
@@ -992,15 +1079,45 @@ class StrategyModule(StrategyBase):
                             job_vars[name] = expression
                             legacy_aliases[name] = _LegacyDelegatedValue(bridge, index)
                     elif scope == "play" and name in play_fallbacks:
-                        job_vars[name] = self._restore_play_fallback(wrap_var(play_fallbacks[name]),
+                        job_vars[name] = self._restore_play_fallback(wrap_data(play_fallbacks[name]),
                                                                     play_undefined.get(name, ()))
                     else:
-                        job_vars[name] = wrap_var(value)
+                        job_vars[name] = wrap_data(value)
                 if bridge.names:
                     job_vars["__ansiroll_delegated_play_vars"] = bridge
                 if legacy_aliases:
                     concrete._post_validate_environment = _legacy_environment_validator(
                         concrete._post_validate_environment, legacy_aliases)
+
+            if ignore_delegation:
+                connection_vars = {name for option, names in C.MAGIC_VARIABLE_MAPPING.items()
+                                   if not option.startswith("become") for name in names}
+                connection_vars.update(name for name in job_vars if name.startswith("ansible_ssh_"))
+                connection_vars.update(("ansible_connection", "ansible_python_interpreter"))
+                task_connection_vars = {name: job_vars[name] for name in connection_vars if name in job_vars}
+                for name in connection_vars:
+                    job_vars.pop(name, None)
+                    if name in target_vars:
+                        job_vars[name] = target_vars[name]
+                job_vars["ansible_connection"] = concrete.connection
+
+                validate = concrete.post_validate
+
+                def validate_archive_task(templar):
+                    # Native task validation needs the original variables to render
+                    # arguments and defaults. Connection setup uses the pinned route.
+                    execution_vars = templar.available_variables
+                    task_vars = {name: value for name, value in execution_vars.items()
+                                 if name not in connection_vars}
+                    task_vars.update(task_connection_vars)
+                    task_vars["vars"] = _vars_snapshot(task_vars)
+                    templar.available_variables = task_vars
+                    try:
+                        return validate(templar)
+                    finally:
+                        templar.available_variables = execution_vars
+
+                concrete.post_validate = validate_archive_task
 
             class _QuietQueue:
                 @staticmethod
@@ -1011,10 +1128,14 @@ class StrategyModule(StrategyBase):
             from ansible.plugins import loader as plugin_loader
             queue = _QuietQueue()
             parameters = inspect.signature(TaskExecutor).parameters
+            if use_original_args:
+                job_vars["vars"] = _vars_snapshot(job_vars)
             if "task" in parameters:
                 delegate_vars = getattr(self._variable_manager, "_get_delegated_vars", None)
                 if getattr(concrete, "delegate_to", None) and delegate_vars is not None:
                     job_vars["ansible_delegated_vars"], _ = delegate_vars(self._cur_play, concrete, job_vars)
+                    if use_original_args:
+                        job_vars["vars"] = _vars_snapshot(job_vars)
                 args = [host, concrete, job_vars, play_context]
                 if "new_stdin" in parameters:
                     args.append(None)
@@ -1035,6 +1156,10 @@ class StrategyModule(StrategyBase):
                 safe_keys = ("ansible_delegated_host", "ansible_host", "ansible_port",
                              "ansible_user", "ansible_connection")
                 result["_ansible_delegated_vars"] = {key: delegated[key] for key in safe_keys if key in delegated}
+            if (use_original_args and reply is not None and task.loop is None
+                    and concrete.args is not original_args):
+                # Rescue needs finalized arguments, which must stay outside the module result.
+                reply["executed_args"] = _pack_include_value(concrete.args, preserve_scalars=True)
             return result
         except Exception as ex:
             return {
@@ -1044,8 +1169,30 @@ class StrategyModule(StrategyBase):
                        % (frame.get("action"), ex),
             }
 
+    def _native_archive_hostvars(self, frame, host, hostvars, wrap_data):
+        # The controller already mirrors module facts and include_vars into
+        # their native caches. Only overlay the agent's set_fact values here.
+        original_manager = hostvars._variable_manager
+        manager = object.__new__(type(original_manager))
+        vars(manager).update(vars(original_manager))
+        manager._nonpersistent_fact_cache = manager._nonpersistent_fact_cache.copy()
+        values = frame["host_updates"]
+        self._restore_archive_vars(values, frame.get("host_metadata") or {})
+        manager._nonpersistent_fact_cache[host.name] = {
+            **manager._nonpersistent_fact_cache.get(host.name, {}), **wrap_data(values),
+        }
+        return type(hostvars)(hostvars._inventory, manager, self._loader)
+
+    def _restore_archive_vars(self, values, metadata):
+        from ansiroll.runtime import _restore_rescue_scalars
+
+        for name, packed in metadata.items():
+            value = _restore_rescue_scalars({"value": values[name], **packed})
+            values[name] = self._restore_play_fallback(
+                value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()))
+
     @staticmethod
-    def _restore_play_fallback(value, undefined, errors=(), mapping_keys=(), *, runtime_marker=None):
+    def _restore_play_fallback(value, undefined, errors=(), mapping_keys=(), *, runtime_marker=None, native_text=None):
         from ansiroll.runtime import _replace_delegated_values, _restore_delegated_mapping_keys
 
         if not undefined and not errors and not mapping_keys:
@@ -1082,18 +1229,26 @@ class StrategyModule(StrategyBase):
         markers = [(path, missing) for path in undefined]
         markers.extend((path, error_marker(message)) for path, message in errors)
         value = _replace_delegated_values(value, markers)
-        return _restore_delegated_mapping_keys(value, mapping_keys)
+        decode = {"native_text": native_text} if native_text is not None else {}
+        if mapping_keys and runtime_marker is None:
+            try:
+                from ansible.template import trust_as_template
+            except ImportError:
+                pass
+            else:
+                return _restore_delegated_mapping_keys(value, mapping_keys, fact_template=trust_as_template, **decode)
+        return _restore_delegated_mapping_keys(value, mapping_keys, **decode)
 
     def _restore_private_result(self, packed, *, wrap_result=False):
         from ansiroll.loader import _core_version
+        from ansiroll.runtime import _restore_loop_allitems, _restore_wire_scalars
 
-        value = packed["value"]
-        if _core_version() < (2, 19):
+        value = _restore_wire_scalars(packed["value"], packed.get("scalars", ()), native_text=_controller_native_text)
+        legacy = _core_version() < (2, 19)
+        if legacy:
             from ansible.utils.unsafe_proxy import wrap_var
 
-            if wrap_result:
-                value = wrap_var(value)
-            else:
+            if not wrap_result:
                 for path in packed.get("unsafe_paths", ()):
                     if not path:
                         value = wrap_var(value)
@@ -1102,8 +1257,12 @@ class StrategyModule(StrategyBase):
                     for key in path[:-1]:
                         container = container[key]
                     container[path[-1]] = wrap_var(container[path[-1]])
-        return self._restore_play_fallback(value, packed["undefined"], packed.get("errors", ()),
-                                           packed.get("mapping_keys", ()))
+        value = self._restore_play_fallback(value, packed["undefined"], packed.get("errors", ()),
+                                            packed.get("mapping_keys", ()), native_text=_controller_native_text)
+        if wrap_result and legacy:
+            value = _wrap_legacy_task_value(value)
+        return _restore_loop_allitems(value, packed, lambda shared: self._restore_private_result(
+            shared, wrap_result=wrap_result))
 
     def _run_local_template(self, frame, become_pass, resolve_play_var=None, *, source_task=None):
         """Resolve and render the controller's template through the in-memory runtime."""
@@ -1145,7 +1304,9 @@ class StrategyModule(StrategyBase):
             }
             job_vars = dict(frame.get("vars") or {})
             template_vars = {}
-            if names := frame.get("lazy_template_vars"):
+            names = frame.get("lazy_template_vars") or ()
+            metadata = frame.get("template_metadata") or {}
+            if names or metadata:
                 from ansiroll.runtime import (
                     _DEFER_LOOKUP_NAMES,
                     _AnsirollUndefined,
@@ -1154,10 +1315,18 @@ class StrategyModule(StrategyBase):
                     _HostVarView,
                     _lazy_container,
                     _mark_unsafe,
+                    _restore_rescue_scalars,
                 )
 
                 def runtime_marker(message, missing=False):
                     return _AnsirollUndefined(hint=message) if missing else _captured(message)
+
+                for name, packed in metadata.items():
+                    value = _restore_rescue_scalars({"value": job_vars[name], **packed})
+                    job_vars[name] = self._restore_play_fallback(
+                        value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()),
+                        runtime_marker=runtime_marker,
+                    )
 
                 def load_template_var(name=None, *, member=None):
                     action_vars = dict(template_vars)
@@ -1172,7 +1341,7 @@ class StrategyModule(StrategyBase):
                     if "error" in resolved:
                         return _captured(resolved["error"])
                     value = self._restore_play_fallback(
-                        _mark_unsafe(resolved["value"]), resolved["undefined"], resolved.get("errors", ()),
+                        _mark_unsafe(_restore_rescue_scalars(resolved)), resolved["undefined"], resolved.get("errors", ()),
                         resolved.get("mapping_keys", ()), runtime_marker=runtime_marker,
                     )
                     if not resolved.get("lazy_members"):
@@ -1329,6 +1498,8 @@ class StrategyModule(StrategyBase):
         return result
 
     def _local_runtime(self, become_pass):
+        if self._local_rt is not None and self._local_rt.become_password != become_pass:
+            self._close_local_runtime()
         if self._local_rt is None:
             from ansiroll.runtime import Runtime
             self._local_rt = Runtime(self._modules, self._ansiballz,
@@ -1371,7 +1542,7 @@ class StrategyModule(StrategyBase):
         loader = self._loader
         load_from_file = loader.load_from_file
         original_override = vars(loader).get("load_from_file")
-        reader = manager.get_vars.__func__.__code__
+        reader = inspect.unwrap(manager.get_vars).__code__
 
         def capture(path, *args, **kwargs):
             caller = sys._getframe(1)
@@ -1490,6 +1661,9 @@ class StrategyModule(StrategyBase):
     def _open_channel(self, host, play_context, hv, templar):
         from ansiroll.runtime import AGENT_BOOTSTRAP
         conn_type = self._resolve_connection(host, play_context, hv, templar)
+        archive_target_vars = None
+        if self._delegate_on_target and self._missing_literal_unarchive_tasks:
+            archive_target_vars = self._archive_target_vars = {**hv, "ansible_connection": conn_type}
         # Pure controller-side actions do not need a target connection. This
         # matches linear's ability to run debug/fail/assert/set_fact against
         # ad-hoc inventory names that have no resolvable SSH endpoint.
@@ -1502,6 +1676,16 @@ class StrategyModule(StrategyBase):
             return _Channel([interp, "-c", AGENT_BOOTSTRAP])
         # ssh: reuse the connection plugin's own argv (keys/args/ControlPersist/sshpass)
         conn = self._connect(host, play_context, hv, templar)
+        if archive_target_vars is not None:
+            # Record the resolved route. Older executors give the SSH aliases
+            # precedence over the canonical variables used to launch the agent.
+            archive_target_vars["ansible_connection"] = play_context.connection
+            archive_target_vars["ansible_host"] = play_context.remote_addr
+            archive_target_vars["ansible_user"] = _first_str(play_context.remote_user)
+            if isinstance(play_context.port, int):
+                archive_target_vars["ansible_port"] = play_context.port
+            for alias in ("ansible_ssh_host", "ansible_ssh_user", "ansible_ssh_port"):
+                archive_target_vars.pop(alias, None)
         remote = "%s -c %s" % (interp, shlex.quote(AGENT_BOOTSTRAP))
         argv = _build_ssh_command(conn, remote)
         argv = [x.decode("utf-8", "surrogateescape") if isinstance(x, bytes) else x for x in argv]
@@ -1517,18 +1701,42 @@ class StrategyModule(StrategyBase):
     def _var_header(self, host, hv, become_pass=None):
         """Inject this host's vars (extra-vars, inventory, group_vars) plus the
         resolved become password into the streamed run (stdin only -- never on disk)."""
+        from ansiroll.loader import _core_version, _tag_untrusted
         from ansiroll.runtime import _pack_include_value
 
         mapping_keys = {"host": [], "extra": [], "overrides": []}
-        blob = _json_blob(hv, mapping_keys["host"])
-        extra_blob = _json_blob(_extra_vars(self._variable_manager), mapping_keys["extra"])
+        scalars = {}
+        native_text_type = (_native_jinja_text_type()
+                            if getattr(C, "DEFAULT_JINJA2_NATIVE", False) and _core_version() < (2, 19)
+                            else None)
+
+        def snapshot(values, scope):
+            return _json_blob(values, mapping_keys[scope],
+                              scalars=scalars.setdefault(scope, []) if native_text_type or scope == "overrides" else None,
+                              native_text_type=native_text_type)
+
+        loop_items = []
+        references = {}
+        identities = {}
+        hv, references["host"] = _compact_startup_loop_items(
+            hv, loop_items, identities, native_text_type=native_text_type)
+        blob = snapshot(hv, "host")
+        extra_blob = snapshot(_extra_vars(self._variable_manager), "extra")
         nonpersistent = getattr(
             self._variable_manager, "_nonpersistent_fact_cache", {}
         ).get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
-        override_blob = _json_blob(
-            {key: value for key, value in nonpersistent.items() if key not in rescue}, mapping_keys["overrides"])
-        rescue_blob = json.dumps(_pack_include_value(rescue, preserve_scalars=True)) if rescue else "null"
+        nonpersistent, references["overrides"] = _compact_startup_loop_items(
+            nonpersistent, loop_items, identities, native_text_type=native_text_type)
+        override_blob = snapshot(nonpersistent, "overrides")
+        rescue, references["rescue"] = _compact_startup_loop_items(
+            rescue, loop_items, identities, private=True, native_text_type=native_text_type)
+        if rescue and _core_version() >= (2, 19):
+            # Modern Core restores native trust tags. Legacy already keeps
+            # explicit runtime key markers when restoring the wire data.
+            rescue = _tag_untrusted(rescue, tag_values=False)
+        rescue_blob = (json.dumps(_pack_include_value(
+            rescue, preserve_scalars=True, native_text_type=native_text_type)) if rescue else "null")
         return (
             "_INJECTED_HOST = %r\n"
             "_INJECTED_VARS = __import__('json').loads(%r)\n"
@@ -1536,8 +1744,11 @@ class StrategyModule(StrategyBase):
             "_INJECTED_HOST_VAR_OVERRIDES = __import__('json').loads(%r)\n"
             "_INJECTED_RESCUE_FACTS = __import__('json').loads(%r)\n"
             "_INJECTED_VAR_MAPPING_KEYS = __import__('json').loads(%r)\n"
+            "_INJECTED_VAR_SCALARS = __import__('json').loads(%r)\n"
+            "_INJECTED_LOOP_ITEMS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
-            % (host.name, blob, extra_blob, override_blob, rescue_blob, json.dumps(mapping_keys), become_pass)
+            % (host.name, blob, extra_blob, override_blob, rescue_blob,
+               json.dumps(mapping_keys), json.dumps(scalars), json.dumps((loop_items, references)), become_pass)
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -1729,12 +1940,12 @@ class StrategyModule(StrategyBase):
                     registered_result = _restore_included_vars(
                         state, included_vars, frame.get("included_vars_references"),
                     )
-                self._variable_manager.set_nonpersistent_facts(
+                self._publish_nonpersistent_facts(
                     host.name, {reg: dict(registered_result) for reg in registers}
                 )
             facts = state.get("ansible_facts")
             if (action == "set_fact" and isinstance(facts, dict)
-                    and ("private_result" in frame or frame.get("is_item"))):
+                    and (frame.get("no_log") or frame.get("is_item"))):
                 # Commit rescue-name writes in item order after the task,
                 # with censored writes allowed only on success.
                 from ansiroll.runtime import _RESCUE_FACT_NAMES
@@ -1760,7 +1971,7 @@ class StrategyModule(StrategyBase):
                         host.name, dict(facts)
                     )
                 if is_set_fact:
-                    self._variable_manager.set_nonpersistent_facts(
+                    self._publish_nonpersistent_facts(
                         host.name, dict(facts)
                     )
 
@@ -1775,7 +1986,7 @@ class StrategyModule(StrategyBase):
                     if other.name == host.name:
                         continue
                     if registers:
-                        self._variable_manager.set_nonpersistent_facts(
+                        self._publish_nonpersistent_facts(
                             other.name,
                             {reg: dict(registered_result) for reg in registers},
                         )
@@ -1785,7 +1996,7 @@ class StrategyModule(StrategyBase):
                                 other.name, dict(facts)
                             )
                         if is_set_fact:
-                            self._variable_manager.set_nonpersistent_facts(
+                            self._publish_nonpersistent_facts(
                                 other.name, dict(facts)
                             )
         except Exception:
@@ -1795,8 +2006,10 @@ class StrategyModule(StrategyBase):
             task = original.copy(exclude_parent=True)
             task._parent = original._parent
             task.no_log = frame["no_log"]
-        tr = self._make_result(host, task, result_data)
         is_item = frame.get("is_item")
+        tr = self._make_result(host, task, result_data, loop=frame.get("loop"),
+                               item=frame.get("item"), item_label=frame.get("item_label", frame.get("item")),
+                               executor_fields=frame.get("executor_fields"))
         ignored = frame.get("ignored")
         if status == "unreachable" and is_item:
             # Ansible emits the task-level unreachable callback for the loop.
@@ -1811,7 +2024,7 @@ class StrategyModule(StrategyBase):
         self._tqm.send_callback(method, tr)
         return False
 
-    def _make_result(self, host, task, result_data):
+    def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None):
         result_data = dict(result_data)
         # 2.19+ callbacks expect a structured error summary. Reconstruct one
         # from the agent's plain result so native-style diagnostics (including
@@ -1871,7 +2084,22 @@ class StrategyModule(StrategyBase):
                 result_data["warnings"] = warnings
         if _UnifiedTaskResult is not None:
             unified = _UnifiedTaskResult.from_action_result_dict(dict(result_data))
+            if loop is not None:
+                for field, value in (executor_fields or {}).items():
+                    setattr(unified, field, value)
+                unified.loop_var = loop["name"]
+                unified.loop_item = item
+                unified.loop_item_label = item_label
+                unified.loop_index_var = loop["index_name"]
+                unified.loop_index = loop["index"] if unified.loop_index_var else None
+                unified.loop_extended = loop["extended"]
             return _ResultClass(host, task, unified)
+        if loop is not None:
+            from ansiroll.runtime import _LoopItem
+
+            result_data.update(_LoopItem(loop["name"], item, loop["index_name"],
+                                         loop["index"], loop["extended"]).variables())
+            result_data["_ansible_item_label"] = item_label
         try:
             return _ResultClass(host, task, dict(result_data), task.dump_attrs())
         except TypeError:
@@ -2283,9 +2511,72 @@ def _extra_vars(variable_manager):
     return {}
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=()):
+def _native_jinja_text_type():
+    try:
+        from ansible.utils.native_jinja import NativeJinjaText
+    except ImportError:  # Ansible 2.10
+        from ansible.template.native_helpers import NativeJinjaText
+    return NativeJinjaText
+
+
+def _controller_native_text(text, unsafe):
+    from ansible.utils.unsafe_proxy import wrap_var
+
+    value = _native_jinja_text_type()(text)
+    return wrap_var(value) if unsafe else value
+
+
+def _compact_startup_loop_items(values, table, identities, *, private=False, native_text_type=None):
+    """Serialize shared extended loop lists once before tagging copies them."""
+    from ansiroll.loader import _core_version, _tag_untrusted
+    from ansiroll.runtime import _pack_delegated_value
+
+    snapshot = dict(values)
+    references = []
+    for name, result in values.items():
+        entries = result.get("results") if isinstance(result, dict) else None
+        if not isinstance(entries, list):
+            continue
+        groups = {}
+        for index, entry in enumerate(entries):
+            metadata = entry.get("ansible_loop") if isinstance(entry, dict) else None
+            items = metadata.get("allitems") if isinstance(metadata, dict) else None
+            if isinstance(items, list):
+                groups.setdefault(id(items), []).append(index)
+        compact = None
+        for identity, indices in groups.items():
+            if len(indices) < 2:
+                continue
+            key = (private, identity)
+            if key not in identities:
+                items = entries[indices[0]]["ansible_loop"]["allitems"]
+                try:
+                    if not private or _core_version() >= (2, 19):
+                        items = _tag_untrusted(items, template_syntax_only=True, tag_values=not private,
+                                               native_text_type=native_text_type)
+                    packed = _pack_delegated_value(items, preserve_scalars=True, native_text_type=native_text_type)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                if not private and (packed["undefined"] or packed.get("errors")):
+                    continue
+                identities[key] = len(table)
+                table.append((private, packed))
+            slot = identities[key]
+            if compact is None:
+                compact = list(entries)
+            for index in indices:
+                metadata = dict(entries[index]["ansible_loop"])
+                del metadata["allitems"]
+                compact[index] = {**entries[index], "ansible_loop": metadata}
+                references.append((name, index, slot))
+        if compact is not None:
+            snapshot[name] = {**result, "results": compact}
+    return snapshot, references
+
+
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, native_text_type=None):
     from ansiroll.loader import _tag_untrusted
-    from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
+    from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types, _pack_delegated_value
 
     # hostvars/vars are live controller objects that stringify uselessly; the
     # agent synthesizes ``vars``. Materialize hostvars without their recursive
@@ -2299,21 +2590,30 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
             values["hostvars"] = snapshot
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
+    wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()
+    if native_text_type is not None:
+        wire_types += (native_text_type,)
     try:
-        tagged = _tag_untrusted(values, template_syntax_only=True)
-        if mapping_keys is None or not _contains_typed_mapping_keys(tagged):
+        tagged = _tag_untrusted(values, template_syntax_only=True, native_text_type=native_text_type)
+        if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
+                and (not wire_types or not _contains_wire_types(tagged, wire_types))):
             return json.dumps(tagged, default=str)
     except Exception:
         pass
     safe = {}
     for k, v in (values or {}).items():
         try:
-            v = _tag_untrusted(v, template_syntax_only=True)
-            if mapping_keys is not None and _contains_typed_mapping_keys(v):
-                packed = _pack_delegated_value(v)
-                if packed["undefined"] or packed.get("errors") or not packed.get("mapping_keys"):
-                    raise ValueError("mapping keys could not be serialized")
-                mapping_keys.extend(([k, *path], keys) for path, keys in packed["mapping_keys"])
+            v = _tag_untrusted(v, template_syntax_only=True, native_text_type=native_text_type)
+            typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
+            typed_values = bool(wire_types) and _contains_wire_types(v, wire_types)
+            if typed_keys or typed_values:
+                packed = _pack_delegated_value(v, preserve_scalars=typed_values, native_text_type=native_text_type)
+                if packed["undefined"] or packed.get("errors"):
+                    raise ValueError("typed values could not be serialized")
+                if mapping_keys is not None:
+                    mapping_keys.extend(([k, *path], keys) for path, keys in packed.get("mapping_keys", ()))
+                if scalars is not None:
+                    scalars.extend(([k, *path], scalar) for path, scalar in packed.get("scalars", ()))
                 v = packed["value"]
             else:
                 json.dumps(v, default=str)
@@ -2326,21 +2626,54 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
 
 
 def _private_rescue_facts(manager, host_name):
+    # A play that uses Core linear directly can replace a name without going
+    # through our write hook. Private state never occupies this public cache.
+    public = getattr(manager, "_nonpersistent_fact_cache", {}).get(host_name, {})
+    if public:
+        _discard_private_rescue_facts(manager, host_name, public)
+    return getattr(manager, "_ansiroll_private_rescue_facts", {}).get(host_name, {})
+
+
+def _discard_private_rescue_facts(manager, host_name, facts):
     private = getattr(manager, "_ansiroll_private_rescue_facts", {})
-    tracked = private.get(host_name, {})
-    if not tracked:
-        return {}
-    current = manager._nonpersistent_fact_cache.get(host_name, {})
-    active = {key: value for key, value in tracked.items() if key in current and current[key] is value}
-    if active:
-        private[host_name] = active
-    else:
-        private.pop(host_name, None)
-    return active
+    tracked = private.get(host_name)
+    if tracked:
+        for key in tracked.keys() & facts.keys():
+            del tracked[key]
+        if not tracked:
+            del private[host_name]
+
+
+def _enable_private_rescue_task_vars(manager):
+    if getattr(manager, "_ansiroll_private_task_vars", False):
+        return
+    get_vars = manager.get_vars
+    controller_pid = os.getpid()
+
+    @wraps(get_vars)
+    def task_vars(play=None, host=None, task=None, include_hostvars=True, *args, **kwargs):
+        resolve = get_vars
+        if (host is not None and task is not None and include_hostvars
+                and not getattr(task, "delegate_to", None) and os.getpid() == controller_pid):
+            private = _private_rescue_facts(manager, host.name)
+            if private:
+                # Apply normal set_fact precedence for this task while keeping
+                # the live inventory's cache public for hostvars and delegation.
+                local = object.__new__(type(manager))
+                vars(local).update(vars(manager))
+                local.get_vars = get_vars
+                local._nonpersistent_fact_cache = manager._nonpersistent_fact_cache.copy()
+                local._nonpersistent_fact_cache[host.name] = {
+                    **manager._nonpersistent_fact_cache.get(host.name, {}), **private,
+                }
+                resolve = get_vars.__func__.__get__(local)
+        return resolve(play, host, task, include_hostvars, *args, **kwargs)
+
+    manager.get_vars = task_vars
+    manager._ansiroll_private_task_vars = True
 
 
 def _hostvars_snapshot(hostvars, *, preserve_keys=False):
-    from ansiroll.loader import _core_version
     from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
 
     if hostvars is None:
@@ -2354,33 +2687,10 @@ def _hostvars_snapshot(hostvars, *, preserve_keys=False):
     except Exception:
         return out
     raw_get = getattr(hostvars, "raw_get", None)
-    manager = getattr(hostvars, "_variable_manager", None)
-    inventory = getattr(hostvars, "_inventory", None)
     for name in names:
         try:
-            host = inventory.get_host(name) if inventory is not None else None
-            private_names = _private_rescue_facts(manager, host.name if host else name)
-            if private_names:
-                from ansible.vars.hostvars import HostVarsVars
-
-                if host is None:
-                    continue
-                # Remove only the private fact layer before precedence is
-                # applied. This also keeps aliases from resolving it.
-                public_manager = object.__new__(type(manager))
-                vars(public_manager).update(vars(manager))
-                cache = manager._nonpersistent_fact_cache.copy()
-                cache[host.name] = {key: value for key, value in cache[host.name].items() if key not in private_names}
-                public_manager._nonpersistent_fact_cache = cache
-                raw = public_manager.get_vars(host=host, include_hostvars=False)
-                raw = {key: value for key, value in raw.items()
-                       if key not in ("vars", "hostvars")}
-                raw["vars"] = dict(raw)
-                host_kw = {"host": name} if _core_version() >= (2, 19) else {}
-                source = HostVarsVars(raw, loader=hostvars._loader, **host_kw)
-            else:
-                raw = raw_get(name) if raw_get is not None and preserve_keys else {}
-                source = hostvars[name]
+            raw = raw_get(name) if raw_get is not None and preserve_keys else {}
+            source = hostvars[name]
             keys = list(source)
         except Exception:
             continue
