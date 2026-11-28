@@ -3123,6 +3123,8 @@ def test_bare_inline_complex_keys_and_bytes_survive_native_strategy_plays(tmp_pa
     - set_fact:
         mapping: >-
           {{ "{1j: 42}" }}
+        ellipsis_mapping: >-
+          {{ "{...: 1}" }}
         payload: >-
           {{ "b'abc'" }}
         marked: "{{ {(42 | string): 'value'} }}"
@@ -3133,6 +3135,8 @@ def test_bare_inline_complex_keys_and_bytes_survive_native_strategy_plays(tmp_pa
         that:
           - mapping.keys() | list | first | type_debug == 'complex'
           - mapping.values() | list | first == 42
+          - ellipsis_mapping.keys() | list | first | type_debug == 'ellipsis'
+          - ellipsis_mapping.values() | list | first == 1
           - payload | type_debug == 'bytes'
           - marked.keys() | list | first | type_debug == 'NativeJinjaText'
 """)
@@ -3173,6 +3177,8 @@ def test_bare_inline_native_values_reach_delegated_template(tmp_path, monkeypatc
         saved: "{{ 42 | string }}"
         payload: >-
           {{ "b'abc'" }}
+        typed_keys: >-
+          {{ "{1: 'int', '1': 'str'}" }}
     - template:
         src: kind.j2
         dest: "{{ playbook_dir }}/kind"
@@ -3185,10 +3191,10 @@ def test_bare_inline_native_values_reach_delegated_template(tmp_path, monkeypatc
       vars:
         alias: "{{ saved }}"
         data_alias: "{{ payload }}"
-""", {"kind.j2": "{{ saved | type_debug }},{{ payload | type_debug }}\n",
+""", {"kind.j2": "{{ saved | type_debug }},{{ payload | type_debug }},{{ typed_keys[1] }},{{ typed_keys['1'] }}\n",
       "alias.j2": "{{ alias | type_debug }},{{ data_alias | type_debug }}\n"})
     _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
-    assert (tmp_path / "kind").read_text().strip() == "NativeJinjaText,bytes"
+    assert (tmp_path / "kind").read_text().strip() == "NativeJinjaText,bytes,int,str"
     assert (tmp_path / "alias").read_text().strip() == "NativeJinjaText,bytes"
 
 

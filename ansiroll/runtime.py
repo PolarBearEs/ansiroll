@@ -5049,13 +5049,15 @@ class Runtime:
                 if isinstance(registered, _RegisteredResult) and (
                         _contains_typed_mapping_keys(registered)
                         or _contains_wire_types(registered, (native_text,) + _WIRE_SCALAR_TYPES)):
-                    frame["typed_register"] = _pack_delegated_value(
-                        registered, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text)
+                    frame["typed_register"] = _pack_include_value(
+                        registered, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
+                        on_unsupported=self.on_warning)
                 facts = result.get("ansible_facts")
                 if (_contains_typed_mapping_keys(facts)
                         or _contains_wire_types(facts, (native_text,) + _WIRE_SCALAR_TYPES)):
-                    frame["typed_facts"] = _pack_delegated_value(
-                        facts, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text)
+                    frame["typed_facts"] = _pack_include_value(
+                        facts, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
+                        on_unsupported=self.on_warning)
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]
@@ -9162,10 +9164,12 @@ def _encode_delegated_key(key):
         return {"range": [key.start, key.stop, key.step]}
     if isinstance(key, complex):
         return {"complex": [key.real, key.imag]}
+    if key is Ellipsis:
+        return {"ellipsis": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
-_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex)
+_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis))
 
 
 def _wire_mapping_key(key, native_text_type):
@@ -9234,13 +9238,16 @@ def _contains_wire_types(value, scalar_types):
     return False
 
 
-def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None):
+def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                        on_unsupported=None):
     try:
         return _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
                                      native_text_type=native_text_type)
     except (TypeError, ValueError):
         # A plugin can return arbitrary hashable objects. Such keys cannot
         # cross the wire, but should not abort callbacks for an include.
+        if on_unsupported is not None:
+            on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
         return {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
 
 
@@ -9258,6 +9265,8 @@ def _decode_delegated_key(key, *, mapping_key=True, native_text=_legacy_native_t
             return range(*key["range"])
         if "complex" in key:
             return complex(*key["complex"])
+        if "ellipsis" in key:
+            return Ellipsis
         if "native_text" in key:
             return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
@@ -9447,8 +9456,9 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
                     metadata[key] = packed
-            elif template_metadata is not None and _contains_wire_types(
-                    value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES):
+            elif template_metadata is not None and (
+                    _contains_typed_mapping_keys(value) or _contains_wire_types(
+                        value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)):
                 packed = _pack_delegated_value(value, preserve_scalars=True, native_text_type=_LegacyNativeText)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed

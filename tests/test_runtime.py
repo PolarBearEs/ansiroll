@@ -20,6 +20,28 @@ from ansiroll.runtime import (
 )
 
 
+def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    frames, warnings = [], []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt.on_warning = warnings.append
+    rt._controller_result_transport = True
+    rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
+    task = {"name": "typed fact", "action": "set_fact", "register": "saved"}
+    facts = {"payload": {object(): "unsupported", "valid": "retained"}}
+    result = {"ansible_facts": facts}
+    rt._store_register(task, result)
+    rt.emit(task, "ok", result)
+
+    frame, = frames
+    assert frame["typed_facts"]["value"] == {"payload": {"valid": "retained"}}
+    assert frame["typed_register"]["value"] == {"ansible_facts": {"payload": {"valid": "retained"}}}
+    assert len(warnings) == 2
+    assert all("unsupported mapping keys" in warning for warning in warnings)
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
