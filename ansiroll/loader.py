@@ -472,7 +472,7 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
 
 
 def _capture_setup_files(play, terms_by_alias):
-    """Resolve literal early setup file lookups using the controller search path."""
+    """Resolve build-known early setup file lookups using the controller search path."""
     from ansible.errors import AnsibleError
     from ansible.plugins import loader as plugin_loader
     from ansible.plugins.lookup import file as builtin_file
@@ -511,7 +511,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup,
+    from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup, _looks_setup_template,
                           _legacy_setup_template_parts,
                           _selector_input_paths, _selector_projection_cycle, _selector_scope, _selector_template_sources,
                           _setup_builtin_lookup)
@@ -567,6 +567,13 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                    if plugin == "file" and legacy_setup:
+                        bindings = analysis[0]
+                        for arg in call.args[1:]:
+                            if isinstance(arg, nodes.Name) and arg.name not in bindings.get(id(arg), {}):
+                                path = key_scope.get(arg.name)
+                                if isinstance(path, str) and not _looks_setup_template(path):
+                                    terms.add(path)
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,
                                                 resolve_aliases=resolve_aliases, analysis=analysis,
                                                 retain_mutable=retain_mutable):

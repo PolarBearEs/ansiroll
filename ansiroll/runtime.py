@@ -2042,6 +2042,10 @@ def _warn_setup_template(ctx, message, *, key=None):
     sys.stderr.write("[WARNING]: %s\n" % message)
 
 
+def _setup_lookup_error_mode(value):
+    return value if isinstance(value, str) and value in ("ignore", "warn") else "strict"
+
+
 def _lookup_values(name, args, kwargs, ctx=None):
     ctx = ctx or {}
     qualified_name = str(name)
@@ -2099,11 +2103,11 @@ def _lookup_values(name, args, kwargs, ctx=None):
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
+            mode = _setup_lookup_error_mode(kwargs.get("errors"))
             for term in map(str, args):
                 if term in failures:
                     message = "lookup plugin %r failed for controller file %r: %s" % (
                         qualified_name, term, failures[term])
-                    mode = kwargs.get("errors", "strict")
                     if mode == "warn":
                         _warn_setup_template(ctx, message, key=(term, failures[term]))
                     elif mode != "ignore":
@@ -2113,7 +2117,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     return None
                 if term not in files:
                     message = "setup requires an uncaptured controller file %r" % term
-                    if _legacy_templating() and kwargs.get("errors", "strict") not in ("ignore", "warn"):
+                    if _legacy_templating() and mode == "strict":
                         raise _EagerSetupLookupError(message)
                     raise ValueError(message)
                 value = files[term]
@@ -2665,7 +2669,9 @@ class _PlayVarScope(dict):
         self.task_containers = {}
         self.active_task_bindings = []
         self.resolved_snapshot = {}
-        if ctx.get(_DEFER_LOOKUP_NAMES) or any(isinstance(value, _DelegatedTemplateValue) for value in ctx.values()):
+        if _LEGACY_SETUP_TEMPLATE in ctx:
+            view = _PlayVarView
+        elif ctx.get(_DEFER_LOOKUP_NAMES) or any(isinstance(value, _DelegatedTemplateValue) for value in ctx.values()):
             view = _DeferredPlayVarView
         else:
             view = _ModernPlayVarView if _core_at_least(2, 19) else _PlayVarView
@@ -2764,7 +2770,7 @@ class _PlayVarView(dict):
         return self._read_variable(key, dict.__getitem__(self, key))
 
     def _read_variable(self, key, value):
-        if key == "vars":
+        if key == "vars" or _LEGACY_SETUP_TEMPLATE in self.scope:
             return value
         if not self._loop_snapshot:
             return self.scope.templater.resolve_variable(key, self.scope[key], self.scope, strict=self.scope.strict)
@@ -4196,6 +4202,16 @@ class _Templater:
     def _keyword_member(self, access, container, key):
         return _keyword_omit_value(access(container, key), self._current_ctx)
 
+    def _setup_vars_lookup_fallback(self, name, kwargs, error, *, wantlist=False):
+        ctx = self._current_ctx
+        mode = _setup_lookup_error_mode(kwargs.get("errors"))
+        if (_LEGACY_SETUP_TEMPLATE not in ctx or str(name).rsplit(".", 1)[-1] != "vars"
+                or mode == "strict"):
+            raise error
+        if mode == "warn":
+            _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
+        return [] if wantlist else None
+
     def _g_lookup(self, name, *a, **k):
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
@@ -4211,8 +4227,8 @@ class _Templater:
             if k.pop("wantlist", False):
                 return vals
             return vals[0] if len(vals) == 1 else ",".join(str(v) for v in vals)
-        except _EagerSetupLookupError:
-            raise
+        except _EagerSetupLookupError as error:
+            return self._setup_vars_lookup_fallback(name, k, error, wantlist=k.get("wantlist", False))
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:
@@ -4227,8 +4243,8 @@ class _Templater:
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
-        except _EagerSetupLookupError:
-            raise
+        except _EagerSetupLookupError as error:
+            return self._setup_vars_lookup_fallback(name, k, error, wantlist=True)
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:
@@ -4385,7 +4401,8 @@ class _Templater:
     def _play_var_scope(self, ctx, strict):
         if isinstance(ctx, _PlayVarScope):
             return ctx
-        if (ctx.get(_DEFER_LOOKUP_NAMES) or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
+        if (_LEGACY_SETUP_TEMPLATE in ctx or ctx.get(_DEFER_LOOKUP_NAMES)
+                or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
                 or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
                        for value in ctx.values())):
             return _PlayVarScope(ctx, self, strict)
