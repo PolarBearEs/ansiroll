@@ -4004,21 +4004,8 @@ def _concat_legacy_setup_native(nodes):
     values = [_fail_on_undef(value) for value in nodes]
     if not values:
         return None
-    if len(values) == 1:
-        text = values[0]
-        if not isinstance(text, str) or isinstance(text, _LegacyNativeText):
-            return text
-    else:
-        text = "".join(map(str, values))
-    try:
-        result = ast.literal_eval(ast.parse(text, mode="eval"))
-    except (TypeError, ValueError, SyntaxError):
-        return text
-    if isinstance(result, str):
-        if _core_at_least(2, 14, 1):
-            quote = text[0]
-            return quote + result + quote
-    return result
+    result = values[0] if len(values) == 1 else _join_legacy_setup_text(values)
+    return _finalize_legacy_native_text(result, "")
 
 
 def _convert_legacy_setup_text(text):
@@ -4037,7 +4024,20 @@ def _concat_legacy_setup_text(nodes):
     values = [_fail_on_undef(value) for value in nodes]
     if len(values) == 1 and isinstance(values[0], _LegacyNativeText):
         return values[0]
-    return "".join(map(str, values))
+    text = _join_legacy_setup_text(values)
+    return _convert_legacy_setup_result(text) if _core_at_least(2, 13) else text
+
+
+def _convert_legacy_setup_result(text):
+    converted = _convert_legacy_setup_text(text)
+    return _mark_unsafe(converted, condition_text=True) if isinstance(text, _UntrustedConditionValue) else converted
+
+
+def _join_legacy_setup_text(values):
+    text = "".join(map(str, values))
+    if any(isinstance(value, _UntrustedConditionValue) for value in values):
+        return _UntrustedConditionValue(text)
+    return text
 
 
 def _native_file_text(value):
@@ -4334,7 +4334,8 @@ class _Templater:
                 return [] if k.get("wantlist", False) else None
             # Lookup output is data and is never templated again.
             return _mark_unsafe(
-                _lookup(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True)
+                _lookup(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True,
+                condition_text=_LEGACY_SETUP_TEMPLATE in self._current_ctx)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4358,7 +4359,8 @@ class _Templater:
             if ctx is None:
                 return []
             return _mark_unsafe(
-                _query(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True)
+                _query(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True,
+                condition_text=_LEGACY_SETUP_TEMPLATE in self._current_ctx)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
@@ -4917,7 +4919,10 @@ class _Templater:
                         filters = _PluginDict("filter", self._plugin_errors["filter"])
                         filters.update(env.filters)
                         for name, fn in _ANSIBLE_FILTERS.items():
-                            filters.setdefault("ansible.builtin." + name, _wrap_filter(fn))
+                            if "." not in name:
+                                builtin = filters.setdefault("ansible.builtin." + name, _wrap_filter(fn))
+                                if _core_at_least(2, 14):
+                                    filters.setdefault("ansible.legacy." + name, builtin)
                         env.filters = _LegacyNativeFilters(filters, setup_string_filters)
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
@@ -4947,8 +4952,8 @@ class _Templater:
                 result = list(result)
             if native_bare:
                 result = _finalize_legacy_native_text(result, text)
-            if legacy_setup and not native_setup and not isinstance(result, _LegacyNativeText):
-                result = _convert_legacy_setup_text(result)
+            if legacy_setup and not native_setup and not _core_at_least(2, 13):
+                result = _convert_legacy_setup_result(result)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
