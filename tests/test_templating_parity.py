@@ -1613,11 +1613,14 @@ def test_delegated_template_preserves_current_host_task_bindings(tmp_path):
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
       delegate_to: localhost
+      when: hostvars[inventory_hostname].alias == 'INVENTORY'
       vars:
         alias: "{{ source | upper }}"
-""", {"sample.j2": "{{ hostvars[inventory_hostname].alias }}\n"})
+        labels: [first, second]
+""", {"sample.j2": "{{ hostvars[inventory_hostname].alias }}\n"
+                   "{{ hostvars[inventory_hostname].labels | join(',') }}\n"})
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1][3] == "0"
-    assert (tmp_path / "rendered.txt").read_text() == "INVENTORY\n"
+    assert (tmp_path / "rendered.txt").read_text() == "INVENTORY\nfirst,second\n"
 
 
 @pytest.mark.parametrize("src", ["sites/app.j2", "sites/{{ site }}.j2"])

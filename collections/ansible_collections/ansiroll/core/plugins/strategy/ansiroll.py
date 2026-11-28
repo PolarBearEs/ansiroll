@@ -1208,8 +1208,35 @@ class StrategyModule(StrategyBase):
 
                 if frame.get("defer_template_names"):
                     job_vars[_DEFER_LOOKUP_NAMES] = True
+                hostvars = job_vars.get("hostvars")
                 for name in names:
                     job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name))
+                if inline_hostvars := frame.get("inline_hostvars"):
+                    host = inline_hostvars["host"]
+                    inline_names = set(inline_hostvars["inline"])
+                    remote_hosts = job_vars["hostvars"]
+                    remote_current = _DelegatedTemplateValue(lambda: remote_hosts.resolve()[host])
+
+                    def inline_value(value):
+                        if not isinstance(value, (dict, list)):
+                            return value
+
+                        def load():
+                            items = ({key: inline_value(member) for key, member in value.items()}
+                                     if isinstance(value, dict) else [inline_value(member) for member in value])
+                            return _lazy_container(items, rt, job_vars, delegated=True)
+
+                        return _DelegatedTemplateValue(load)
+
+                    current = {
+                        _mark_unsafe(key): inline_value(job_vars[key]) if key in inline_names else
+                        _DelegatedTemplateValue(lambda key=key: remote_current.resolve()[key])
+                        for key in inline_hostvars["keys"]
+                    }
+                    hosts = {_mark_unsafe(key): _DelegatedTemplateValue(lambda key=key: remote_hosts.resolve()[key])
+                             for key in hostvars}
+                    hosts[host] = _DelegatedTemplateValue(lambda: _HostVarView(current, rt, job_vars))
+                    job_vars["hostvars"] = _lazy_container(hosts, rt, job_vars, delegated=True)
             return rt._run_file_action("template", task, args, job_vars, become=bool(frame.get("become")),
                                        template_vars=template_vars if names else None)
         finally:

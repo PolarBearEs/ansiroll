@@ -1888,11 +1888,12 @@ def test_delegated_template_sends_literal_collections_inline(task_vars):
         "literal": data,
         "templated": {"labels": ["{{ missing }}"]},
         "typed_keys": {1: "numeric", "1": "string"},
+        "template_keys": {"{{ 'sample' }}": "literal"},
     }, {}, dynamic=not task_vars, defer=task_vars)
     deferred = {}
     sent = _delegate_vars(values, rt.templater, {"omit"}, deferred, inline_literals=True)
     assert sent["literal"] == data
-    assert deferred == dict.fromkeys(("templated", "typed_keys"), "task" if task_vars else "play")
+    assert deferred == dict.fromkeys(("templated", "typed_keys", "template_keys"), "task" if task_vars else "play")
 
 
 def test_delegated_play_fallback_renders_each_member_once():

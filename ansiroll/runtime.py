@@ -3902,10 +3902,14 @@ class _Templater:
         finally:
             self._untrusted_task_interpolation = previous
 
-    def _play_var_scope(self, ctx, strict, *, force=False):
+    def _play_var_scope(self, ctx, strict):
         if isinstance(ctx, _PlayVarScope):
             return ctx
-        if (force or ctx.get(_DEFER_LOOKUP_NAMES) or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
+        hostvars = ctx.get("hostvars")
+        task_host = (dict.get(hostvars, self._runtime.host)
+                     if self._runtime is not None and isinstance(hostvars, dict) else None)
+        if (isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
+                or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
                 or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
                        for value in ctx.values())):
             return _PlayVarScope(ctx, self, strict)
@@ -9095,7 +9099,7 @@ def _is_inline_template_data(value):
                 continue
             seen.add(id(member))
             if kind is dict:
-                if any(type(key) is not str for key in member):
+                if any(type(key) is not str or _looks_templated(key) for key in member):
                     return False
                 if len(member) == 1 and ("__ansiroll_unsafe__" in member or "__ansiroll_vault__" in member):
                     return False
@@ -9272,8 +9276,7 @@ def agent_main():
                 resolve_keys = {"omit"}
             deferred = {} if resolve_keys is not None else None
             lazy_play = set() if action == "synchronize" else None
-            scope = (templater._play_var_scope(ctx, strict=False, force=modern_template)
-                     if templater is not None else ctx)
+            scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
             frame = {
                 "t": "delegate", "uuid": task.get("uuid"),
                 "runtime_id": task.get("runtime_id"),
@@ -9306,8 +9309,20 @@ def agent_main():
                     requested_names.difference_update(
                         name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
                     )
-                if isinstance(ctx.get("hostvars", {}).get(rt.host), _TaskHostVars):
+                current = ctx.get("hostvars", {}).get(rt.host)
+                if isinstance(current, _TaskHostVars):
                     requested_names.add("hostvars")
+                    if modern_template and "hostvars" in frame["vars"]:
+                        inline = [name for name, binding in current.task_bindings.items()
+                                  if ctx.get(name) is binding and name not in deferred
+                                  and isinstance(frame["vars"].get(name), (dict, list))]
+                        if inline:
+                            frame["inline_hostvars"] = {
+                                "host": rt.host,
+                                "keys": [key for key in current.key_order
+                                         if key in current or key in current.task_bindings],
+                                "inline": inline,
+                            }
                 frame["lazy_template_vars"] = sorted(requested_names)
                 # Existing block aliases can perform lookups when Jinja binds names.
                 frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES) or (
@@ -9325,7 +9340,7 @@ def agent_main():
                         for key in ("template_mtime", "template_run_date"):
                             if template_vars.get(key) is not None:
                                 template_vars[key] = _decode_iso_datetime(template_vars[key])
-                        scope = templater._play_var_scope({**ctx, **template_vars}, strict=False, force=modern_template)
+                        scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                     fallback = _resolve_delegated_play_var(name, scope, templater, members=members)
                 elif members is not None and type(member) is int and 0 <= member < len(members):
                     fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
