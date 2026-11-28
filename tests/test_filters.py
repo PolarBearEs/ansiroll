@@ -102,10 +102,10 @@ def test_to_datetime_parses_iso_offsets(t, offset, hours):
     assert result.utcoffset() == timedelta(hours=hours)
 
 
-@pytest.mark.parametrize("offset,compact", [("+02:00", "+0200"), ("Z", "+0000")])
+@pytest.mark.parametrize("offset,compact", [("+02:00", "+0200"), ("+02:00:00", "+0200"), ("Z", "+0000")])
 def test_to_datetime_retries_compact_offsets_on_legacy_python(monkeypatch, offset, compact):
     def compact_strptime(value, pattern):
-        if not value.startswith(compact):
+        if not value.endswith(" " + compact):
             raise ValueError("legacy parser requires a compact numeric offset")
         return datetime.strptime(value, pattern)
 
@@ -115,6 +115,12 @@ def test_to_datetime_retries_compact_offsets_on_legacy_python(monkeypatch, offse
     assert runtime._f_to_datetime(offset + " 2024-02-29T01:02:03", pattern) == datetime.strptime(
         compact + " 2024-02-29T01:02:03", pattern,
     )
+
+
+def test_to_datetime_does_not_rewrite_offset_shaped_literals(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("2024-02-29 +02:00 +0900", "%Y-%m-%d +0200 %z")
 
 
 @pytest.mark.parametrize("expr,ctx,expected", [

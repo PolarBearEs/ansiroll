@@ -1103,17 +1103,20 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value):
-    """Raise the captured error of any Undefined nested in a value."""
+def _fail_on_undef(value, *, allow_missing=False):
+    """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k)
-            _fail_on_undef(v)
+            _fail_on_undef(k, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif isinstance(value, (list, tuple, _HostVarEntries)):
         for v in value:
-            _fail_on_undef(v)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif _is_undef(value):
-        value._fail_with_undefined_error()
+        if allow_missing:
+            _raise_captured_template_error(value)
+        else:
+            value._fail_with_undefined_error()
     return value
 
 
@@ -1393,25 +1396,39 @@ def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
         return _dt.datetime.strptime(string, format)
     except ValueError:
         # Python < 3.7 recognizes only a compact numeric offset for %z.
-        if sys.version_info < (3, 7) and re.search(r"(?:^|[^%])(?:%%)*%z", format):
-            for match in re.finditer(r"Z|[+-][0-9]{2}:[0-9]{2}", string):
-                token = match.group()
-                compact = "+0000" if token == "Z" else token.replace(":", "")
-                candidate = string[:match.start()] + compact + string[match.end():]
-                try:
-                    return _dt.datetime.strptime(candidate, format)
-                except ValueError:
-                    continue
+        if sys.version_info < (3, 7):
+            result = _strptime_with_legacy_offset(string, format)
+            if result is not None:
+                return result
         raise
 
 
-def _initialize_time_locale():
+def _strptime_with_legacy_offset(string, format):
+    directive = re.search(r"(?<!%)(?:%%)*%z", format)
+    if directive is None:
+        return None
+    start = directive.end() - 2
+    offsets = r"Z|[+-][0-9]{2}:[0-9]{2}(?::00(?:\.0{1,6})?)?|[+-][0-9]{4}00(?:\.0{1,6})?"
+    for match in re.finditer(offsets, string):
+        token = match.group()
+        compact = "+0000" if token == "Z" else token.replace(":", "")[:5]
+        # Match the original spelling at the %z field, then parse a compact
+        # copy of that offset. All other fields and literals stay in place.
+        pattern = format[:start] + token + format[directive.end():] + " %z"
+        try:
+            return _dt.datetime.strptime(string + " " + compact, pattern)
+        except ValueError:
+            continue
+    return None
+
+
+def _initialize_time_locale(name=""):
     if not _core_at_least(2, 14):
         return
     import locale
 
     try:
-        locale.setlocale(locale.LC_TIME, "")
+        locale.setlocale(locale.LC_TIME, name)
     except locale.Error:
         # The target may not have the locale installed.
         pass
@@ -3102,12 +3119,12 @@ def _concretize(value):
     return value
 
 
-def _contains_datetime(value):
+def _contains_datetime_value(value):
     pending = [value]
     seen = set()
     while pending:
         item = pending.pop()
-        if isinstance(item, _dt.datetime):
+        if isinstance(item, (_dt.date, _dt.time, _dt.timedelta)):
             return True
         if type(item) in (dict, list, tuple) and id(item) not in seen:
             seen.add(id(item))
@@ -3440,11 +3457,17 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
     def __contains__(self, item):
         self._fail_with_undefined_error()
 
+    def __repr__(self):
+        if _core_at_least(2, 10) and not _core_at_least(2, 13):
+            return "AnsibleUndefined"
+        return jinja2.Undefined.__repr__(self)
+
 
 class _StrictAnsirollUndefined(jinja2.StrictUndefined):
     # Keep nested default filters working while rejecting undefined output.
     __getattr__ = _AnsirollUndefined.__getattr__
     __getitem__ = _AnsirollUndefined.__getitem__
+    __repr__ = _AnsirollUndefined.__repr__
 
     def __init__(self, hint=None, obj=jinja2.utils.missing, name=None,
                  exc=jinja2.exceptions.UndefinedError):
@@ -4279,8 +4302,8 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
-            if _legacy_non_native(ctx) and _contains_datetime(result):
-                result = str(result)
+            if _legacy_non_native(ctx) and _contains_datetime_value(result):
+                result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -9159,8 +9182,8 @@ def agent_main():
     Reads PLAYS / MODULES / ANSIBALLZ_CODE / _INJECTED_* from the module globals
     (baked into the shipped source), runs the play streaming results, and services
     delegated tasks by asking the controller."""
-    _initialize_time_locale()
     g = globals()
+    _initialize_time_locale(g.get("_INJECTED_TIME_LOCALE", ""))
     plays = g["PLAYS"]
     modules = g["MODULES"]
     ansiballz = g["ANSIBALLZ_CODE"]
