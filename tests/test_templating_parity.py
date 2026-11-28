@@ -3908,6 +3908,24 @@ def test_set_fact_renders_comments_in_trusted_names_before_validation(tmp_path):
     assert recap == ("7", "0", "0", "0", "0", "0", "4")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy result-level unsafe wrapping")
+def test_legacy_set_fact_does_not_render_keys_from_unsafe_args(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    fact_args:
+      '{# name #}status': !unsafe fixture
+  tasks:
+    - set_fact: {}
+      args: '{{ fact_args }}'
+      ignore_errors: true
+    - debug: {msg: '{{ "present" if status is defined else "absent" }}'}
+""")
+    assert messages == ["absent"]
+    assert recap[-1] == "1"
+
+
 @pytest.mark.parametrize("use_strategy", [False, True])
 def test_set_fact_templates_trusted_names_from_args(tmp_path, use_strategy):
     unsafe_task = """

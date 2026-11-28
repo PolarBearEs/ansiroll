@@ -7215,6 +7215,12 @@ class Runtime:
                 value = finalize(params[key])
                 if value is not _OMIT:
                     args[key] = value
+        if not modern and any(isinstance(key, _FactKeyTemplate) and "{#" in key for key in args):
+            # Legacy Templar marks the result of expanding a mapping unsafe
+            # when evaluating it observes unsafe data.
+            if _condition_contains_string(args, _NO_TEMPLATE):
+                args = {str(key) if isinstance(key, _FactKeyTemplate) and "{#" in key else key: value
+                        for key, value in args.items()}
         for key, value in raw.items():
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)

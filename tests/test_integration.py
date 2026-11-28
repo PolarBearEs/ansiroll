@@ -8706,10 +8706,12 @@ def test_comment_in_set_fact_key_prevents_conflicting_freeze(tmp_path):
   gather_facts: false
   vars:
     status: before
+    unrelated: constant
   tasks:
     - set_fact:
         '{# name #}status': after
 """)
+    compile_playbook(str(playbook), freeze_vars=["unrelated"])
     with pytest.raises(ValueError, match="cannot freeze 'status'"):
         compile_playbook(str(playbook), freeze_vars=["status"])
 

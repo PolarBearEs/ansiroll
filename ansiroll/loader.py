@@ -1840,6 +1840,28 @@ def _is_templated_fact_key(key):
     return _is_templated(key) or (isinstance(key, str) and "{#" in key)
 
 
+def _fact_write_name(key):
+    if not _is_templated_fact_key(key):
+        return key
+    from .runtime import _FactKeyTemplate
+
+    if not isinstance(key, _FactKeyTemplate) and not isinstance(_tag_untrusted(key), str):
+        return key
+    if _is_templated(key) or key.startswith("#jinja2:") or key.endswith("\n"):
+        return None
+    from jinja2 import Environment, TemplateSyntaxError
+
+    try:
+        tokens = list(Environment(trim_blocks=True).lex(key))
+    except TemplateSyntaxError:
+        return None
+    if all(kind in ("data", "comment_begin", "comment", "comment_end") for _, kind, _ in tokens):
+        name = "".join(value for _, kind, value in tokens if kind == "data")
+        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+            return name
+    return None
+
+
 def _loop_binding_names(loop_var, index_var, extended):
     names = {loop_var or "item", "ansible_loop_var"}
     if index_var:
@@ -1869,7 +1891,7 @@ def _runtime_write_names(action, args, register, *, raw_params_is_fact=False):
     names = set(register if isinstance(register, dict) else [register]) if register else set()
     action = str(action or "").rsplit(".", 1)[-1]
     if action == "set_fact":
-        names.update(None if _is_templated_fact_key(key) else key
+        names.update(_fact_write_name(key)
                      for key in args if key not in ("cacheable", "_variable_params"))
         if "_variable_params" in args or (
                 not raw_params_is_fact and set(args) == {"_raw_params"} and _is_templated(args["_raw_params"])):
