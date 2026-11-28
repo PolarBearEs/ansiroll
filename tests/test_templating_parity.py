@@ -109,6 +109,21 @@ def test_to_datetime_filter_supports_formats_and_arithmetic(tmp_path, use_strate
     assert messages == ["seconds=123.0", "year=2024"]
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="Core 2.19+ propagates undefined filter arguments")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_propagates_undefined_arguments(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ missing_stamp | to_datetime | default('missing input') }}"
+    - debug:
+        msg: "{{ '2024-02-29 01:02:03' | ansible.builtin.to_datetime(format=missing_format) | default('missing format') }}"
+""", use_strategy=use_strategy)
+    assert messages == ["missing input", "missing format"]
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("custom_path", [True, False], ids=["custom", "omit"])
 def test_implicit_setup_respects_gather_subset_and_fact_path(tmp_path, monkeypatch, use_strategy, custom_path):

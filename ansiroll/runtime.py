@@ -1387,6 +1387,8 @@ def _f_to_uuid(v, namespace="361E6D51-FAEC-444A-9079-341386DA8E2E"):
 
 
 def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
+    if (_is_undef(string) or _is_undef(format)) and _core_at_least(2, 19):
+        return string if _is_undef(string) else format
     return _dt.datetime.strptime(string, format)
 
 
