@@ -3162,7 +3162,7 @@ def _finalize_legacy_native_text(value, source):
     if not isinstance(value, _LegacyNativeText):
         try:
             parsed = ast.literal_eval(ast.parse(value, mode="eval"))
-        except (ValueError, SyntaxError, MemoryError):
+        except (TypeError, ValueError, SyntaxError, MemoryError):
             pass
         else:
             if not isinstance(parsed, str):
@@ -4185,7 +4185,7 @@ class _Templater:
         return evaluate
 
     def _conditional_list(self, text, env, ctx, strict):
-        key = (text, strict)
+        key = (text, env, strict)
         if key not in self._condition_list_cache:
             nodes = jinja2.nodes
             parsed = env.parse(text)
@@ -4345,20 +4345,16 @@ class _Templater:
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
         if expr is not None:
-            legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
-            if legacy_bare and text != stripped:
-                tokens = list(env.lex(text))
-                # Core's lexer drops one final newline before concatenation.
-                if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
-                    tokens.pop()
-                legacy_bare = all(kind != "data" for _, kind, _ in tokens)
-            config = ctx.get("__ansiroll_controller_config") or {}
-            native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
             try:
-                if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
-                    sequence = self._conditional_list(text.strip(), env, ctx, strict)
-                    if sequence is not _NO_CONDITIONAL_LIST:
-                        return sequence
+                legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
+                if legacy_bare and text != stripped:
+                    tokens = list(env.lex(text))
+                    # Core's lexer drops one final newline before concatenation.
+                    if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
+                        tokens.pop()
+                    legacy_bare = all(kind != "data" for _, kind, _ in tokens)
+                config = ctx.get("__ansiroll_controller_config") or {}
+                native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
                 if native_bare:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
@@ -4367,6 +4363,10 @@ class _Templater:
                         native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
                         self._legacy_native_expression_environments[key] = native_env
                     env = self._legacy_native_expression_environments[key]
+                if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
+                    sequence = self._conditional_list(text.strip(), env, ctx, strict)
+                    if sequence is not _NO_CONDITIONAL_LIST:
+                        return sequence
                 expr_key = (expr, env, *template_options)
                 compiled = self._expr_cache.get(expr_key)
                 if compiled is None:
@@ -4949,6 +4949,10 @@ class Runtime:
         # rescued/ignored/loop semantics match Ansible.
         emitted_result = result
         include_register = None
+        controller_transport = getattr(self, "_controller_result_transport", False)
+        native_text = (_LegacyNativeText if _legacy_templating()
+                       and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                       else None)
         private_result = None
         include = node.get("type") == "include"
         send_register = self.on_result and include and node.get("register") and not is_item
@@ -4964,23 +4968,23 @@ class Runtime:
                 emitted_result["_ansible_item_label"] = item
             if send_register:
                 include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
-            if getattr(self, "_controller_result_transport", False) and not include:
+            if controller_transport and not include:
                 if node.get("register") and not is_item:
                     private_result = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
                 elif isinstance(result.get("ansible_facts"), dict):
                     state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
                     private_result = _pack_include_value(state, preserve_unsafe=True, native_text_type=_LegacyNativeText)
-        elif include and _contains_typed_mapping_keys((result, item)):
-            # Leave presentation JSON-safe and keep the original keys for register.
-            packed = _pack_include_value(result, preserve_unsafe=bool(send_register),
-                                         native_text_type=_LegacyNativeText if send_register else None)
+        elif (include or controller_transport and native_text is not None) and _contains_typed_mapping_keys((result, item)):
+            # Leave presentation JSON-safe. State that needs the original keys is sent separately.
+            packed = _pack_include_value(
+                result, preserve_unsafe=bool(send_register),
+                native_text_type=_LegacyNativeText if send_register else None)
             emitted_result = packed["value"]
             item = _pack_include_value(item)["value"] if item is not None else None
             if send_register:
                 include_register = packed
-        if (send_register and include_register is None
-                and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
-                and _legacy_templating() and _contains_legacy_native_text(result)):
+        if (send_register and include_register is None and native_text is not None
+                and _contains_legacy_native_text(result)):
             include_register = _pack_include_value(result, preserve_unsafe=True, native_text_type=_LegacyNativeText)
         if name is None:
             started_node, started_name = self._started_task_name
@@ -5012,19 +5016,20 @@ class Runtime:
                 frame["include_register"] = include_register
             if private_result is not None:
                 frame["private_result"] = private_result
-            elif (not no_log and not include and getattr(self, "_controller_result_transport", False)
-                  and (node.get("register") and not is_item or "ansible_facts" in result)
-                  and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
-                  and _legacy_templating()):
+            elif (not no_log and not include and controller_transport and native_text is not None
+                  and (node.get("register") and not is_item or "ansible_facts" in result)):
                 # Read the stored register to avoid resolving a rendered
                 # container again just to recover its text markers.
                 registered = self.vars.get(node.get("register")) if not is_item else None
-                if isinstance(registered, _RegisteredResult) and _contains_legacy_native_text(registered):
+                if isinstance(registered, _RegisteredResult) and (
+                        _contains_typed_mapping_keys(registered)
+                        or _contains_legacy_native_text(registered)):
                     frame["typed_register"] = _pack_include_value(
-                        registered, preserve_unsafe=True, native_text_type=_LegacyNativeText)
+                        registered, preserve_unsafe=True, native_text_type=native_text)
                 facts = result.get("ansible_facts")
-                if _contains_legacy_native_text(facts):
-                    frame["typed_facts"] = _pack_include_value(facts, preserve_unsafe=True, native_text_type=_LegacyNativeText)
+                if _contains_typed_mapping_keys(facts) or _contains_legacy_native_text(facts):
+                    frame["typed_facts"] = _pack_include_value(
+                        facts, preserve_unsafe=True, native_text_type=native_text)
             if (not is_item and (not no_log or private_result is not None) and node.get("register")
                     and node.get("action", "").rsplit(".", 1)[-1] == "include_vars"):
                 entries = result["results"] if "results" in result else [result]

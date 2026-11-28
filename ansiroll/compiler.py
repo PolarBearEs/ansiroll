@@ -358,6 +358,11 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
             if not known:
                 reason = "unresolved"
                 break
+            try:
+                json.dumps(_encode_rendered(value))
+            except (TypeError, ValueError):
+                reason = "unsupported type"
+                break
             values.append(value)
             origins.append(origin)
         if reason is None and any(v != values[0] for v in values[1:]):
@@ -380,6 +385,9 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                 if reason == "unresolved":
                     raise ValueError(
                         "ansiroll: explicitly frozen variable %r is unresolved" % name)
+                if reason == "unsupported type":
+                    raise ValueError(
+                        "ansiroll: cannot freeze %r because its rendered type cannot be embedded" % name)
                 if not any(name in (p.get("vars") or {}) for p in plays):
                     raise ValueError(
                         "ansiroll: explicitly frozen variable %r is undefined" % name)
@@ -391,6 +399,7 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                 "unresolved": "value is not resolvable at compile time",
                 "conflicting": "plays define different values",
                 "shadowed dependency": "depends on a runtime variable",
+                "unsupported type": "rendered type cannot be embedded",
             }[reason]
             continue
         frozen[name] = values[0]
@@ -404,6 +413,7 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
 def _condition_value(condition, variables, templater):
     """Return True/False, or None when a conditional is not statically known."""
     import jinja2
+    from .runtime import _legacy_templating
 
     trusted = (isinstance(condition, dict)
                and set(condition) == {"__ansiroll_trusted_condition__"})
@@ -446,7 +456,8 @@ def _condition_value(condition, variables, templater):
         # never evaluates due to boolean short-circuiting from one consumed by
         # the expression (including via ``default`` or ``is defined``).  Only
         # the former is safe to simplify under our conservative contract.
-        if trusted:
+        config = variables.get("__ansiroll_controller_config") or {}
+        if trusted or (_legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True):
             return None
         try:
             class TrackingUndefined(jinja2.StrictUndefined):
@@ -703,12 +714,13 @@ def _tree_shake_plays(plays, variables, stats):
     from .runtime import _Templater
 
     templater = _Templater()
-    cache = {}
     for play in plays:
+        cache = {}
+        context = {**variables, "__ansiroll_controller_config": play.get("controller_config") or {}}
         for section in ("tasks", "handlers"):
             nodes = play.get(section)
             play[section] = _tree_shake_nodes(
-                nodes, variables, templater, stats, cache, _recursive_include_loops(nodes),
+                nodes, context, templater, stats, cache, _recursive_include_loops(nodes),
                 handlers=section == "handlers",
             )
 
@@ -734,27 +746,29 @@ def _specialize_accelerators(plays, variables):
     def is_runtime_input(name):
         return name not in variables
 
-    for node in _walk_play_nodes(plays):
-        if node.get("accelerator") != "dynamic":
-            continue
-        args = node.get("args") or {}
-        # An unresolved alias can render to a valid default at build time
-        # even though the runtime arguments need the official module.
-        if _depends_on_vars(args, variables, is_runtime_input):
-            continue
-        try:
-            resolved = runtime.template(args, dict(variables))
-        except Exception:
-            continue
-        if (
-                not _contains_undefined(resolved)
-                and can_accelerate(
-                    str(node.get("action") or "").split(".")[-1],
-                    resolved,
-                    check_mode=False,
-                )):
-            node["accelerator"] = "always"
-            count += 1
+    for play in plays:
+        context = {**variables, "__ansiroll_controller_config": play.get("controller_config") or {}}
+        for node in _walk_play_nodes([play]):
+            if node.get("accelerator") != "dynamic":
+                continue
+            args = node.get("args") or {}
+            # An unresolved alias can render to a valid default at build time
+            # even though the runtime arguments need the official module.
+            if _depends_on_vars(args, variables, is_runtime_input):
+                continue
+            try:
+                resolved = runtime.template(args, context)
+            except Exception:
+                continue
+            if (
+                    not _contains_undefined(resolved)
+                    and can_accelerate(
+                        str(node.get("action") or "").split(".")[-1],
+                        resolved,
+                        check_mode=False,
+                    )):
+                node["accelerator"] = "always"
+                count += 1
     return count
 
 

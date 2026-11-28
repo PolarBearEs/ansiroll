@@ -3002,6 +3002,93 @@ def test_bare_inline_configured_string_filter(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_keeps_lexer_failures_lazy_and_preserves_literal_braces(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: skipped}
+      vars:
+        unused: "{{ 7@8 }} "
+      when: false
+    - debug:
+        msg: "{{ '{{ 42 }}' }}"
+""")
+    assert _ansiroll(path, tmp_path) == (["{{ 42 }}"], ("1", "0", "0", "0", "1", "0", "0"))
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_assertion_uses_configured_string_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIBLE_STRING_TYPE_FILTERS", "int")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: "{{ [42 | int == '42'] }}"
+""")
+    assert _ansiroll(path, tmp_path)[1] == _ansible(path, tmp_path)[1] == ("1", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_compiler_uses_each_plays_native_config():
+    from ansiroll.compiler import _specialize_accelerators, _tree_shake_plays
+
+    plays = [
+        {
+            "controller_config": {"DEFAULT_JINJA2_NATIVE": native},
+            "tasks": [
+                {"when": ["numeric == '42'"]},
+                {"action": "ansible.builtin.stat", "accelerator": "dynamic", "args": {"path": "{{ numeric }}"}},
+            ],
+        }
+        for native in (False, True)
+    ]
+    fixed = {"numeric": "{{ '42' }}"}
+    _tree_shake_plays(plays, fixed, {"removed_nodes": 0, "simplified_conditions": 0})
+    assert [len(play["tasks"]) for play in plays] == [2, 1]
+    assert _specialize_accelerators(plays, fixed) == 1
+    assert [play["tasks"][-1]["accelerator"] for play in plays] == ["always", "dynamic"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_freeze_declines_unserializable_literals(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, '''
+- hosts: localhost
+  gather_facts: false
+  vars:
+    payload: >-
+      {{ "b'abc'" }}
+  tasks:
+    - debug: {msg: "{{ payload | type_debug }}"}
+''')
+    with pytest.raises(ValueError, match="rendered type cannot be embedded"):
+        compile_playbook(str(path), freeze_vars=["payload"])
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
+def test_bare_inline_typed_fact_keys_cross_strategy_plays(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        saved: >-
+          {{ "{(1, 2): 'value'}" }}
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: saved[(1, 2)] == 'value'
+""")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == ("2", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
 def test_bare_inline_frozen_string_filter(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     path = _write(tmp_path, """
