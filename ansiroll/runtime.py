@@ -9030,6 +9030,16 @@ def _restore_rescue_scalars(packed):
                           for path, scalar in packed.get("scalars", ())))
 
 
+def _restore_agent_rescue_value(packed):
+    restored = _restore_rescue_scalars(packed)
+    missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
+    replacements = [(path, missing) for path in packed.get("undefined", ())]
+    replacements.extend((path, _captured(message)) for path, message in packed.get("errors", ()))
+    restored = _replace_delegated_values(restored, replacements)
+    _restore_delegated_mapping_keys(restored, packed.get("mapping_keys", ()))
+    return _mark_unsafe(restored)
+
+
 def _restore_delegated_mapping_keys(value, mapping_keys):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
@@ -9154,13 +9164,7 @@ def agent_main():
     host_vars.update(injected_vars)
     rescue = g.get("_INJECTED_RESCUE_FACTS")
     if rescue:
-        restored = _restore_rescue_scalars(rescue)
-        missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
-        replacements = [(path, missing) for path in rescue.get("undefined", ())]
-        replacements.extend((path, _captured(message)) for path, message in rescue.get("errors", ()))
-        restored = _replace_delegated_values(restored, replacements)
-        _restore_delegated_mapping_keys(restored, rescue.get("mapping_keys", ()))
-        host_var_overrides.update(_mark_unsafe(restored))
+        host_var_overrides.update(_restore_agent_rescue_value(rescue))
     extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
@@ -9238,6 +9242,8 @@ def agent_main():
         # Synchronize also reads connection and executable vars directly.
         action = (task.get("action") or "").rsplit(".", 1)[-1]
         missing_archive = bool(task.get("_missing_literal_unarchive_source"))
+        if missing_archive:
+            rt._executed_task_args = None
         native_action = action == "synchronize" or missing_archive
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
@@ -9317,6 +9323,8 @@ def agent_main():
         if not reply or reply.get("t") != "delegate_result":
             return {"failed": True, "changed": False,
                     "msg": "ansiroll: controller did not return a delegate result"}
+        if missing_archive and reply.get("executed_args") is not None:
+            rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
         return reply.get("result", {})
 
     rt.unarchive_fallback_fn = _delegate

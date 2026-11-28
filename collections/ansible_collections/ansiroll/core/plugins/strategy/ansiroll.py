@@ -682,11 +682,12 @@ class StrategyModule(StrategyBase):
                 chan.send({"t": "gather_setup_result", "setup": data})
             elif t == "delegate":
                 delegate_started = time.monotonic()
-                chan.send({"t": "delegate_result",
-                           "result": self._run_delegated(
-                               frame, host, hv, templar, become_pass,
-                               task_map, play_context, included_vars_by_task, resolve_play_var
-                           )})
+                reply = {"t": "delegate_result"}
+                reply["result"] = self._run_delegated(
+                    frame, host, hv, templar, become_pass,
+                    task_map, play_context, included_vars_by_task, resolve_play_var, reply=reply,
+                )
+                chan.send(reply)
                 self._profile("%s delegate +%.3fs %s"
                               % (host.name, time.monotonic() - delegate_started,
                                  frame.get("name") or frame.get("action")))
@@ -859,7 +860,8 @@ class StrategyModule(StrategyBase):
         self._emit_provenance(provenance)
 
     def _run_delegated(self, frame, host, hv, templar, become_pass,
-                       task_map=None, play_context=None, included_vars_by_task=None, resolve_play_var=None):
+                       task_map=None, play_context=None, included_vars_by_task=None, resolve_play_var=None,
+                       *, reply=None):
         """Execute a delegated / controller-coupled task on the correct host and
         return its raw module result (the agent re-emits the framed result)."""
         action = str(frame.get("action") or "").rsplit(".", 1)[-1]
@@ -900,7 +902,7 @@ class StrategyModule(StrategyBase):
             return self._run_native_controller_task(
                 frame, host, hv, task_map or {}, play_context, resolve_play_var,
                 use_original_args=missing_archive,
-                ignore_delegation=missing_archive and self._delegate_on_target)
+                ignore_delegation=missing_archive and self._delegate_on_target, reply=reply)
         to = frame.get("to")
         to = self._t(templar, to) if isinstance(to, str) else to
         local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
@@ -929,7 +931,7 @@ class StrategyModule(StrategyBase):
             rt.become_user = previous_become_user
 
     def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None,
-                                    *, use_original_args=False, ignore_delegation=False):
+                                    *, use_original_args=False, ignore_delegation=False, reply=None):
         """Run an action-plugin task with Ansible's official TaskExecutor."""
         task = task_map.get(frame.get("runtime_id"))
         if task is None:
@@ -943,9 +945,10 @@ class StrategyModule(StrategyBase):
             from ansible.utils.unsafe_proxy import wrap_var
 
             from ansiroll.loader import _core_version
-            from ansiroll.runtime import _restore_delegated_mapping_keys, _vars_snapshot
+            from ansiroll.runtime import _pack_include_value, _restore_delegated_mapping_keys, _vars_snapshot
 
             concrete = task.copy()
+            original_args = concrete.args
             if ignore_delegation:
                 concrete.delegate_to = None
                 target_vars = self._archive_target_vars
@@ -1097,6 +1100,10 @@ class StrategyModule(StrategyBase):
                 safe_keys = ("ansible_delegated_host", "ansible_host", "ansible_port",
                              "ansible_user", "ansible_connection")
                 result["_ansible_delegated_vars"] = {key: delegated[key] for key in safe_keys if key in delegated}
+            if (use_original_args and reply is not None and task.loop is None
+                    and concrete.args is not original_args):
+                # Rescue needs finalized arguments, which must stay outside the module result.
+                reply["executed_args"] = _pack_include_value(concrete.args, preserve_scalars=True)
             return result
         except Exception as ex:
             return {

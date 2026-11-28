@@ -6098,6 +6098,29 @@ def test_strategy_missing_literal_unarchive_source_respects_host_fact_injection(
             assert "missing.tar.gz" in output and "could not find or access" in output.lower(), (strategy, output)
 
 
+def test_strategy_unarchive_fallback_preserves_rendered_rescue_args(tmp_path):
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansiroll_delegate_on_target: true
+    archive_destination: '{{ playbook_dir }}'
+  tasks:
+    - block:
+        - ansible.builtin.unarchive:
+            src: missing.tar.gz
+            dest: '{{ archive_destination }}'
+      rescue:
+        - assert:
+            that:
+              - ansible_failed_task.args.dest == playbook_dir
+              - "'missing.tar.gz' in ansible_failed_result.msg"
+          vars:
+            archive_destination: '{{ playbook_dir }}/other'
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_standalone_task_omit_preserves_invocation_check_mode(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
