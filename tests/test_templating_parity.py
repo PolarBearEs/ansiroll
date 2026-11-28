@@ -3990,6 +3990,75 @@ def test_set_fact_finalizes_selected_args_and_omits_nested_values(tmp_path, use_
 """, use_strategy=use_strategy)
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="range is unsupported for storage starting with Core 2.19")
+@pytest.mark.parametrize(("assignment", "argument"), [
+    ('set_fact: {first: unwritten, value: "{{ range(3) }}"}', "value"),
+    ('set_fact: {value: {nested: ["{{ range(3) }}"]}}', "value"),
+    ('set_fact: {value: "{{ [range(3), missing_value] }}"}', "value"),
+    ('set_fact: {value: "{{ {range(3): \'nested-key\'} }}"}', "value"),
+    ('set_fact: {value: "{{ {\'entry\': range(3)}.values() }}"}', "value"),
+    ('set_fact: {value: "{{ {\'nested\': [{\'n\': range(3)}] | map(attribute=\'n\')} }}"}', "value"),
+    ('set_fact: {}\n      args: "{{ {\'value\': range(3)} }}"', "value"),
+    ('set_fact: "{{ {\'value\': range(3)} }}"', "_raw_params"),
+    ('set_fact: "{{ {\'z\': range(3), \'a\': missing_value} }}"', "_raw_params"),
+    ('set_fact: {z: "{{ range(3) }}", a: "{{ range(4) }}"}', "a"),
+])
+def test_modern_set_fact_rejects_range_during_argument_finalization(tmp_path, monkeypatch, assignment, argument):
+    monkeypatch.setenv("ANSIBLE_DISPLAY_TRACEBACK", "never")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ASSIGNMENT
+      register: result
+      ignore_errors: true
+      failed_when: false
+      changed_when: true
+      retries: 2
+      delay: 0
+    - assert:
+        quiet: true
+        that:
+          - result is failed
+          - result is not changed
+          - result.attempts is undefined
+          - result.ansible_facts is undefined
+          - result.exception == '(traceback unavailable)'
+          - first is undefined
+          - value is undefined
+    - debug:
+        msg: "{{ result.msg }}"
+""".replace("ASSIGNMENT", assignment))
+    assert recap[-1] == "1"
+    assert messages == [
+        "Task failed: Finalization of task args for 'ansible.builtin.set_fact' failed: "
+        "Error while resolving value for %r: Error rendering template: "
+        "Type 'range' is unsupported for variable storage." % argument
+    ]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="uses modern mapping and omit semantics")
+def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        samples: "{{ range(3) | list }}"
+        nested: "{{ {range(3): omit, 7: [true, none, 'range(0, 3)']} }}"
+        selected_view: "{{ {'entry': 'kept'}.values() }}"
+        generated: "{{ {'nested': [{'n': 7}] | map(attribute='n')} }}"
+      args: "{{ {'samples': range(3)} }}"
+    - assert:
+        quiet: true
+        that:
+          - samples == [0, 1, 2]
+          - "nested == {7: [true, none, 'range(0, 3)']}"
+          - selected_view == ['kept']
+          - "generated == {'nested': [7]}"
+""")
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core finalizes omit separately")
 @pytest.mark.parametrize("use_strategy", [False, True])
 def test_set_fact_uses_legacy_omit_token_with_task_vars(tmp_path, use_strategy):

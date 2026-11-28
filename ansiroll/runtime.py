@@ -179,6 +179,10 @@ class _FactKeyTemplate(str):
     """An authored mapping key that set_fact may evaluate."""
 
 
+class _SetFactRangeError(ValueError):
+    """An unsupported range found before dispatching set_fact."""
+
+
 def _encode_bundle_mapping_keys(value):
     """Make JSON object keys while retaining scalar key types and fact-name trust."""
     paths = []
@@ -6239,7 +6243,12 @@ class Runtime:
             except Exception as ex:
                 return {"failed": True, "changed": False,
                         "msg": "Failed to resolve delegated fact host: %s" % ex, "_ansiroll_no_log": no_log}, None
-        res = self._exec_with_retries(concrete, ctx, become)
+        try:
+            res = self._exec_with_retries(concrete, ctx, become)
+        except _SetFactRangeError as ex:
+            # Core finalizes arguments before applying result conditions or retries.
+            res = {"failed": True, "changed": False, "msg": str(ex)}
+            self._project_task_exception(res, ctx)
         res["_ansiroll_no_log"] = no_log
         if concrete is not task:
             self._task_provenance[id(task)] = self._task_provenance.pop(id(concrete), {"mode": "native-agent"})
@@ -6299,14 +6308,18 @@ class Runtime:
         if _core_at_least(2, 19) and (not modern_result or action_failed):
             # Core projects the captured task error as a traceback string.
             # From 2.21 exhaustion alone no longer creates a captured error.
-            config = ctx.get("__ansiroll_controller_config") or {}
-            modes = config.get("DISPLAY_TRACEBACK") or ()
-            if "always" in modes or ("error" in modes and "never" not in modes):
-                if "Traceback (most recent call last)" not in str(res.get("exception") or ""):
-                    res["exception"] = "(traceback missing)"
-            else:
-                res["exception"] = "(traceback unavailable)"
+            self._project_task_exception(res, ctx)
         return res
+
+    @staticmethod
+    def _project_task_exception(result, ctx):
+        config = ctx.get("__ansiroll_controller_config") or {}
+        modes = config.get("DISPLAY_TRACEBACK") or ()
+        if "always" in modes or ("error" in modes and "never" not in modes):
+            if "Traceback (most recent call last)" not in str(result.get("exception") or ""):
+                result["exception"] = "(traceback missing)"
+        else:
+            result["exception"] = "(traceback unavailable)"
 
     def _render_action_args(self, raw_args, ctx, args_cache, *, source_task=None):
         if args_cache is None:
@@ -6521,6 +6534,8 @@ class Runtime:
                     res = None
                 if res is None:
                     res = self.run_module(task["action"], args, become=become)
+        except _SetFactRangeError:
+            raise
         except Exception as ex:
             res = {"failed": True, "changed": False,
                    "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex)}
@@ -6912,13 +6927,29 @@ class Runtime:
             return isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
+        def reject_range(value):
+            if type(value) is range:
+                raise _SetFactRangeError
+            if isinstance(value, tuple):
+                for member in value:
+                    reject_range(member)
+
         def finalize(value):
             if omitted(value):
                 return _OMIT
             if isinstance(value, dict):
-                fields = ((key, finalize(member)) for key, member in value.items())
-                return {_mark_unsafe_key(key): member for key, member in fields if member is not _OMIT}
-            if isinstance(value, (list, tuple)):
+                result = {}
+                for key, member in value.items():
+                    if modern:
+                        if omitted(member):
+                            continue
+                        reject_range(key)
+                    member = finalize(member)
+                    if member is not _OMIT:
+                        result[_mark_unsafe_key(key)] = member
+                return result
+            if isinstance(value, (list, tuple)) or (
+                    modern and isinstance(value, (_HostVarEntries, ItemsView, KeysView, ValuesView, Generator, map, filter))):
                 if modern:
                     members = [member for member in map(finalize, value) if member is not _OMIT]
                 else:
@@ -6926,7 +6957,19 @@ class Runtime:
                     members = [finalize(member) if isinstance(member, dict) else _fail_on_undef(member)
                                for member in value]
                 return tuple(members) if isinstance(value, tuple) else members
+            if modern:
+                reject_range(value)
             return _fail_on_undef(value)
+
+        def finalize_argument(key, value):
+            try:
+                return finalize(value)
+            except _SetFactRangeError:
+                raise _SetFactRangeError(
+                    "Task failed: Finalization of task args for 'ansible.builtin.set_fact' failed: "
+                    "Error while resolving value for %r: Error rendering template: "
+                    "Type 'range' is unsupported for variable storage." % (key,)
+                ) from None
 
         source = raw.pop("_variable_params", None)
         free_form = (source is None and set(raw) == {"_raw_params"}
@@ -6936,6 +6979,9 @@ class Runtime:
         params = {}
         if source is not None:
             params = self.templater.render_string(source, ctx)
+            if modern and free_form:
+                # Core finalizes the free-form mapping as a single argument before expansion.
+                params = finalize_argument("_raw_params", params)
             if _is_undef(params):
                 _fail_on_undef(params)
             if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
@@ -6950,17 +6996,23 @@ class Runtime:
             elif free_form:
                 raw.pop("_raw_params")
         explicit_templates = set(task.get("set_fact_key_templates", ()))
-        if modern:
-            # Core sorts the combined keys before evaluating any values, including omit.
-            sorted(set(params) | raw.keys())
-        # Modern Core checks only the surviving value for a key. Keeping a
-        # lazy mapping here avoids evaluating shadowed aliases and lookups.
         args = {}
-        for key in params:
-            if key not in raw or not modern:
-                value = finalize(params[key])
+        if modern:
+            # Core evaluates only the winning definition, in sorted argument order.
+            for key in sorted(set(params) | raw.keys()):
+                explicit = key in raw
+                value = raw[key] if explicit else params[key]
+                if not free_form:
+                    if explicit:
+                        value = self.template(value, ctx)
+                    value = finalize_argument(key, value)
                 if value is not _OMIT:
-                    args[key] = value
+                    args[_FactKeyTemplate(key) if explicit and key in explicit_templates else key] = value
+            return _mark_unsafe(args)
+        for key in params:
+            value = finalize(params[key])
+            if value is not _OMIT:
+                args[key] = value
         for key, value in raw.items():
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)
