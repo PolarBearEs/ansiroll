@@ -123,6 +123,25 @@ def test_to_datetime_does_not_rewrite_offset_shaped_literals(monkeypatch):
         runtime._f_to_datetime("2024-02-29 +02:00 +0900", "%Y-%m-%d +0200 %z")
 
 
+def test_to_datetime_legacy_offset_requires_uppercase_z_at_directive(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("TZ=z", "TZ=%z")
+
+
+def test_to_datetime_legacy_offset_leaves_trailing_format_fields(monkeypatch):
+    def compact_strptime(value, pattern):
+        if not value.endswith(" +0200"):
+            raise ValueError("legacy parser requires a compact numeric offset")
+        return datetime.strptime(value, pattern)
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    monkeypatch.setattr(runtime, "_dt", SimpleNamespace(datetime=SimpleNamespace(strptime=compact_strptime)))
+    result = runtime._f_to_datetime("+02:00:00", "%z:%S")
+    assert result.utcoffset() == timedelta(hours=2)
+    assert result.second == 0
+
+
 @pytest.mark.parametrize("expr,ctx,expected", [
     ("{{ '10' is version('9', '>=') }}", {}, True),
     ("{{ '8' is version('10', '>=') }}", {}, False),

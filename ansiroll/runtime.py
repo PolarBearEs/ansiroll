@@ -1511,17 +1511,25 @@ def _strptime_with_legacy_offset(string, format):
     if directive is None:
         return None
     start = directive.end() - 2
-    offsets = r"Z|[+-][0-9]{2}:[0-9]{2}(?::00(?:\.0{1,6})?)?|[+-][0-9]{4}00(?:\.0{1,6})?"
-    for match in re.finditer(offsets, string):
-        token = match.group()
-        compact = "+0000" if token == "Z" else token.replace(":", "")[:5]
-        # Match the original spelling at the %z field, then parse a compact
-        # copy of that offset. All other fields and literals stay in place.
-        pattern = format[:start] + token + format[directive.end():] + " %z"
-        try:
-            return _dt.datetime.strptime(string + " " + compact, pattern)
-        except ValueError:
-            continue
+    offsets = re.compile(r"Z|[+-][0-9]{2}:[0-9]{2}(?::00(?:\.0{1,6})?)?|[+-][0-9]{4}(?:00(?:\.0{1,6})?)?")
+    marker = "\0"
+    while marker in string or marker in format:
+        marker += "\0"
+    pattern = format[:start] + marker + format[directive.end():] + " %z"
+    for match in offsets.finditer(string):
+        # The parser must match the exact candidate's position. Substituting
+        # a marker prevents case-insensitive literal matching of a lowercase z.
+        for end in range(match.end(), match.start(), -1):
+            token = string[match.start():end]
+            if offsets.fullmatch(token) is None:
+                continue
+            compact = "+0000" if token == "Z" else token.replace(":", "")[:5]
+            candidate = string[:match.start()] + marker + string[end:] + " " + compact
+            try:
+                return _dt.datetime.strptime(candidate, pattern)
+            except ValueError:
+                # A following directive can consume part of a longer match.
+                continue
     return None
 
 
