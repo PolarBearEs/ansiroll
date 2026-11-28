@@ -2453,6 +2453,25 @@ def test_absolute_dynamic_src_tree_over_the_size_limit_is_not_baked(tmp_path, mo
     assert "_baked" not in node
 
 
+def test_compiler_path_scans_preserve_carriage_return_in_controller_path(tmp_path):
+    import glob
+
+    from ansiroll import loader
+
+    project = tmp_path / "project\rcheckout"
+    templates = project / "templates"
+    templates.mkdir(parents=True)
+    fixture = templates / "app.j2"
+    fixture.write_text("fixture")
+    node = {}
+
+    assert loader._bake_absolute_tree(node, str(templates) + "/{{ item }}.j2", str(project), False)
+    assert node["_baked"] == {str(fixture): "fixture"}
+    assert loader._vars_file_glob_pattern(str(project / "vars-{{ item }}.yml")) == (
+        glob.escape(str(project)) + "/vars-*.yml"
+    )
+
+
 def test_playbook_dir_inside_a_larger_expression_falls_back(tmp_path):
     dest = tmp_path / "rendered.txt"
     playbook = _write(tmp_path, """
@@ -4246,30 +4265,59 @@ def test_vars_files_named_from_facts_load_at_runtime(tmp_path):
     assert msgs == ["linux play-Linux fallback"]
 
 
-@pytest.mark.parametrize("gather_facts", ["  gather_facts: false\n", ""], ids=["deferred", "ordered"])
-def test_deferred_vars_files_apply_path_whitespace_control(tmp_path, gather_facts):
+@pytest.mark.parametrize("ordered", [False, True], ids=["deferred", "ordered"])
+def test_deferred_vars_files_apply_path_whitespace_control(tmp_path, ordered):
     selector = "vars-  {{- profile -}} .yml"
+    selectors = [selector]
+    files = {
+        "vars-fast.yml": "selected_profile: fast\n",
+        "other-fast.yml": "selected_profile: other\n",
+    }
+    if ordered:
+        selectors.append("defaults.yml")
+        files["defaults.yml"] = "default_value: default\n"
     playbook = _write(tmp_path, """
 - hosts: localhost
 %s  vars:
     profile: "{{ inventory_hostname | replace('localhost', 'fast') }}"
-  vars_files:
-    - %s
-    - defaults.yml
+  vars_files: %s
   tasks:
     - debug: msg="{{ selected_profile }}"
-""" % (gather_facts, json.dumps(selector)), {
-        "vars-fast.yml": "selected_profile: fast\n",
-        "other-fast.yml": "selected_profile: other\n",
-        "defaults.yml": "default_value: default\n",
-    })
+""" % ("" if ordered else "  gather_facts: false\n", json.dumps(selectors)), files)
     plays, _ = parse_playbook(str(playbook))
+    assert ("ordered_vars_files" in plays[0]) is ordered
     entry = plays[0]["deferred_vars_files"][0]
     assert set(entry["files"]) == {str(tmp_path / "vars-fast.yml")}
-    if not gather_facts:
+    if ordered:
         assert entry["glob_patterns"][selector] == "vars-*.yml"
     expected = _ansible(playbook, tmp_path)
     assert expected[0] == ["fast"]
+    assert _ansiroll(playbook, tmp_path) == expected
+
+
+@pytest.mark.parametrize("selector", [
+    "  {{- playbook_dir }}/vars/missing-{{ profile }}.yml",
+    "  {%- set folder = 'vars' -%}{{ folder }}/missing-{{ profile }}.yml",
+], ids=["playbook-dir", "assignment"])
+def test_deferred_vars_files_leading_trim_keeps_first_found_fallback(tmp_path, selector):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    profile: "{{ inventory_hostname }}"
+  vars_files:
+    - %s
+  tasks:
+    - debug: msg="{{ selected_profile }}"
+""" % json.dumps([selector, "fallback.yml"]), {
+        "fallback.yml": "selected_profile: fallback\n",
+        "other/missing-localhost.yml": "selected_profile: other\n",
+        "other/vars/missing-localhost.yml": "selected_profile: other\n",
+    })
+    plays, _ = parse_playbook(str(playbook))
+    assert set(plays[0]["deferred_vars_files"][0]["files"]) == {str(tmp_path / "fallback.yml")}
+    expected = _ansible(playbook, tmp_path)
+    assert expected[0] == ["fallback"]
     assert _ansiroll(playbook, tmp_path) == expected
 
 

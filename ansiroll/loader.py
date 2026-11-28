@@ -1378,6 +1378,10 @@ def _inline_path_literals(source, *, block_tags=False):
     """Return the literal text between dynamic tags, with Jinja whitespace controls applied."""
     from jinja2 import TemplateSyntaxError
 
+    # The spelling can already contain controller paths. Jinja normalizes
+    # carriage returns, so keep the original scan when that would rewrite a path.
+    if "\r" in source:
+        return None
     env = _vars_filename_template_environment()
     if not env.keep_trailing_newline:
         env = env.overlay(keep_trailing_newline=True)
@@ -1397,22 +1401,19 @@ def _inline_path_literals(source, *, block_tags=False):
     return parts if kind in ("data", "variable_end", "block_end") else None
 
 
-def _vars_file_literals(name):
-    # Keep the existing scan for comments, raw blocks and lexically invalid sources.
-    return _inline_path_literals(name, block_tags=True) or re.split(r"{{.*?}}|{%.*?%}", name, flags=re.S)
-
-
 def _vars_file_glob_pattern(name):
     import glob
 
-    return "*".join(glob.escape(part) for part in _vars_file_literals(name))
+    parts = _inline_path_literals(name, block_tags=True)
+    # A leading trim must not turn a relative scan into a wildcard directory scan.
+    if parts is None or (not parts[0] and name[:1].isspace() and any(os.path.sep in part for part in parts[1:])):
+        parts = re.split(r"{{.*?}}|{%.*?%}", name, flags=re.S)
+    return "*".join(glob.escape(part) for part in parts)
 
 
 def _vars_file_has_dynamic_directory(name):
-    if not _is_templated(name):
-        return False
-    parts = _vars_file_literals(name)
-    return (not parts[0] or name.startswith(("{{", "{%"))) and any(os.path.sep in part for part in parts)
+    return name.startswith(("{{", "{%")) and any(
+        os.path.sep in literal for literal in re.split(r"{{.*?}}|{%.*?%}", name, flags=re.S))
 
 
 def _finite_vars_file_names(source):
