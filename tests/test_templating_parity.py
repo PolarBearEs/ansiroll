@@ -2272,6 +2272,7 @@ def test_ordinary_loop_resolves_index_name_once(tmp_path, use_strategy):
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize(("index_source", "legacy_name"), [
     ('"{{ name }}"', "bad-name"),
+    ('"{{ name }} "', "bad-name "),
     ('!unsafe "unchanged{# comment #}"', "unchanged{# comment #}"),
     ('""', "absent"),
 ])
@@ -2298,6 +2299,26 @@ def test_ordinary_loop_validates_resolved_index_name(tmp_path, use_strategy, ind
         assert recap[-1] == "1"
     else:
         assert messages == ["index=" + legacy_name, "accepted"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core omits individual template segments")
+def test_ordinary_loop_renders_comment_alias_and_omit_in_index(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    name: "position{# comment #}"
+  tasks:
+    - debug: {msg: "index={{ position }}"}
+      loop: [sample]
+      loop_control:
+        index_var: '{{ name }}'
+    - debug: {msg: "index={{ prepost }}"}
+      loop: [sample]
+      loop_control:
+        index_var: 'pre{{ omit }}post'
+""")
+    assert messages == ["index=0", "index=0"]
 
 
 def test_tree_shake_preserves_ordinary_comment_only_loop_controls(tmp_path):

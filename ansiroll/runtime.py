@@ -6177,14 +6177,15 @@ class Runtime:
 
     def _resolve_loop_index_var(self, source, ctx):
         try:
-            name = _fail_on_undef(self.template(source, ctx, strict=True, comment_only=True))
+            name = _fail_on_undef(self.template(source, self._check_mode_template_context(ctx), strict=True))
         except jinja2.UndefinedError as ex:
             if _core_at_least(2, 19):
                 raise ValueError("Error processing keyword 'index_var': %s" % ex)
             raise
         if name is None or not _core_at_least(2, 14):
             return name
-        if isinstance(name, _Omit) or (not _core_at_least(2, 19) and name == self._legacy_omit_token):
+        if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
+                or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
             return None
         if not isinstance(name, str):
             name = str(name)
