@@ -1345,6 +1345,38 @@ def test_parity_subprocess_imports_playbook_local_filter_helpers(tmp_path, monke
         assert output.is_file()
 
 
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("local_override", [False, True], ids=["builtin", "local"])
+def test_legacy_to_datetime_resolves_like_short_name(tmp_path, use_strategy, local_override):
+    qualified_supported = Version(__version__) >= Version("2.14")
+    if local_override and not qualified_supported:
+        pytest.skip("Core before 2.14 cannot resolve the ansible.legacy filter")
+    files = {}
+    if local_override:
+        files["filter_plugins/date_filters.py"] = """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "local date"}
+"""
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: '2024-2-9 1:2:3'
+  tasks:
+    - debug:
+        msg: "{{ stamp | to_datetime | string }}"
+    - debug:
+        msg: "{{ stamp | ansible.builtin.to_datetime | string }}"
+    - debug:
+        msg: "{{ stamp | ansible.legacy.to_datetime | string }}"
+""", files, use_strategy=use_strategy)
+    builtin_result = "2024-02-09 01:02:03"
+    short_result = "local date" if local_override else builtin_result
+    assert messages == [short_result, builtin_result] + ([short_result] if qualified_supported else [])
+    assert recap[3] == ("0" if qualified_supported else "1")
+
+
 def test_legacy_launcher_reports_unsupported_wrapper(tmp_path):
     from tests import _legacy_python_launcher
 

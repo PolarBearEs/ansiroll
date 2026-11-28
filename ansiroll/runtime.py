@@ -4232,30 +4232,33 @@ class _KeywordContext(_AnsirollContext):
 
 
 class _PluginDict(dict):
-    """env.filters/env.tests replacement that reports plugins which exist but
-    failed to load, with Ansible's error message."""
+    """Filter and test lookup with aliases and plugin load errors."""
 
     def __init__(self, kind, errors):
         super().__init__()
         self._kind = kind
         self._errors = errors  # name -> load error text
+        self._aliases = {}
 
-    def _check(self, name):
-        if not dict.__contains__(self, name) and name in self._errors:
+    def add_alias(self, name, target, prefer_local_error=False):
+        fallback = self.get(target, jinja2.runtime.missing) if prefer_local_error else jinja2.runtime.missing
+        self._aliases[name] = (target, fallback)
+
+    def _resolve_name(self, name):
+        target, fallback = self._aliases.get(name, (name, jinja2.runtime.missing))
+        if target in self._errors and dict.get(self, target, jinja2.runtime.missing) is fallback:
             raise jinja2.TemplateError("%s plugin '%s' failed to load: %s"
-                                       % (self._kind, name, self._errors[name]))
+                                       % (self._kind, name, self._errors[target]))
+        return target
 
     def __contains__(self, name):
-        self._check(name)
-        return dict.__contains__(self, name)
+        return dict.__contains__(self, self._resolve_name(name))
 
     def get(self, name, default=None):
-        self._check(name)
-        return dict.get(self, name, default)
+        return dict.get(self, self._resolve_name(name), default)
 
     def __getitem__(self, name):
-        self._check(name)
-        return dict.__getitem__(self, name)
+        return dict.__getitem__(self, self._resolve_name(name))
 
 
 _LEGACY_STRING_FILTERS = ("string", "to_json", "to_nice_json", "to_yaml", "to_nice_yaml", "ppretty", "json")
@@ -4388,6 +4391,10 @@ class _Templater:
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
             self.env.filters.setdefault(fname, _wrap_filter(func))
+        # Core 2.14+ resolves this legacy name through the local-first lookup.
+        # Core 2.19+ reports a failed local registration before builtin fallback.
+        if _core_at_least(2, 14):
+            filters.add_alias("ansible.legacy.to_datetime", "to_datetime", prefer_local_error=_core_at_least(2, 19))
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4532,10 +4539,15 @@ class _Templater:
             except Exception:
                 continue  # a whole-file failure cannot be attributed to a name
             for pname, fn in provided.items():
+                # For legacy-qualified datetime resolution, Core 2.14–2.18
+                # accepts a local callable without inspecting marker support.
+                plain_datetime_filter = (kind == "filter" and pname == "to_datetime"
+                                         and _core_at_least(2, 14) and not _core_at_least(2, 19))
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
-                    getattr(fn, "accept_args_markers", None)
+                    if not plain_datetime_filter:
+                        getattr(fn, "accept_args_markers", None)
                 except Exception as e:
                     self._plugin_errors[kind][pname] = str(e)
                     continue

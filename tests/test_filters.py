@@ -233,6 +233,35 @@ def test_missing_jinja_plugin_errors_match_ansible(t, expression, expected):
     assert expected in getattr(out, "_undefined_hint", "")
 
 
+@pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
+def test_legacy_to_datetime_inspects_local_markers_on_modern_core(monkeypatch, core_version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
+    templater = _Templater()
+    templater.register_plugins([{"kind": "filter", "name": "date_filters", "source": """
+class DateFilter:
+    @property
+    def accept_args_markers(self):
+        raise ValueError("fixture plugin load failure")
+
+    def __call__(self, value):
+        return "local date"
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": DateFilter()}
+"""}])
+
+    ctx = {"stamp": "2024-2-9 1:2:3"}
+    out = templater.render_string("{{ stamp | ansible.legacy.to_datetime }}", ctx)
+    if core_version in ("2.14", "2.18"):
+        assert out == "local date"
+    else:
+        assert "filter plugin 'ansible.legacy.to_datetime' failed to load: fixture plugin load failure" in out._undefined_hint
+    assert templater.render_string("{{ stamp | ansible.builtin.to_datetime | string }}", ctx) == "2024-02-09 01:02:03"
+
+
 def test_lookup_templates_nested_constant_terms(t):
     assert render(t, "{{ lookup('list', ['{{ 1 }}']) }}") == [1]
     assert render(t, "{{ lookup('dict', {'key': '{{ 1 }}'}) }}") == {
