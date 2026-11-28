@@ -760,6 +760,11 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                     return unknown
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
                     rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
+                    config = template_variables.get("__ansiroll_controller_config") or {}
+                    if isinstance(rendered, str) and _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
+                        if value != value.strip():
+                            return unknown
+                        return _finalize_legacy_native_text(rendered, value)
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
@@ -7480,7 +7485,7 @@ class Runtime:
         # Only the text in an authored Jinja literal can be restored as
         # template source. Never infer trust from the rendered value alone.
         try:
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.env.parse_inline(source)
         except jinja2.TemplateSyntaxError:
             return value
         nodes = jinja2.nodes

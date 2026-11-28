@@ -194,6 +194,27 @@ def test_implicit_setup_replays_timeout_with_inline_backslash_alias(tmp_path):
     assert recap == ("2", "0", "0", "0", "0", "0", "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core keeps text output as text")
+def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIROLL_NATIVE_SETUP_SUBSET", "min")
+    expected = '"\t"' if Version(__version__) >= Version("2.14.1") else "\t"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    tab_alias: ALIAS
+    expected: EXPECTED
+  gather_subset: >-
+    {{ lookup('env', 'ANSIROLL_NATIVE_SETUP_SUBSET') if tab_alias == expected else 'all' }}
+  tasks:
+    - debug: {msg: gathered}
+""".replace("ALIAS", json.dumps(r'''{{ '"\t"' }}'''))
+       .replace("EXPECTED", json.dumps(expected)))
+    assert messages == ["gathered"]
+    assert recap == ("2", "0", "0", "0", "0", "0", "0")
+
+
 def test_deferred_vars_file_inline_backslash_in_literal_name(tmp_path):
     messages, _ = _assert_parity(tmp_path, r'''
 - hosts: localhost
@@ -3382,7 +3403,8 @@ def test_bare_inline_authored_fact_members_stay_templatable(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
-def test_bare_inline_formatted_authored_fact_resolves_in_next_play(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", ["", r" C:\temp"], ids=["plain", "backslash"])
+def test_bare_inline_formatted_authored_fact_resolves_in_next_play(tmp_path, monkeypatch, suffix):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
@@ -3391,7 +3413,7 @@ def test_bare_inline_formatted_authored_fact_resolves_in_next_play(tmp_path, mon
     literal_data: !unsafe '{{ sample }}'
   tasks:
     - set_fact:
-        authored: "{{ '{{ sample }}' | string }}"
+        authored: AUTHORED
         untrusted: "{{ literal_data | string }}"
 - hosts: localhost
   gather_facts: false
@@ -3400,8 +3422,8 @@ def test_bare_inline_formatted_authored_fact_resolves_in_next_play(tmp_path, mon
   tasks:
     - debug: {msg: "{{ authored }}"}
     - debug: {msg: "{{ untrusted }}"}
-""", use_strategy=True)
-    assert messages == ["authored-value", "{{ sample }}"]
+""".replace("AUTHORED", json.dumps("{{ '{{ sample }}" + suffix + "' | string }}")), use_strategy=True)
+    assert messages == ["authored-value" + suffix, "{{ sample }}"]
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core does not convert string output")
