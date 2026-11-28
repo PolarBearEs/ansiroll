@@ -597,30 +597,62 @@ with cli._hold_compile_diagnostics(lambda info: False):
             assert stderr.tell() == 6
 
 
-@pytest.mark.skipif(os.name != "posix", reason="requires sparse file block counts")
-def test_compile_diagnostic_capture_preserves_sparse_diagnostic_file(tmp_path):
-    log = tmp_path / "diagnostics"
+@pytest.mark.skipif(not hasattr(os, "SEEK_HOLE"), reason="requires sparse file extent queries")
+@pytest.mark.parametrize("writes", [
+    [(1, "out"), (2, "end")],
+    [(2, "pre"), (1, "out")],
+    [(2, "pre"), (1, "out"), (2, "end"), (1, "overwrite")],
+])
+def test_compile_diagnostic_capture_preserves_sparse_diagnostic_file(tmp_path, writes):
     offset = 1024 * 1024
+    driver = """
+import json
+import os
+import sys
+from ansiroll import cli
+
+with cli._hold_compile_diagnostics(lambda info: False):
+    for fd, message in json.loads(sys.argv[1]):
+        os.write(fd, message.encode("ascii"))
+"""
     control = tmp_path / "sparse"
-    with control.open("wb") as output:
-        output.seek(offset)
-        output.write(b"outerr")
-    if control.stat().st_blocks * 512 >= offset:
-        pytest.skip("the filesystem cannot create a sparse file")
+    with control.open("wb") as stdout, control.open("ab") as stderr:
+        if cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
+            pytest.skip("the OS cannot verify independent open file descriptions")
+        stdout.truncate(offset)
+        if os.lseek(stdout.fileno(), 0, os.SEEK_HOLE) != 0:
+            pytest.skip("the filesystem cannot identify sparse file extents")
+        stdout.truncate(0)
+        stdout.seek(offset)
+        for fd, message in writes:
+            os.write(stdout.fileno() if fd == 1 else stderr.fileno(), message.encode("ascii"))
+        cursors = stdout.tell(), stderr.tell()
+
+    log = tmp_path / "diagnostics"
+    with log.open("wb") as stdout, log.open("ab") as stderr:
+        stdout.seek(offset)
+        subprocess.run([sys.executable, "-c", driver, json.dumps(writes)], stdout=stdout, stderr=stderr,
+                       env=dict(os.environ, TMPDIR=str(tmp_path)), check=True, timeout=10)
+        assert (stdout.tell(), stderr.tell()) == cursors
+    assert log.read_bytes() == control.read_bytes()
+    assert log.stat().st_blocks == control.stat().st_blocks
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes")
+def test_compile_diagnostic_capture_merges_pipe_without_descriptor_query():
     driver = """
 import os
 from ansiroll import cli
 
+cli._shares_open_file_description = lambda *args: None
 with cli._hold_compile_diagnostics(lambda info: False):
-    os.write(1, b"out")
     os.write(2, b"err")
+    os.write(1, b"out")
+    os.write(2, b"end")
 """
-    with log.open("wb") as stdout, log.open("ab") as stderr:
-        stdout.seek(offset)
-        subprocess.run([sys.executable, "-c", driver], stdout=stdout, stderr=stderr,
-                       check=True, timeout=10)
-    assert log.read_bytes() == control.read_bytes()
-    assert log.stat().st_blocks == control.stat().st_blocks
+    result = subprocess.run([sys.executable, "-c", driver], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=True, timeout=10)
+    assert result.stdout == b"erroutend"
 
 
 def test_compile_diagnostic_capture_keeps_saved_stream_off_closed_stdout():
