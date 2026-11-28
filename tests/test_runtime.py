@@ -20,6 +20,45 @@ from ansiroll.runtime import (
 )
 
 
+def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    frames, warnings = [], []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt.on_warning = warnings.append
+    rt._controller_result_transport = True
+    rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
+    task = {"name": "typed fact", "action": "set_fact", "register": "saved"}
+    facts = {"payload": {object(): "unsupported", (1, 2): "retained"},
+             "formatted": runtime._LegacyNativeText("42")}
+    result = {"ansible_facts": facts}
+    rt._store_register(task, result)
+    rt.emit(task, "ok", result)
+
+    frame, = frames
+    packed = frame["private_result"]
+    restored = runtime._restore_rescue_scalars(packed)
+    restored = runtime._restore_delegated_mapping_keys(restored, packed["mapping_keys"])["ansible_facts"]
+    assert restored["payload"] == {(1, 2): "retained"}
+    assert type(restored["formatted"]) is runtime._LegacyNativeText
+    warning, = warnings
+    assert "unsupported mapping keys" in warning
+
+
+def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
+    rt.emit({"name": "show", "action": "debug"}, "ok", {"msg": {8080: "enabled"}})
+
+    frame, = frames
+    assert frame["result"]["msg"] == {"8080": "enabled"}
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
