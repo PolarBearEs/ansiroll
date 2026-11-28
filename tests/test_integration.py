@@ -5381,6 +5381,45 @@ def test_compiled_unarchive_uses_baked_controller_source_from_memory(tmp_path, l
     assert manifest["bundles"]["asset_count"] == 1
 
 
+@pytest.mark.parametrize(("remote_src", "module_defaults"), [(False, False), (True, False), (False, True)])
+def test_compiled_unarchive_checks_creates_before_extracting(tmp_path, remote_src, module_defaults):
+    archive = tmp_path / "payload.zip"
+    with zipfile.ZipFile(str(archive), "w") as zipped:
+        zipped.writestr("inside.txt", b"archive payload")
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    sentinel = destination / "sentinel"
+    sentinel.touch()
+    play = tmp_path / "unarchive.yml"
+    creates = 'creates: "{{ playbook_dir }}/extracted/sentinel"'
+    defaults = "\n  module_defaults:\n    ansible.builtin.unarchive:\n      " + creates if module_defaults else ""
+    task_creates = "" if module_defaults else "\n        " + creates
+    play.write_text("""
+- hosts: localhost
+  gather_facts: false%s
+  tasks:
+    - ansible.builtin.unarchive:
+        src: %s
+        dest: "{{ playbook_dir }}/extracted"%s
+        remote_src: %s
+""" % (defaults, archive, task_creates, str(remote_src).lower()))
+    src, _ = compile_playbook(str(play))
+    generated = tmp_path / "compiled.py"
+    generated.write_text(src)
+    if not remote_src:
+        archive.unlink()
+
+    proc = subprocess.run([sys.executable, str(generated)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipped=1" in proc.stdout
+    assert not (destination / "inside.txt").exists()
+
+    sentinel.unlink()
+    proc = subprocess.run([sys.executable, str(generated)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert (destination / "inside.txt").read_bytes() == b"archive payload"
+
+
 def test_async_unarchive_keeps_memory_source_alive_until_extraction(tmp_path):
     archive = tmp_path / "async-payload.zip"
     with zipfile.ZipFile(str(archive), "w") as zipped:
@@ -6242,20 +6281,22 @@ def test_standalone_become_omit_preserves_enclosing_mode(tmp_path, monkeypatch, 
         host_vars = {"inventory_hostname": "localhost"}
         if inventory_become is not None:
             host_vars["ansible_become"] = inventory_become
+            host_vars["ansible_become_user"] = "fixture-account"
         runtime = Runtime({}, "", host_vars)
         observed = []
 
         def run_module(action, args, become=False):
-            observed.append(become)
+            observed.append((become, runtime.become_user))
             return {"changed": False}
 
         monkeypatch.setattr(runtime, "run_module", run_module)
         runtime.run_play(plan)
         assert not runtime.failed
         if expected is None:
-            assert observed == [default_become, default_become if parent is None else parent]
+            assert [become for become, _ in observed] == [default_become, default_become if parent is None else parent]
         else:
-            assert observed == [expected, expected]
+            expected_user = "fixture-account" if expected else "root"
+            assert observed == [(expected, expected_user)] * 2
 
 
 @pytest.mark.parametrize(("origin_become", "target_become", "expected"), [
@@ -6265,7 +6306,9 @@ def test_standalone_become_omit_preserves_enclosing_mode(tmp_path, monkeypatch, 
     (False, "{{ inventory_hostname != 'origin' }}", False),
     (True, "{# inventory #}false", False),
 ])
-def test_omitted_become_uses_delegated_host_inventory(tmp_path, monkeypatch, origin_become, target_become, expected):
+@pytest.mark.parametrize("action", ["ping", "template"])
+def test_omitted_become_uses_delegated_host_inventory(
+        tmp_path, monkeypatch, origin_become, target_become, expected, action):
     from ansible import context
     from ansible.utils.context_objects import CLIArgs
     from ansiroll.loader import _core_version
@@ -6280,10 +6323,10 @@ def test_omitted_become_uses_delegated_host_inventory(tmp_path, monkeypatch, ori
     playbook.write_text("""- hosts: origin
   gather_facts: false
   tasks:
-    - ping:
+    - ACTION:
       become: '{{ omit }}'
       delegate_to: localhost
-""")
+""".replace("ACTION", action))
     plays, _ = parse_playbook(str(playbook))
     runtime = Runtime({}, "", {"inventory_hostname": "origin", "ansible_become": origin_become})
     controller_runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
@@ -6292,13 +6335,14 @@ def test_omitted_become_uses_delegated_host_inventory(tmp_path, monkeypatch, ori
     observed = []
 
     def run_module(action, args, become=False):
-        observed.append(become)
+        observed.append((become, controller_runtime.become_user, controller_runtime.become_password))
         return {"changed": False}
 
     def get_vars(*, play, host, task):
         assert host is target
         value = trust_as_template(target_become) if isinstance(target_become, str) else target_become
-        return {"inventory_hostname": target.name, "ansible_become": value}
+        return {"inventory_hostname": target.name, "ansible_become": value,
+                "ansible_become_user": "delegate-account", "ansible_become_password": "delegate-fixture"}
 
     controller_runtime.run_module = run_module
     strategy = object.__new__(_load_strategy_module().StrategyModule)
@@ -6306,17 +6350,59 @@ def test_omitted_become_uses_delegated_host_inventory(tmp_path, monkeypatch, ori
     strategy._variable_manager = SimpleNamespace(get_vars=get_vars)
     strategy._cur_play = None
     strategy._loader = DataLoader()
-    strategy._local_runtime = lambda password: controller_runtime
+    def local_runtime(password):
+        controller_runtime.become_password = password
+        return controller_runtime
+
+    def local_template(frame, password, *args, **kwargs):
+        observed.append((frame["become"], frame.get("become_user", "root"), password))
+        return {"changed": False}
+
+    strategy._local_runtime = local_runtime
+    strategy._run_local_template = local_template
 
     def delegate(task, args, become, ctx):
         frame = {"action": task["action"], "args": args, "to": task["delegate_to"],
                  "become": become, "become_omitted": task.get("become_omitted")}
-        return strategy._run_delegated(frame, origin, {}, None, None)
+        return strategy._run_delegated(frame, origin, {}, None, "origin-fixture")
 
     runtime.delegate_fn = delegate
     runtime.run_play(plays[0])
     assert not runtime.failed
-    assert observed == [expected]
+    assert observed == [(expected, "delegate-account", "delegate-fixture") if expected else (False, "root", None)]
+
+
+def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch):
+    from ansible import context
+    from ansible.utils.context_objects import CLIArgs
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply keyword omission")
+    monkeypatch.setattr(context, "CLIARGS", CLIArgs(dict(context.CLIARGS, become=False)))
+    (tmp_path / "child.yml").write_text("- ping:\n- ping:\n  become: '{{ omit }}'\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: child.yml
+        apply:
+          become: '{{ omit }}'
+""")
+    plays, _ = parse_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost", "ansible_become": "{{ enabled }}",
+                              "enabled": "{# trusted inventory alias #}true"})
+    observed = []
+
+    def run_module(action, args, become=False):
+        observed.append(become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(plays[0])
+    assert not runtime.failed
+    assert observed == [True, True]
 
 
 def test_strategy_distinguishes_null_and_unset_check_mode(tmp_path):

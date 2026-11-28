@@ -916,18 +916,25 @@ class StrategyModule(StrategyBase):
         if local and frame.get("become_omitted"):
             from ansiroll.runtime import _boolean
 
+            # A local delegate uses its own connection variables and credentials.
+            become_pass = None
             target = self._inventory.get_host(to)
             if target is not None:
                 try:
                     target_vars = self._variable_manager.get_vars(play=self._cur_play, host=target, task=source_task)
                     target_vars["inventory_hostname"] = hv.get("inventory_hostname", host.name)
+                    target_templar = self._mk_templar(target_vars)
                     inventory_become = target_vars.get("ansible_become")
                     if inventory_become is not None:
-                        target_templar = self._mk_templar(target_vars)
                         if target_templar is not None:
                             inventory_become = target_templar.template(inventory_become)
-                        become = _boolean(inventory_become, strict=True)
-                        frame = dict(frame, become=become)
+                        frame = dict(frame, become=_boolean(inventory_become, strict=True))
+                    if frame.get("become"):
+                        user = target_vars.get("ansible_become_user")
+                        if user is not None:
+                            user = target_templar.template(user) if target_templar is not None else user
+                            frame = dict(frame, become_user=user)
+                        become_pass = self._resolve_become_password(target_vars, target_templar)
                 except (AnsibleError, TypeError) as ex:
                     return {"failed": True, "changed": False, "msg": "Failed to resolve ansible_become: %s" % ex}
         if action == "template" and local:
@@ -1473,6 +1480,8 @@ class StrategyModule(StrategyBase):
         return result
 
     def _local_runtime(self, become_pass):
+        if self._local_rt is not None and self._local_rt.become_password != become_pass:
+            self._close_local_runtime()
         if self._local_rt is None:
             from ansiroll.runtime import Runtime
             self._local_rt = Runtime(self._modules, self._ansiballz,
