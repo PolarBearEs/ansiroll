@@ -1897,7 +1897,7 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches, *, callable_globals=()):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True):
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
@@ -1923,6 +1923,8 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=()):
             parsed = env.parse(value)
         except TemplateSyntaxError:
             return False
+        if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:
+            return True
         # Jinja uses its compiler to discover external names. Let it analyze
         # custom filters and tests without running any template code.
         for node in parsed.find_all(nodes.Filter):

@@ -739,9 +739,10 @@ def _actions_in_plays(plays):
     return actions
 
 
-def _accelerator_global_variants(args, variables, is_runtime_input, templater, callable_globals):
+def _accelerator_global_variants(args, variables, is_runtime_input, templater, callable_globals, *, legacy_native):
     """Bound the arguments when an overridable global only selects a literal."""
     from jinja2 import TemplateSyntaxError, nodes
+    from .runtime import _finalize_legacy_native_text
 
     for key, source in args.items():
         if not isinstance(source, str) or not any(name in source for name in callable_globals):
@@ -763,14 +764,18 @@ def _accelerator_global_variants(args, variables, is_runtime_input, templater, c
         if (not _depends_on_vars(source, variables, is_runtime_input)
                 or _depends_on_vars(source, variables, is_runtime_input, callable_globals=callable_globals)):
             continue
-        variants = tuple({**args, key: branch.value} for branch in branches)
-        if not _depends_on_vars(variants, variables, is_runtime_input):
+        values = [_finalize_legacy_native_text(branch.value, source) if legacy_native else branch.value
+                  for branch in branches]
+        if not all(isinstance(value, str) and not _is_templated(value) for value in values):
+            continue
+        variants = tuple({**args, key: value} for value in values)
+        if not _depends_on_vars(variants, variables, is_runtime_input, allow_plugins=False):
             return variants
     return ()
 
 
 def _specialize_accelerators(plays, variables, *, group_vars=None):
-    from .runtime import Runtime
+    from .runtime import Runtime, _legacy_templating
 
     runtime = Runtime({}, "", {})
     count = 0
@@ -784,17 +789,23 @@ def _specialize_accelerators(plays, variables, *, group_vars=None):
         return name not in variables
 
     for play in plays:
-        context = {**variables, "__ansiroll_controller_config": play.get("controller_config") or {}}
+        config = play.get("controller_config") or {}
+        legacy_native = _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True
+        context = {**variables, "__ansiroll_controller_config": config}
         for node in _walk_play_nodes([play]):
             if node.get("accelerator") != "dynamic":
                 continue
             args = node.get("args") or {}
+            if node.get("loop") is not None and _depends_on_vars(
+                    args, variables, _loop_shadowed_names(node).__contains__):
+                continue
             # An unresolved alias can render to a valid default at build time
             # even though the runtime arguments need the official module.
             variants = (args,)
-            if _depends_on_vars(args, variables, is_runtime_input):
+            if _depends_on_vars(args, variables, is_runtime_input, allow_plugins=False):
                 variants = _accelerator_global_variants(args, variables, is_runtime_input,
-                                                       runtime.templater, callable_globals)
+                                                       runtime.templater, callable_globals,
+                                                       legacy_native=legacy_native)
             if not variants:
                 continue
 
