@@ -7394,6 +7394,57 @@ def test_strategy_commits_final_rescue_write_with_per_item_no_log(tmp_path, fina
     assert "hidden-override" not in result.stdout + result.stderr
 
 
+def test_strategy_sees_linear_replacement_of_private_rescue_fact(tmp_path):
+    proc = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        ansible_failed_result: {msg: private-value}
+      no_log: true
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - set_fact:
+        ansible_failed_result: {msg: public-value}
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: ansible_failed_result.msg == 'public-value'
+""")
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0, output
+    assert "private-value" not in output
+
+
+def test_strategy_keeps_legacy_ranges_in_registered_loop_results(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if not (2, 12) <= _core_version() < (2, 19):
+        pytest.skip("checks legacy native range values")
+    proc = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: '{{ range(3) }}'}
+      loop: [one, two]
+      loop_control: {extended: true}
+      register: saved
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that: saved.results[0].msg | list == [0, 1, 2]
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: saved.results | length == 2
+""", environment={"ANSIBLE_JINJA2_NATIVE": "true"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_strategy_keeps_censored_rescue_name_private_to_its_origin(tmp_path):
     proc = _run_strategy_play(tmp_path, """- hosts: origin
   gather_facts: false

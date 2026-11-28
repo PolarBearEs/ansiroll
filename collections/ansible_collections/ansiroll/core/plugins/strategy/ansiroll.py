@@ -1250,7 +1250,7 @@ class StrategyModule(StrategyBase):
             from ansible.utils.unsafe_proxy import wrap_var
 
             if wrap_result:
-                value = wrap_var(value)
+                value = _wrap_legacy_task_value(value)
             else:
                 for path in packed.get("unsafe_paths", ()):
                     if not path:
@@ -2519,6 +2519,11 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=()):
 
 
 def _private_rescue_facts(manager, host_name):
+    # A play that uses Core linear directly can replace a name without going
+    # through our write hook. Private state never occupies this public cache.
+    public = getattr(manager, "_nonpersistent_fact_cache", {}).get(host_name, {})
+    if public:
+        _discard_private_rescue_facts(manager, host_name, public)
     return getattr(manager, "_ansiroll_private_rescue_facts", {}).get(host_name, {})
 
 
