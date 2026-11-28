@@ -1058,12 +1058,31 @@ class StrategyModule(StrategyBase):
                 connection_vars = {name for option, names in C.MAGIC_VARIABLE_MAPPING.items()
                                    if not option.startswith("become") for name in names}
                 connection_vars.update(name for name in job_vars if name.startswith("ansible_ssh_"))
-                connection_vars.add("ansible_python_interpreter")
+                connection_vars.update(("ansible_connection", "ansible_python_interpreter"))
+                task_connection_vars = {name: job_vars[name] for name in connection_vars if name in job_vars}
                 for name in connection_vars:
                     job_vars.pop(name, None)
                     if name in target_vars:
                         job_vars[name] = target_vars[name]
                 job_vars["ansible_connection"] = concrete.connection
+
+                validate = concrete.post_validate
+
+                def validate_archive_task(templar):
+                    # Native task validation needs the original variables to render
+                    # arguments and defaults. Connection setup uses the pinned route.
+                    execution_vars = templar.available_variables
+                    task_vars = {name: value for name, value in execution_vars.items()
+                                 if name not in connection_vars}
+                    task_vars.update(task_connection_vars)
+                    task_vars["vars"] = _vars_snapshot(task_vars)
+                    templar.available_variables = task_vars
+                    try:
+                        return validate(templar)
+                    finally:
+                        templar.available_variables = execution_vars
+
+                concrete.post_validate = validate_archive_task
 
             class _QuietQueue:
                 @staticmethod
