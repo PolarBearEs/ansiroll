@@ -1605,8 +1605,8 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False):
-    """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
+def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True):
+    """Mark untrusted values and preserve authored template keys in mappings."""
     from .runtime import _FactKeyTemplate
 
     try:
@@ -1619,7 +1619,7 @@ def _tag_untrusted(value, template_syntax_only=False):
             return not TrustedAsTemplate.is_tagged_on(v)
 
     def walk(v):
-        if isinstance(v, str) and untrusted(v):
+        if tag_values and isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
@@ -3641,7 +3641,7 @@ def _apply_file_source_defaults(task, action, node):
             entries.append(defaults[resolved])
     source_keys = {"decrypt", "remote_src", "src"}
     if action == "unarchive":
-        source_keys.add("copy")
+        source_keys.update(("copy", "creates"))
     else:
         source_keys.update(("content", "mode"))
     missing = source_keys - args.keys()
@@ -3734,6 +3734,9 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 continue  # may be a target path if remote_src renders true
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
+            if controller_execution and name == "unarchive" and not _is_templated(src):
+                # Core checks the target's creates guard before finding the archive.
+                node["_missing_literal_unarchive_source"] = True
             return
         source_is_plaintext = True
         with open(path, "rb") as fh:

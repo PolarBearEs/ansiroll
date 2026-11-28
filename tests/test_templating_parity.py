@@ -4003,8 +4003,12 @@ def test_set_fact_finalizes_selected_args_and_omits_nested_values(tmp_path, use_
     ('set_fact: "{{ {\'z\': range(3), \'a\': missing_value} }}"', "_raw_params"),
     ('set_fact: {z: "{{ range(3) }}", a: "{{ range(4) }}"}', "a"),
 ])
-def test_modern_set_fact_rejects_range_during_argument_finalization(tmp_path, monkeypatch, assignment, argument):
-    monkeypatch.setenv("ANSIBLE_DISPLAY_TRACEBACK", "never")
+@pytest.mark.parametrize("traceback_mode", ["never", "error"])
+def test_modern_set_fact_rejects_range_during_argument_finalization(
+        tmp_path, monkeypatch, assignment, argument, traceback_mode):
+    monkeypatch.setenv("ANSIBLE_DISPLAY_TRACEBACK", traceback_mode)
+    traceback_check = ("result.exception == '(traceback unavailable)'" if traceback_mode == "never"
+                       else "'Traceback (most recent call last)' in result.exception")
     messages, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -4023,12 +4027,12 @@ def test_modern_set_fact_rejects_range_during_argument_finalization(tmp_path, mo
           - result is not changed
           - result.attempts is undefined
           - result.ansible_facts is undefined
-          - result.exception == '(traceback unavailable)'
+          - TRACEBACK_CHECK
           - first is undefined
           - value is undefined
     - debug:
         msg: "{{ result.msg }}"
-""".replace("ASSIGNMENT", assignment))
+""".replace("ASSIGNMENT", assignment).replace("TRACEBACK_CHECK", json.dumps(traceback_check)))
     assert recap[-1] == "1"
     assert messages == [
         "Task failed: Finalization of task args for 'ansible.builtin.set_fact' failed: "
@@ -4077,6 +4081,42 @@ def test_set_fact_uses_legacy_omit_token_with_task_vars(tmp_path, use_strategy):
           - literal == 'unset'
           - dropped is undefined
 """, use_strategy=use_strategy)
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_set_fact_string_filter_on_omit(tmp_path, use_strategy):
+    playbook = """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        ready: true
+        bare: '{{ omit }}'
+        converted: '{{ missing | default(omit) | string }}'
+    - assert:
+        quiet: true
+        that:
+          - ready
+          - bare is undefined
+          - EXPECTED_CONVERSION
+"""
+    expected = "converted == '<<Omit>>'" if MODERN_TEMPLATING else "converted is undefined"
+    if MODERN_TEMPLATING:
+        playbook += """
+    - set_fact:
+        marker: "{{ '__omit_place_holder__ansiroll' | string }}"
+        label: '<<Omit>>'
+        nested: ['{{ omit }}', '{{ omit | ansible.builtin.string }}']
+    - assert:
+        quiet: true
+        that:
+          - marker == '__omit_place_holder__ansiroll'
+          - label == '<<Omit>>'
+          - nested == ['<<Omit>>']
+      check_mode: "{{ true if omit | string == '<<Omit>>' else 'invalid' }}"
+"""
+    _, recap = _assert_parity(tmp_path, playbook.replace("EXPECTED_CONVERSION", expected), use_strategy=use_strategy)
+    assert recap[3] == "0"
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="older parsers consume raw_params as an internal argument")
