@@ -6030,7 +6030,7 @@ class Runtime:
         self.vars.update(self.extra_vars)
         self._pin_magic_vars(self.vars)
         if self._standalone_delegated_facts:
-            self.vars["hostvars"] = self._standalone_delegated_hostvars(self.ctx(), dynamic=True)
+            self._refresh_standalone_delegated_hostvars()
         try:
             # Play.compile() provides the implicit flush points and wraps them
             # in always sections when force_handlers is supported there.
@@ -6480,7 +6480,7 @@ class Runtime:
                 "__ansiroll_controller_config": base.get("__ansiroll_controller_config", {}),
                 "__ansiroll_lazy_selector_members": True,
                 "__ansiroll_vars_file_selector": ordered,
-            })
+            }, standalone_startup=True)
             if not before_setup and index in early_files:
                 inputs, mappings = early_files[index]
                 if all(_same_vars_input(ctx.get(key, _MISSING_VARS_FILE_INPUT), value)
@@ -6724,8 +6724,14 @@ class Runtime:
         # The controller snapshot predates include_vars/set_fact/register
         # changes made by this long-lived agent. Refresh this host's entry
         # for every task while preserving other hosts from the snapshot.
-        hostvars = dict(hostvars) if isinstance(hostvars, dict) else {}
-        current = dict(hostvars.get(self.host) or {})
+        if self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict):
+            # Keep other hosts' bindings lazy until a task actually reads them.
+            hostvars = dict(dict.items(hostvars))
+            host_view = self.templater.resolve_variable("hostvars", hostvars, ctx)
+        else:
+            hostvars = dict(hostvars) if isinstance(hostvars, dict) else {}
+            host_view = hostvars
+        current = dict(host_view.get(self.host) or {})
         inventory_order = tuple(current)
         host_task_bindings = {}
         for key, value in ctx.items():
@@ -8827,6 +8833,11 @@ class Runtime:
             hostvars[fact_host] = target
         return hostvars
 
+    def _refresh_standalone_delegated_hostvars(self):
+        # Replay only explicit host entries. Tasks rebuild the local inventory entry.
+        ctx = self.ctx({"hostvars": self.vars.get("hostvars") or {}})
+        self.vars["hostvars"] = self._standalone_delegated_hostvars(ctx, dynamic=True)
+
     def _standalone_delegated_hostvars(self, ctx, *, dynamic):
         source = ctx["hostvars"]
         if isinstance(source, str):
@@ -8871,9 +8882,7 @@ class Runtime:
                     self._standalone_delegated_facts = self._with_delegated_facts(
                         self._standalone_delegated_facts, fact_host, facts, exposed, cacheable,
                         include_aliases=False)
-                    # Replay only explicit host entries. Tasks rebuild the local inventory entry.
-                    self.vars["hostvars"] = self._standalone_delegated_hostvars(
-                        self.ctx({"hostvars": hostvars}), dynamic=True)
+                    self._refresh_standalone_delegated_hostvars()
                 return
             if short_action == "set_fact":
                 self.vars.update(facts)

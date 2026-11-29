@@ -413,6 +413,87 @@ def test_standalone_delegated_facts_keep_local_inventory_binding(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_standalone_startup_fact_replay_keeps_local_inventory_binding(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("site: inventory\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: selected}
+      delegate_to: localhost
+      delegate_facts: true
+- hosts: all
+  gather_facts: false
+  vars:
+    site: "{{ selected_site }}"
+    selected_site: play
+  tasks:
+    - assert: {that: "hostvars[inventory_hostname].site == 'inventory'"}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_delegated_fact_replay_keeps_other_hosts_task_scoped(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("""hostvars:
+  other: "{{ entry }}"
+entry: {site: inventory}
+""")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - assert: {that: "hostvars.other.site == 'task'"}
+      vars: {entry: {site: task}}
+    - set_fact: {saved: selected}
+      delegate_to: localhost
+      delegate_facts: true
+    - assert: {that: "hostvars.other.site == 'task'"}
+      vars: {entry: {site: task}}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_delegated_facts_select_vars_files_in_later_play(tmp_path):
+    from ansiroll import compile_playbook
+
+    (tmp_path / "selected.vars.yml").write_text("selection: matched\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: selected}
+      delegate_to: localhost
+      delegate_facts: true
+- hosts: all
+  gather_facts: false
+  vars_files:
+    - '{{ hostvars.localhost.saved }}.vars.yml'
+  tasks:
+    - assert: {that: "selection == 'matched'"}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_standalone_merges_delegated_cached_facts_into_templated_namespace(tmp_path):
     from ansiroll import compile_playbook
 
