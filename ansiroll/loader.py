@@ -561,6 +561,42 @@ def _capture_setup_files(play, terms_by_alias, bindings_by_alias):
     return captured, failures, overrides
 
 
+def _setup_file_binding_values(node, bindings, variables, alternate_values, *, legacy_setup):
+    """Read literal members of a build-known setup variable without templating it."""
+    from inspect import getattr_static
+
+    from jinja2 import nodes
+
+    from .runtime import _looks_setup_template
+
+    members = []
+    while isinstance(node, (nodes.Getattr, nodes.Getitem)):
+        if isinstance(node, nodes.Getattr):
+            members.append((node.attr, True))
+        elif isinstance(node.arg, nodes.Const) and isinstance(node.arg.value, (str, int)):
+            members.append((node.arg.value, False))
+        else:
+            return
+        node = node.node
+    if not (isinstance(node, nodes.Name) and node.name not in bindings.get(id(node), {})
+            and (members or legacy_setup)):
+        return
+
+    missing = object()
+    for value in (variables.get(node.name), *(alternate_values or {}).get(node.name, ())):
+        for member, attribute in reversed(members):
+            if not isinstance(value, dict) or dict.keys(value) in ({"__ansiroll_unsafe__"}, {"__ansiroll_vault__"}):
+                break
+            # Jinja's attribute access prefers Python attributes over mapping
+            # keys. A key such as "items" must be selected with brackets.
+            if attribute and (member.startswith("_") or getattr_static(value, member, missing) is not missing):
+                break
+            value = dict.get(value, member)
+        else:
+            if isinstance(value, str) and not _looks_setup_template(value):
+                yield value
+
+
 def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                                  selector=False, allow_controller=False, computed=None, paths=None,
                                  unknown_lookup=None, retain_mutable=False, lookups=None, alternate_values=None,
@@ -568,7 +604,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup, _looks_setup_template,
+    from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup,
                           _legacy_setup_template_parts,
                           _selector_input_paths, _selector_local_values, _selector_projection_cycle, _selector_scope,
                           _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup,
@@ -645,16 +681,11 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
-                    if plugin == "file" and legacy_setup and "file_bindings" in lookups:
-                        bindings = analysis[0]
+                    if plugin == "file" and "file_bindings" in lookups:
                         candidates = lookups["file_bindings"].setdefault(alias, set())
                         for arg in call.args[1:]:
-                            if isinstance(arg, nodes.Name) and arg.name not in bindings.get(id(arg), {}):
-                                path = key_scope.get(arg.name)
-                                if isinstance(path, str) and not _looks_setup_template(path):
-                                    candidates.add(path)
-                                candidates.update(value for value in (alternate_values or {}).get(arg.name, ())
-                                                  if isinstance(value, str) and not _looks_setup_template(value))
+                            candidates.update(_setup_file_binding_values(
+                                arg, analysis[0], key_scope, alternate_values, legacy_setup=legacy_setup))
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,
                                                 resolve_aliases=resolve_aliases, analysis=analysis,
                                                 retain_mutable=retain_mutable):

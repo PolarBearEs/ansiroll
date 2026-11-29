@@ -1476,8 +1476,78 @@ DEFINITIONS  module_defaults:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves bare file arguments from vars files")
-def test_legacy_setup_captures_plain_alternate_filename(tmp_path):
+@pytest.mark.parametrize("member", ["settings.filename", "settings['nested'].filename"])
+def test_implicit_setup_captures_static_file_mapping_members(tmp_path, member):
+    lookup = 'lookup("file", ' + member + ')'
+    filter_value = lookup if LEGACY_SETUP else "[" + lookup + "]"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    settings:
+      filename: fact-filter.txt
+      nested: {filename: fact-filter.txt}
+      other: omitted.txt
+  module_defaults:
+    SETUP_ACTION:
+      fact_path: FACT_PATH_EXPRESSION
+      filter: FILTER_EXPRESSION
+  tasks:
+    - debug:
+        msg: "{{ 'filtered' if ansible_facts.distribution is defined and ansible_facts.hostname is undefined else 'unfiltered' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FACT_PATH_EXPRESSION", json.dumps("{% set unused = " + lookup + " %}empty-fact-path"))
+       .replace("FILTER_EXPRESSION", json.dumps("{{ " + filter_value + " }}")),
+        {"files/fact-filter.txt": "ansible_distribution\n", "files/omitted.txt": "unused fixture\n"})
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert captured == {"fact-filter.txt": "ansible_distribution\n"}
+    native = _ansible(path, tmp_path)
+    assert native[0] == ["filtered"]
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.parametrize("member", ["settings.filename", "settings.items", "settings[dynamic_key]"])
+def test_implicit_setup_only_captures_available_static_file_mapping_members(tmp_path, member):
+    project = tmp_path / "project"
+    project.mkdir()
+    sibling = tmp_path / "outside.txt"
+    sibling.write_text("outside fixture\n")
+    (project / "linked.txt").symlink_to(sibling)
+    expression = "lookup('file', " + member + ", errors='ignore')"
+    if not LEGACY_SETUP:
+        expression = "[" + expression + "]"
+    path = _write(project, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    settings:
+      filename: linked.txt
+      items: local.txt
+    dynamic_key: items
+  module_defaults:
+    SETUP_ACTION:
+      filter: FILTER_EXPRESSION
+  tasks: []
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FILTER_EXPRESSION", json.dumps("{{ " + expression + " }}")),
+        {"files/local.txt": "fixture not selected by a static member\n"})
+    plays, _ = parse_playbook(str(path))
+    lookups = plays[0]["gather_setup_scope"]["controller_lookups"]
+    assert not lookups["file"].get("file")
+    assert not lookups["file_errors"].get("file")
+    if member == "settings.filename":
+        result = _ansiroll(path, project, raw=True)
+        assert result.returncode != 0
+        assert "setup requires an uncaptured controller file 'linked.txt'" in result.stdout
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup evaluates unrelated action defaults")
+@pytest.mark.parametrize(("term", "filename_var"), [
+    ("path_name", "path_name: %s\n"),
+    ("settings.filename", "settings: {filename: %s}\n"),
+])
+def test_legacy_setup_captures_plain_alternate_filename(tmp_path, term, filename_var):
     path = _write(tmp_path, """
 - hosts: localhost
   vars:
@@ -1485,12 +1555,12 @@ def test_legacy_setup_captures_plain_alternate_filename(tmp_path):
   vars_files: ['config-{{ profile }}.yml']
   module_defaults:
     COPY_ACTION:
-      content: '{% set unused = query("file", path_name) %}fixture'
+      content: '{% set unused = query("file", FILE_TERM) %}fixture'
   tasks:
     - debug: {msg: gathered}
-""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
-        "config-dev.yml": "path_name: build.txt\n",
-        "config-prod.yml": "path_name: launch.txt\n",
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("FILE_TERM", term), {
+        "config-dev.yml": filename_var % "build.txt",
+        "config-prod.yml": filename_var % "launch.txt",
         "files/build.txt": "build fixture\n",
         "files/launch.txt": "launch fixture\n",
     })
