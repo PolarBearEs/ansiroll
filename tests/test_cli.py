@@ -175,6 +175,70 @@ def test_file_compile_succeeds_when_stderr_is_unavailable(monkeypatch, tmp_path,
         assert f"ansiroll: compiled {playbook} -> {output}" in memory.getvalue()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX diagnostic pipes")
+def test_file_compile_preserves_conflict_status_with_broken_stderr(tmp_path):
+    output = tmp_path / "compiled.py"
+    output.write_bytes(b"previous artifact\n")
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    with output.open("ab") as stdout, os.fdopen(write_fd, "wb") as stderr:
+        result = subprocess.run(
+            [sys.executable, "-m", "ansiroll.cli", "compile", str(tmp_path / "play.yml"), "-o", str(output)],
+            stdout=stdout, stderr=stderr, timeout=10,
+        )
+    assert result.returncode == 2
+    assert output.read_bytes() == b"previous artifact\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor metadata")
+def test_file_compile_accepts_separate_diagnostics_without_null_device(monkeypatch, cli_os, tmp_path):
+    output = tmp_path / "compiled.py"
+    playbook = tmp_path / "play.yml"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+
+    def path_stat(path):
+        if path == os.devnull:
+            raise FileNotFoundError(errno.ENOENT, "no null device")
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", path_stat)
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_fd = log.fileno()
+        terminal = Namespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(4, 1), st_dev=1, st_ino=2)
+        monkeypatch.setattr(cli_os, "fstat", lambda fd: terminal if fd == log_fd else os.fstat(fd))
+        monkeypatch.setattr(sys, "stderr", log)
+        assert cli.main(["compile", str(playbook), "-o", str(output)]) == 0
+        log.seek(0)
+        assert f"ansiroll: compiled {playbook} -> {output}" in log.read()
+    assert output.read_text() == "pass\n"
+
+
+@pytest.mark.parametrize("late_destination", ["output", "manifest", "separate"])
+def test_file_compile_rechecks_stderr_on_caught_compiler_error(monkeypatch, cli_os, tmp_path, late_destination):
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_info = os.fstat(log.fileno())
+        aliases = {"output": str(output), "manifest": str(manifest)}
+        monkeypatch.setattr(sys, "stderr", log)
+
+        def changed_stat(path):
+            if path == aliases.get(late_destination):
+                return log_info
+            return os.stat(path)
+
+        def compile_playbook(*args, **kwargs):
+            monkeypatch.setattr(cli_os, "stat", changed_stat)
+            raise ValueError("mock compiler error")
+
+        monkeypatch.setattr(cli, "compile_playbook", compile_playbook)
+        assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", str(output), "-m", str(manifest)]) == 2
+        log.seek(0)
+        assert log.read() == ("ansiroll: mock compiler error\n" if late_destination == "separate" else "")
+
+
 @pytest.mark.parametrize("destination", ["output", "manifest"])
 def test_file_compile_reports_invalid_destination(monkeypatch, tmp_path, capsys, destination):
     output = str(tmp_path / "compiled.py")

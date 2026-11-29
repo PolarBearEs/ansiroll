@@ -74,7 +74,12 @@ def _same_stream(first, second):
 
 
 def _discard_stream(stream):
-    return stat.S_ISCHR(stream.st_mode) and _same_stream(stream, os.stat(os.devnull))
+    if not stat.S_ISCHR(stream.st_mode):
+        return False
+    try:
+        return _same_stream(stream, os.stat(os.devnull))
+    except OSError:
+        return False
 
 
 def _manifest_for_stdout(path, stdout_fd):
@@ -571,10 +576,35 @@ def _write_optional_compile_diagnostic(message):
         return
     try:
         fd = _python_stream_fd(stderr)
-        if fd is None or not _fd_is_read_only(fd):
+        if fd is not None and _fd_is_read_only(fd):
+            return
+        if os.name == "posix" and fd == 2 and stderr is sys.__stderr__:
+            # A failed buffered write could retry at interpreter shutdown.
+            remaining = memoryview(message.encode(stderr.encoding, stderr.errors))
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    break
+                remaining = remaining[written:]
+        else:
             stderr.write(message)
     except (OSError, ValueError):
         pass
+
+
+def _file_compile_paths(args):
+    paths = [("output path", args.output)]
+    if args.manifest:
+        paths.append(("manifest path", args.manifest))
+    return paths
+
+
+def _report_file_compile_diagnostic(args, message):
+    try:
+        _check_file_diagnostics(paths=_file_compile_paths(args), stderr_only=True)
+    except (_FileDiagnosticConflict, OSError, ValueError):
+        return
+    _write_optional_compile_diagnostic(message)
 
 
 def _guard_file_compile(compile_command):
@@ -583,25 +613,16 @@ def _guard_file_compile(compile_command):
         if stdout is not None:
             return compile_command(args, stdout)
 
-        paths = [("output path", args.output)]
-        if args.manifest:
-            paths.append(("manifest path", args.manifest))
         try:
             try:
-                _check_file_diagnostics(paths=paths)
+                _check_file_diagnostics(paths=_file_compile_paths(args))
             except OSError:
                 return 2  # Separation could not be established.
             return compile_command(args, stdout)
         except _FileDiagnosticConflict as ex:
             # An error on the conflicting stderr would also reach the artifact.
             if ex.stream == "stdout":
-                try:
-                    # Descriptor validation can fail after either path changes.
-                    _check_file_diagnostics(paths=paths, stderr_only=True)
-                except (_FileDiagnosticConflict, OSError, ValueError):
-                    pass  # Report only when stderr is available and known to be separate.
-                else:
-                    _write_optional_compile_diagnostic("ansiroll: %s\n" % ex)
+                _report_file_compile_diagnostic(args, "ansiroll: %s\n" % ex)
             return 2
 
     return compile_with_separate_diagnostics
@@ -787,6 +808,12 @@ def _cmd_compile(args, stdout=None):
     input_path = None
     input_stat = None
 
+    def report(message):
+        if stdout is None:
+            _report_file_compile_diagnostic(args, message)
+        else:
+            sys.stderr.write(message)
+
     def validate_input(info, name, path):
         if info is None or input_stat is None:
             return
@@ -818,12 +845,12 @@ def _cmd_compile(args, stdout=None):
         if stdout is None and args.manifest:
             _check_file_destinations(args.output, args.manifest)
     except ValueError as ex:
-        sys.stderr.write("ansiroll: %s\n" % ex)
+        report("ansiroll: %s\n" % ex)
         return 2
     try:
         extra_vars = _load_extra_vars(args.extra_vars, args.vault_password_file)
     except Exception as ex:
-        sys.stderr.write("ansiroll: invalid extra vars: %s\n" % ex)
+        report("ansiroll: invalid extra vars: %s\n" % ex)
         return 2
     try:
         source, manifest = compile_playbook(args.playbook, python_interpreter=args.interpreter,
@@ -839,7 +866,7 @@ def _cmd_compile(args, stdout=None):
         message = str(ex)
         if not message.startswith("ansiroll: "):
             message = "ansiroll: " + message
-        sys.stderr.write(message + "\n")
+        report(message + "\n")
         return 2
     try:
         check_input_destinations()
@@ -853,17 +880,13 @@ def _cmd_compile(args, stdout=None):
             stdout.write(encoded)
             stdout.flush()
     except (ValueError, _TruncatingReopenError) as ex:
-        sys.stderr.write("ansiroll: %s\n" % ex)
+        report("ansiroll: %s\n" % ex)
         return 2
-    message = (
+    report(
         "ansiroll: compiled %s -> %s (%d modules embedded, %d fallback tasks)\n"
         % (args.playbook, "stdout" if stdout is not None else args.output, len(manifest["modules"]),
            len(manifest["fallback_tasks"]))
     )
-    if stdout is None:
-        _write_optional_compile_diagnostic(message)
-    else:
-        sys.stderr.write(message)
     return 0
 
 
