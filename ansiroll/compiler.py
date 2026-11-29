@@ -25,7 +25,9 @@ from .embed import ModuleEmbedder
 from .loader import (
     COPY_ACTION_MODULES,
     _can_write_var,
+    _controller_config_values,
     _depends_on_vars,
+    _gather_timeout_dependencies,
     _is_templated,
     _loop_binding_names,
     _runtime_write_names,
@@ -124,6 +126,13 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                     % entry["unmodeled"][0])
     group_vars = load_adjacent_group_vars(playbook_path,
                                           vault_password_file=vault_password_file)
+    alias = group_vars.get("inventory_hostname")
+    if plays and _is_templated(alias):
+        lookups = {"env": set(), "config": set()}
+        _gather_timeout_dependencies(alias, group_vars, allow_controller=True, retain_mutable=True, lookups=lookups)
+        plays[0]["inventory_controller_env"] = {name: os.environ[name] for name in sorted(lookups["env"])
+                                                if name in os.environ}
+        plays[0]["inventory_controller_config"] = _controller_config_values(lookups["config"])
     frozen_vars, freeze_info = _resolve_frozen_vars(
         plays, group_vars, extra_vars or {}, bool(freeze_playbook_vars),
         set(freeze_vars or []),
