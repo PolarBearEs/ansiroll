@@ -1261,6 +1261,22 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+@pytest.mark.parametrize("method", ["items", "values"])
+def test_legacy_setup_magic_vars_lookup_returns_mapping_views(tmp_path, method):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'ready' if lookup('vars', 'vars').METHOD()[0] is undefined
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("METHOD", method))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
 @pytest.mark.parametrize(("assignment", "member", "captured"), [
     ("", "query('vars', 'vars')[0].label", {"selected.txt"}),
     ("", "q('vars', 'vars')[0][selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),

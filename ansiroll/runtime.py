@@ -3364,12 +3364,12 @@ class _PlayVarView(dict):
 
     def items(self):
         if self._resolve_setup_vars:
-            return [(key, self[key]) for key in self]
+            return {key: self[key] for key in self}.items()
         return dict.items(self)
 
     def values(self):
         if self._resolve_setup_vars:
-            return [self[key] for key in self]
+            return {key: self[key] for key in self}.values()
         return dict.values(self)
 
     def copy(self):
