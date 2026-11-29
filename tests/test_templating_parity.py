@@ -348,19 +348,22 @@ def test_implicit_gather_action_defaults_take_precedence_over_setup_defaults(tmp
 @pytest.mark.skipif(LEGACY_SETUP, reason="uses the modern setup action name")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_implicit_gather_action_consumes_parallel_and_drops_null_options(tmp_path, use_strategy):
+    # Core 2.12–2.15 used true for synchronous dispatch, even with just one fact module.
+    parallel = Version(__version__) < Version("2.16")
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: true
+  gather_subset: ['!all', '!min', distribution, platform]
   module_defaults:
     ansible.builtin.gather_facts:
-      parallel: false
+      parallel: PARALLEL
       filter: null
     ansible.builtin.setup:
       filter: [ansible_distribution]
   tasks:
     - debug:
         msg: "{{ 'filtered' if ansible_facts.distribution is defined and ansible_facts.hostname is undefined else 'unfiltered' }}"
-""", use_strategy=use_strategy)
+""".replace("PARALLEL", json.dumps(parallel)), use_strategy=use_strategy)
     assert messages == ["filtered"]
 
 
@@ -481,6 +484,26 @@ def test_implicit_setup_default_uses_controller_file_lookup(tmp_path, use_strate
     assert messages == ["filtered"]
 
 
+def test_implicit_setup_file_lookup_with_null_rstrip(tmp_path):
+    contents = "payload \t\n\n"
+    lookup = 'lookup("file", "strip-null.txt", rstrip=none)'
+    selected = f'"ansible_distribution" if {lookup} | length == {len(contents.rstrip())} else "ansible_hostname"'
+    expression = "{{ " + (selected if LEGACY_SETUP else f"[{selected}]") + " }}"
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  module_defaults:
+    SETUP_ACTION:
+      filter: 'FILTER_EXPRESSION'
+  tasks:
+    - debug:
+        msg: "{{ 'distribution' if ansible_facts.distribution is defined else 'hostname' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+                  .replace("FILTER_EXPRESSION", expression),
+        {"files/strip-null.txt": contents})
+    assert messages == ["distribution" if Version(__version__) >= Version("2.14") else "hostname"]
+
+
 @pytest.mark.parametrize("plugin", ["example.custom.file", "file"])
 def test_implicit_setup_does_not_capture_files_requested_by_custom_lookups(tmp_path, plugin):
     files = {"files/private.txt": "synthetic private contents\n"}
@@ -506,6 +529,31 @@ class LookupModule(LookupBase):
     )
     assert result.returncode == 0, result.stderr
     assert "synthetic private contents" not in result.stdout
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ("", " \tpayload"),
+    (', lstrip="false"', "payload" if LEGACY_SETUP else " \tpayload"),
+    (', rstrip=" OFF "', " \tpayload" if LEGACY_SETUP else " \tpayload \t\n"),
+    (', lstrip=" Y ", rstrip="t"', "payload"),
+], ids=["defaults", "false-lstrip", "false-rstrip", "true-options"])
+def test_implicit_setup_replays_file_lookup_strip_options(tmp_path, options, expected):
+    value = f'lookup("file", "strip-check.txt"{options})'
+    selected = f'"ansible_distribution" if {value} | length == {len(expected)} else "ansible_hostname"'
+    expression = "{{ " + (selected if LEGACY_SETUP else f"[{selected}]") + " }}"
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  module_defaults:
+    SETUP_ACTION:
+      filter: 'FILTER_EXPRESSION'
+  tasks:
+    - debug:
+        msg: "{{ 'distribution' if ansible_facts.distribution is defined else 'hostname' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+                  .replace("FILTER_EXPRESSION", expression),
+        {"files/strip-check.txt": " \tpayload \t\n"})
+    assert messages == ["distribution"]
 
 
 @pytest.mark.parametrize("source", ["play-vars", "vars-files"])
@@ -1529,6 +1577,47 @@ def test_pinning_reference_ansible_preserves_dependency_lookup_order(tmp_path, m
     assert result.stdout.strip() == "inherited"
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_standalone_file_lookup_preserves_line_endings(tmp_path, newline):
+    contents = newline.join(["first", "second", "", ""])
+    (tmp_path / "line-endings.txt").write_bytes(contents.encode("utf-8"))
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/line-endings.txt') }}"
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/line-endings.txt', rstrip=true) }}"
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/line-endings.txt', rstrip=false) }}"
+""")
+    stripped = "first" + newline + "second"
+    assert messages == [stripped, stripped, contents]
+
+
+def test_standalone_file_lookup_reads_utf8_in_ascii_locale(tmp_path):
+    contents = "café\r\n"
+    (tmp_path / "fixture.txt").write_bytes(contents.encode("utf-8"))
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/fixture.txt', rstrip=false) }}"
+""")
+    expected = _ansible(playbook, tmp_path)
+    assert expected[0] == [contents]
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0], encoding="utf-8")
+    env = dict(_env(), LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                            capture_output=True, encoding="utf-8", timeout=30)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr) == expected
+
+
 def test_untrusted_data_is_not_templated_again(tmp_path):
     msgs, _ = _assert_parity(tmp_path, r"""
 - hosts: localhost
@@ -1559,6 +1648,20 @@ def test_untrusted_data_is_not_templated_again(tmp_path):
     assert msgs[-1] == "BASE,BASE-2"
 
 
+def test_file_lookup_strips_trailing_whitespace_by_default(tmp_path):
+    contents = " \tpayload \t\nsecond line \t\n\n"
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt') }}"
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt', rstrip=False) }}"
+""", {"data.txt": contents})
+    assert messages == [" \tpayload \t\nsecond line", contents]
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_file_lookup_followed_by_another_template_segment(tmp_path, use_strategy):
     from ansible import constants as C
@@ -1576,6 +1679,72 @@ def test_file_lookup_followed_by_another_template_segment(tmp_path, use_strategy
 """, {"data.txt": "first"}, use_strategy=use_strategy)
     null_suffix = "None" if not MODERN_TEMPLATING and C.DEFAULT_JINJA2_NATIVE else ""
     assert messages == ["first/second", "first/" + null_suffix]
+
+
+def test_file_lookup_with_null_strip_options(tmp_path):
+    contents = " \tpayload \t\n\n"
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    null_strip: null
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt', lstrip=null_strip, rstrip=null_strip) }}"
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt', rstrip=false) }}"
+""", {"data.txt": contents})
+    expected_null = contents.rstrip() if Version(__version__) >= Version("2.14") else contents
+    assert messages == [expected_null, contents]
+
+
+@pytest.mark.parametrize(("option", "value"), [("lstrip", "[]"), ("rstrip", "{enabled: true}")])
+def test_file_lookup_with_container_strip_options(tmp_path, option, value):
+    contents = " \tpayload \t\n"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    strip_option: VALUE
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt', OPTION=strip_option) }}"
+""".replace("VALUE", value).replace("OPTION", option), {"data.txt": contents})
+    native, compiled = _ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)
+
+    if not LEGACY_SETUP and not MODERN_TEMPLATING:
+        for result in (native, compiled):
+            assert result.returncode != 0, result.stdout + result.stderr
+            assert "unhashable type" in result.stdout + result.stderr
+    else:
+        expected = contents.rstrip() if option == "lstrip" or LEGACY_SETUP else contents
+        for result in (native, compiled):
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert _summary(result.stdout, result.stderr)[0] == [expected]
+
+
+@pytest.mark.skipif(LEGACY_SETUP or MODERN_TEMPLATING, reason="Core 2.12–2.18 rejects container strip options")
+@pytest.mark.parametrize("error_mode", ["ignore", "warn"])
+def test_file_lookup_strip_coercion_honors_error_mode(tmp_path, error_mode):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    file_path: "{{ playbook_dir }}/data.txt"
+    invalid_strip: []
+  tasks:
+    - debug:
+        msg: >-
+          {{ 'missing' if lookup('file', file_path, rstrip=invalid_strip, errors='MODE') is none else 'present' }} /
+          {{ query('file', file_path, lstrip=invalid_strip, errors='MODE') | length }} /
+          {{ lookup('file', file_path, rstrip=invalid_strip, wantlist=true, errors='MODE') | length }}
+""".replace("MODE", error_mode), {"data.txt": "fixture"})
+    native = _ansible(path, tmp_path, raw=True)
+    compiled = _ansiroll(path, tmp_path, raw=True)
+    for result in (native, compiled):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _summary(result.stdout, result.stderr)[0] == ["missing / 0 / 0"]
+        assert ("unhashable type" in result.stderr) == (error_mode == "warn")
 
 
 def test_delegated_template_does_not_run_unused_block_lookups(tmp_path):
@@ -3575,7 +3744,7 @@ def test_dynamic_src_does_not_bake_a_file_shadowed_by_an_unbaked_dir(tmp_path):
         "roles/a/conf.j2": "role root",
         "templates/conf.j2": "playbook templates",
     })
-    assert "conf.j2" not in task["_baked"]
+    assert "playbook templates" not in task["_baked"].values()
     _ansible(playbook, tmp_path)
     assert dest.read_text() == "role root"
 
@@ -4507,6 +4676,44 @@ def test_inherited_conditions_are_evaluated_at_each_task(tmp_path):
     assert recap == ("6", "0", "0", "2", "1", "1", "5")
 
 
+@pytest.mark.parametrize(("action", "use_strategy"), [
+    ("include_tasks: child.yml", False),
+    ("include_role: {name: child}", False),
+    ("include_tasks: child.yml", True),
+], ids=["standalone-tasks", "standalone-role", "strategy-tasks"])
+@pytest.mark.parametrize(("items", "count"), [
+    ("[]", 0),
+    pytest.param("[first, second]", 2, marks=pytest.mark.skipif(
+        Version(__version__) < Version("2.11"), reason="Ansible 2.10 register covered separately")),
+], ids=["empty", "all-skipped"])
+def test_skipped_include_loop_aggregate_failed_key(tmp_path, monkeypatch, action, use_strategy, items, count):
+    if use_strategy:
+        monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+    child = "- debug: {msg: unexpected included body}\n"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: ITEMS
+      when: false
+      register: selected
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ [selected.failed | default('absent'), selected.skipped, selected.changed,
+              selected.results | length] | join('/') | lower }}
+""".replace("ACTION", action).replace("ITEMS", items), {
+        "child.yml": child,
+        "roles/child/tasks/main.yml": child,
+    }, use_strategy=use_strategy)
+    failed = "false" if Version(__version__) >= Version("2.21") else "absent"
+    assert messages == [f"{failed}/true/false/{count}"]
+    assert recap == ("1", "0", "0", "0", "1", "0", "0")
+
+
 @pytest.mark.parametrize("action", [
     "include_tasks: included.yml", "include_role: {name: r}",
 ], ids=["tasks", "role"])
@@ -4579,6 +4786,41 @@ def test_dynamic_include_when_uses_loop_item(tmp_path, action):
         "roles/r/tasks/main.yml": '- debug: {msg: "{{ item }}"}\n',
     })
     assert messages == ["allowed", "second"]
+
+
+@pytest.mark.parametrize(("action", "use_strategy"), [
+    ("include_tasks: child.yml", False),
+    ("include_role: {name: child}", False),
+    ("include_tasks: child.yml", True),
+], ids=["standalone-tasks", "standalone-role", "strategy-tasks"])
+def test_mixed_include_loop_register_failed_keys(tmp_path, monkeypatch, action, use_strategy):
+    if use_strategy:
+        monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+    child = '- debug: {msg: "ran {{ item }}"}\n'
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: [first, filtered, last]
+      when: item != 'filtered'
+      register: selected
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          failed keys: {{ [selected.failed | default('absent'),
+                           selected.results[0].failed | default('absent'),
+                           selected.results[1].failed | default('absent'),
+                           selected.results[2].failed | default('absent')] | join('/') | lower }}
+""".replace("ACTION", action), {
+        "child.yml": child,
+        "roles/child/tasks/main.yml": child,
+    }, use_strategy=use_strategy)
+    failed = "false" if Version(__version__) >= Version("2.21") else "absent"
+    assert messages == ["ran first", "ran last", "failed keys: " + "/".join([failed] * 4)]
+    assert recap[3:5] == ("0", "0")
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.11"),
@@ -4668,6 +4910,36 @@ def test_outer_rescue_drops_partial_include_bodies_but_keeps_handlers(tmp_path):
         "roles/role_probe/handlers/main.yml": "- name: included handler\n  debug: {msg: handler ran}\n",
     })
     assert messages == ["handler ran"]
+
+
+@pytest.mark.parametrize("action", [
+    "include_tasks: included.yml", "include_role: {name: r}",
+], ids=["tasks", "role"])
+def test_include_loop_register_preserves_aggregate_skipped_key(tmp_path, action):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: [first, skip, last]
+      when: item != 'skip'
+      register: mixed
+    - ACTION
+      loop: [first, last]
+      register: successful
+    - debug:
+        msg: "mixed skipped={{ mixed.skipped | default('missing') | lower }}"
+    - debug:
+        msg: "successful skipped={{ successful.skipped | default('missing') | lower }}"
+""".replace("ACTION", action), {
+        "included.yml": '- debug: {msg: "{{ item }}"}\n',
+        "roles/r/tasks/main.yml": '- debug: {msg: "{{ item }}"}\n',
+    })
+    skipped = "false" if Version("2.11") <= Version(__version__) < Version("2.21") else "missing"
+    assert messages == [
+        "first", "last", "first", "last",
+        f"mixed skipped={skipped}", f"successful skipped={skipped}",
+    ]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="older cores merge loop metadata into item status")
@@ -4806,6 +5078,94 @@ def test_no_log_include_register_remains_available_in_next_strategy_play(tmp_pat
         that: selected is skipped
 """, {"child.yml": "- debug: {msg: unexpected body}\n"}, use_strategy=True)
     assert messages == []
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="Core 2.21 separates include dispatch")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_modern_include_registers_exclude_dispatch_fields(tmp_path, use_strategy, monkeypatch):
+    monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: child.yml
+      register: task_single
+      no_log: true
+    - include_tasks: child.yml
+      loop: [first, skipped, second]
+      when: item != 'skipped'
+      loop_control:
+        break_when: "'include' in task_loop"
+      register: task_loop
+    - include_tasks: child.yml
+      loop: [{include: payload}]
+      loop_control: {loop_var: include}
+      register: named_include
+    - assert:
+        quiet: true
+        that:
+          - "task_single == {'changed': false, 'failed': false}"
+          - task_loop.results | length == 3
+          - task_loop.results[1] is skipped
+          - task_loop.results | selectattr('include', 'defined') | list | length == 0
+          - task_loop.results | selectattr('include_args', 'defined') | list | length == 0
+          - named_include.results[0].include.include == 'payload'
+    - debug: {msg: "validated same-play results"}
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        quiet: true
+        that:
+          - "task_single == {'changed': false, 'failed': false}"
+          - "'include' not in task_loop.results[2]"
+          - named_include.results[0].include.include == 'payload'
+    - debug: {msg: "validated later-play results"}
+""", {"child.yml": "- debug: {msg: task body}\n"}, use_strategy=use_strategy)
+    assert messages == ["task body"] * 4 + ["validated same-play results", "validated later-play results"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="Core 2.21 separates include dispatch")
+def test_modern_role_include_registers_exclude_dispatch_fields(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_role: {name: r}
+      register: single
+    - include_role: {name: r}
+      loop: [first, second]
+      register: multiple
+    - assert:
+        quiet: true
+        that:
+          - "single == {'changed': false, 'failed': false}"
+          - multiple.results | selectattr('include', 'defined') | list | length == 0
+          - multiple.results | selectattr('include_args', 'defined') | list | length == 0
+    - debug: {msg: "validated role results"}
+""", {"roles/r/tasks/main.yml": "- debug: {msg: role body}\n"})
+    assert messages == ["role body"] * 3 + ["validated role results"]
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy registered task filename")
+def test_legacy_task_include_register_keeps_filename(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: child.yml
+      register: single
+    - include_tasks: child.yml
+      loop: [first, second]
+      register: multiple
+    - assert:
+        quiet: true
+        that:
+          - single.include == 'child.yml'
+          - multiple.results | map(attribute='include') | list == ['child.yml', 'child.yml']
+    - debug: {msg: "validated legacy results"}
+""", {"child.yml": "- debug: {msg: task body}\n"})
+    assert messages == ["task body"] * 3 + ["validated legacy results"]
 
 
 @pytest.mark.parametrize("use_strategy", [False, True])
