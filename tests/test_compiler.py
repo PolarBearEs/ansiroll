@@ -494,6 +494,79 @@ def test_standalone_delegated_facts_select_vars_files_in_later_play(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_standalone_fact_replay_preserves_host_binding_for_handler_name(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("""hostvars:
+  other: "{{ entry }}"
+entry: {site: inventory}
+""")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: localhost
+      delegate_facts: true
+    - debug: {msg: notify}
+      changed_when: true
+      notify: run task
+  handlers:
+    - name: 'run {{ hostvars.other.site }}'
+      vars: {entry: {site: task}}
+      debug: {msg: handler reached}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "handler reached" in result.stdout
+
+
+def test_standalone_raw_state_keeps_unread_host_templates(tmp_path):
+    from ansiroll import compile_playbook
+    from ansiroll.runtime import STATE_MARKER, STATS_MARKER
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("""hostvars:
+  other: "{{ hostvars }}"
+  localhost:
+    ansible_facts: "{{ existing_facts }}"
+existing_facts:
+  copied: ordinary
+  pending: "{{ missing }}"
+""")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact:
+        saved: fixture
+        cacheable: true
+      delegate_to: localhost
+      delegate_facts: true
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)],
+                            env=dict(os.environ, ANSIROLL_HOST="worker", ANSIROLL_RAW="1"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    frames = dict(line.split(" ", 1) for line in result.stdout.splitlines() if line.startswith("__ANSIROLL_"))
+    state = json.loads(frames[STATE_MARKER])
+    hostvars = state["vars"]["hostvars"]
+    assert hostvars["other"] == "{{ hostvars }}"
+    assert hostvars["localhost"] == {
+        "saved": "fixture",
+        "ansible_facts": {"saved": "fixture", "copied": "ordinary", "pending": "{{ missing }}"},
+    }
+    assert json.loads(frames[STATS_MARKER])["stats"]["ok"] == 1
+
+
 def test_standalone_merges_delegated_cached_facts_into_templated_namespace(tmp_path):
     from ansiroll import compile_playbook
 

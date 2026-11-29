@@ -2667,14 +2667,14 @@ class _StandaloneHostFactBinding:
         self.writes = writes
         self.merge_cached = merge_cached
 
-    def resolve(self, runtime, ctx):
+    def resolve(self, runtime, ctx, *, snapshot=False):
         resolved = runtime.templater.render_string(self.source, ctx) if isinstance(self.source, str) else self.source
         target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
         cached = target.get("ansible_facts")
         target.update(self.writes)
         if self.merge_cached and cached is not None and isinstance(self.writes.get("ansible_facts"), dict):
-            target["ansible_facts"] = _StandaloneHostFactBinding(
-                self.host, cached, self.writes["ansible_facts"], False)
+            binding = _StandaloneHostFactBinding(self.host, cached, self.writes["ansible_facts"], False)
+            target["ansible_facts"] = binding.resolve(runtime, ctx) if snapshot else binding
         return target
 
 
@@ -6724,13 +6724,7 @@ class Runtime:
         # The controller snapshot predates include_vars/set_fact/register
         # changes made by this long-lived agent. Refresh this host's entry
         # for every task while preserving other hosts from the snapshot.
-        if self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict):
-            # Keep other hosts' bindings lazy until a task actually reads them.
-            hostvars = dict(dict.items(hostvars))
-            host_view = self.templater.resolve_variable("hostvars", hostvars, ctx)
-        else:
-            hostvars = dict(hostvars) if isinstance(hostvars, dict) else {}
-            host_view = hostvars
+        hostvars, host_view = self._hostvars_for_scope(hostvars, ctx)
         current = dict(host_view.get(self.host) or {})
         inventory_order = tuple(current)
         host_task_bindings = {}
@@ -8838,6 +8832,25 @@ class Runtime:
         ctx = self.ctx({"hostvars": self.vars.get("hostvars") or {}})
         self.vars["hostvars"] = self._standalone_delegated_hostvars(ctx, dynamic=True)
 
+    def _hostvars_for_scope(self, hostvars, ctx):
+        if self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict):
+            # Resolve only the local entry when building an execution context.
+            raw = dict(dict.items(hostvars))
+            return raw, self.templater.resolve_variable("hostvars", raw, ctx)
+        raw = dict(hostvars) if isinstance(hostvars, dict) else {}
+        return raw, raw
+
+    def _state_vars(self):
+        hostvars = self.vars.get("hostvars")
+        if not (self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict)):
+            return self.vars
+        ctx = hostvars._render_ctx()
+        snapshot = {
+            host: value.resolve(self, ctx, snapshot=True) if isinstance(value, _StandaloneHostFactBinding) else value
+            for host, value in dict.items(hostvars)
+        }
+        return {**self.vars, "hostvars": snapshot}
+
     def _standalone_delegated_hostvars(self, ctx, *, dynamic):
         source = ctx["hostvars"]
         if isinstance(source, str):
@@ -8996,8 +9009,8 @@ class Runtime:
                 ctx.setdefault("omit", _OMIT)
                 for key in ("__ansiroll_controller_env", "__ansiroll_controller_config"):
                     ctx[key] = self.vars.get(key) or {}
-                hostvars = dict(self.vars.get("hostvars") or {})
-                current = dict(hostvars.get(self.host) or self._initial_host_vars)
+                hostvars, host_view = self._hostvars_for_scope(self.vars.get("hostvars"), ctx)
+                current = dict(host_view.get(self.host) or self._initial_host_vars)
                 current.pop("hostvars", None)
                 current.update(self._module_fact_layer)
                 current.update(self._include_vars_layer)
@@ -9962,7 +9975,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
     if not pretty:
         # Emit the accumulated var state + pending handler notifications so a controller
         # can carry them into the next segment (segment-driven delegation).
-        state = {"vars": rt.vars if rt else host_vars, "notified": rt.notified if rt else []}
+        state = {"vars": rt._state_vars() if rt else host_vars, "notified": rt.notified if rt else []}
         if _contains_typed_mapping_keys(state["vars"]):
             packed = _pack_include_value(state["vars"])
             state["vars"] = packed["value"]
