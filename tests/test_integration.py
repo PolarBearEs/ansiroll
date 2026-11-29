@@ -6964,6 +6964,12 @@ def test_compiled_legacy_native_become_uses_controller_macro_capture(tmp_path, m
     - ping:
       become: >-
         {% macro flag(value) %}{{ value }}{% endmacro %}{{ flag("False") is string }}
+    - ping:
+      become: >-
+        {% macro flagged(v) %}{{ v | string }}{% endmacro %}
+        {% macro bare(v) %}{{ v }}{% endmacro %}{{ flagged('None') != bare('None') }}
+    - ping:
+      become: null
 """)
     source, _ = compile_playbook(str(playbook))
     artifact = tmp_path / "compiled.py"
@@ -6971,7 +6977,8 @@ def test_compiled_legacy_native_become_uses_controller_macro_capture(tmp_path, m
     probe = """import json, runpy, sys
 compiled = runpy.run_path(sys.argv[1])
 play, = compiled["PLAYS"]
-runtime = compiled["Runtime"]({}, "", {"inventory_hostname": "localhost"}, on_result=lambda frame: None)
+inventory = {"inventory_hostname": "localhost", "ansible_become": "{# guard #}{{ 1.0 }}"}
+runtime = compiled["Runtime"]({}, "", inventory, on_result=lambda frame: None)
 observed = []
 
 def run_module(action, args, become=False):
@@ -6986,7 +6993,8 @@ print(json.dumps([play["controller_config"]["ansiroll_native_capture"], observed
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     native_capture = hasattr(NativeEnvironment, "concat")
-    assert json.loads(result.stdout) == [native_capture, [not native_capture], False]
+    expected_flags = [not native_capture, native_capture and _core_version() >= (2, 13), True]
+    assert json.loads(result.stdout) == [native_capture, expected_flags, False]
 
 
 def test_strategy_distinguishes_null_and_unset_check_mode(tmp_path):

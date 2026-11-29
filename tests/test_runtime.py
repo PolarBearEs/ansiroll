@@ -117,6 +117,30 @@ def test_legacy_native_become_uses_controller_capture_semantics(
         assert rt._execution_flag(task, "become_override", rt.ctx(), False) == (expected, False)
 
 
+@pytest.mark.parametrize(("core_version", "expected"), [("2.10.17", False), ("2.12.10", False), ("2.13.13", True)])
+@pytest.mark.parametrize("capture", [
+    ("{% macro flagged(v) %}{{ v | string }}{% endmacro %}"
+     "{% macro bare(v) %}{{ v }}{% endmacro %}{{ flagged('None') != bare('None') }}"),
+    ("{% set flagged %}{{ seed | string }}{% endset %}"
+     "{% set bare %}{{ seed }}{% endset %}{{ flagged != bare }}"),
+])
+def test_legacy_native_become_uses_native_concat_for_captures(monkeypatch, core_version, expected, capture):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", core_version)
+    config = {"DEFAULT_JINJA2_NATIVE": True, "ansiroll_native_capture": True}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "seed": "None"})
+    assert rt._execution_flag({"become_override": capture}, "become_override", rt.ctx(), False) == (expected, False)
+    # The final render still honors Ansible's string-filter marker.
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag({"become_override": "{# guard #}{{ seed | string }}"}, "become_override", rt.ctx(), False)
+
+
+def test_legacy_native_nullable_become_renders_inventory_as_a_native_value(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    config = {"DEFAULT_JINJA2_NATIVE": True}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "ansible_become": "{# guard #}{{ 1.0 }}"})
+    assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (True, True)
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 

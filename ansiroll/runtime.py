@@ -3665,8 +3665,22 @@ def _concat_legacy_keyword_segments(nodes):
     if not parts:
         return None
     value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
-    # Macros consume native concatenation before the outer render completes.
     return _finalize_legacy_native_text(value, "")
+
+
+def _concat_legacy_jinja_capture(nodes):
+    import ast
+
+    parts = list(nodes)
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    if isinstance(value, str):
+        try:
+            return ast.literal_eval(ast.parse(value, mode="eval"))
+        except (ValueError, SyntaxError, MemoryError):
+            pass
+    return value
 
 
 def _finalize_text_segment(context, value):
@@ -4225,11 +4239,7 @@ def _finalize_file_value(value, *, preserve_omit=False):
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
-        if self.environment._ansiroll_legacy_text_capture:
-            # Jinja 2.11's generated buffers use the global text concatenator.
-            self.writeline("concat = ''.join")
-        else:
-            self.writeline("concat = environment.concat")
+        self.writeline("concat = environment._ansiroll_keyword_capture")
 
     def _output_child_to_const(self, node, frame, finalize):
         if not isinstance(node, jinja2.nodes.TemplateData) and not (
@@ -5004,6 +5014,13 @@ class _Templater:
                 keyword_env.keep_trailing_newline = False
                 keyword_env.trim_blocks = True
                 keyword_env.concat = _concat_keyword_segments if native_keyword else _concat_legacy_keyword_segments
+                # The generated buffers use Jinja's concatenator through Core
+                # 2.12. The outer keyword still uses Ansible's final conversion.
+                keyword_env._ansiroll_keyword_capture = keyword_env.concat
+                if text_capture:
+                    keyword_env._ansiroll_keyword_capture = "".join
+                elif legacy_native_keyword and not _core_at_least(2, 13):
+                    keyword_env._ansiroll_keyword_capture = _concat_legacy_jinja_capture
                 keyword_env.finalize = _concretize
                 keyword_env.code_generator_class = (
                     _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
@@ -7474,7 +7491,8 @@ class Runtime:
             if not (self.delegate_fn and task.get("delegate_to")):
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
-                    value = _fail_on_undef(self.template(inventory_become, self._check_mode_template_context(ctx)))
+                    inventory_ctx = self._check_mode_template_context(ctx, become=not omitted)
+                    value = _fail_on_undef(self.template(inventory_become, inventory_ctx))
                     return _boolean(value, strict=True), True
             # Delegated null and omitted flags both defer to target inventory.
             return value is not None and _boolean(value, strict=True), True
