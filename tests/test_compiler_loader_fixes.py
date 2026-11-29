@@ -985,7 +985,7 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("changed", [None, "directory", "source"])
-@pytest.mark.parametrize("spelling", ["canonical", "dot", "linked-file", "linked-tree"])
+@pytest.mark.parametrize("spelling", ["canonical", "dot", "linked-file", "linked-tree", "linked-sibling"])
 def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, monkeypatch, changed, spelling):
     import errno
 
@@ -994,10 +994,16 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
     anchor = tmp_path / "search-only" / "templates"
     anchor.mkdir(parents=True)
     source = anchor / "app.j2"
+    opened_anchor = anchor
     if spelling == "linked-file":
         target = anchor / "payload.txt"
         target.write_text("ordinary fixture")
         source.symlink_to(target.name)
+    elif spelling == "linked-sibling":
+        opened_anchor = anchor.with_name("shared")
+        opened_anchor.mkdir()
+        (opened_anchor / "payload.txt").write_text("ordinary fixture")
+        source.symlink_to("../shared/payload.txt")
     else:
         source.write_text("ordinary fixture")
     if spelling == "linked-tree":
@@ -1005,7 +1011,7 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
         logical_tree.symlink_to(anchor.name, target_is_directory=True)
     else:
         logical_tree = anchor
-    checks = {"directory": anchor.stat(), "source": source.stat()}
+    checks = {"directory": opened_anchor.stat(), "source": source.stat()}
     original_open, original_fstat = os.open, os.fstat
 
     def open_search_only(path, flags, *args, **kwargs):

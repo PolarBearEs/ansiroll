@@ -4110,10 +4110,17 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
             try:
                 opener = _open_linked_role_source
                 selected = None
-                if tree_info is not None and _visible_below(resolved, tree_root):
+                if tree_info is not None:
                     # Match the candidate selected through the authored path.
                     selected = os.stat(path)
-                    opener = partial(opener, anchor=tree_root, anchor_info=tree_info)
+                    if _visible_below(resolved, tree_root):
+                        anchor, anchor_info = tree_root, tree_info
+                    else:
+                        # The link stays inside the playbook root, but its
+                        # target is reached through a different directory.
+                        anchor = os.path.dirname(resolved)
+                        anchor_info = os.stat(anchor, follow_symlinks=False)
+                    opener = partial(opener, anchor=anchor, anchor_info=anchor_info)
                 with _checked_role_source(resolved, opener=opener) as (fh, st):
                     if selected is not None and not os.path.samestat(selected, st):
                         raise OSError("source changed during lookup")
