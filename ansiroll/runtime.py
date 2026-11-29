@@ -3642,12 +3642,16 @@ def _finalize_text_segment(context, value):
     return _concretize(value)
 
 
+def _finalize_legacy_inline_segment(context, value):
+    value = _finalize_text_segment(context, value)
+    return list(value) if isinstance(value, KeysView) else value
+
+
 def _finalize_inline_block_segment(context, value):
-    value = _finalize_text_segment(context, value) if _legacy_templating() else _concretize(value)
+    value = _finalize_legacy_inline_segment(context, value) if _legacy_templating() else _concretize(value)
     if context.eval_ctx.autoescape:
         return str(jinja2.runtime.escape(value))
-    # Key-view output has its own compatibility rules.
-    return str(value) if isinstance(value, KeysView) else value
+    return list(value) if isinstance(value, KeysView) else value
 
 
 def _legacy_inline_text_as_data(text):
@@ -4301,6 +4305,13 @@ class _KeywordContext(_AnsirollContext):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
 
 
+class _ModernInlineContext(_AnsirollContext):
+    def call(__self, __obj, *args, **kwargs):
+        value = super().call(__obj, *args, **kwargs)
+        # Modern Core exposes a list to filters and formatting operations.
+        return list(value) if isinstance(value, KeysView) else value
+
+
 class _PluginDict(dict):
     """env.filters/env.tests replacement that reports plugins which exist but
     failed to load, with Ansible's error message."""
@@ -4417,6 +4428,7 @@ class _Templater:
         self._inline_comment_templates = {}
         self._file_environments = {}
         self._inline_block_environments = {}
+        self._inline_key_environments = {}
         self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
@@ -5010,6 +5022,19 @@ class _Templater:
             env = self._strict_conditional_env if strict else self._conditional_env
         else:
             env = self._strict_env if strict else self.env
+        ordinary_inline = (file_newline is None and check_mode_template is None
+                           and not loop_control and not ctx.get(_TEMPLATE_FILE_TEXT))
+        inline_keys = ordinary_inline and _core_at_least(2, 10)
+        if inline_keys:
+            if env not in self._inline_key_environments:
+                inline_env = env.overlay()
+                if _legacy_templating():
+                    pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                    inline_env.finalize = pass_context(_finalize_legacy_inline_segment)
+                else:
+                    inline_env.context_class = _ModernInlineContext
+                self._inline_key_environments[env] = inline_env
+            env = self._inline_key_environments[env]
         native_file = file_newline is not None and not _legacy_templating()
         if native_keyword:
             if env not in self._keyword_environments:
@@ -5051,10 +5076,8 @@ class _Templater:
         if (not legacy_header and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        ordinary_inline = (expr is None and file_newline is None and check_mode_template is None
-                           and not loop_control and not ctx.get(_TEMPLATE_FILE_TEXT))
         comments_only = False
-        if ordinary_inline and "{#" in text:
+        if ordinary_inline and expr is None and "{#" in text:
             if text not in self._inline_comment_templates:
                 try:
                     # Delimiters inside a comment have no meaning of their own.
@@ -5064,7 +5087,7 @@ class _Templater:
                 except jinja2.TemplateSyntaxError as e:
                     return _captured_jinja_error(e, syntax=True)
             comments_only = self._inline_comment_templates[text]
-        inline_block = ordinary_inline and not comments_only and _core_at_least(2, 10) and "{%" in text
+        inline_block = inline_keys and expr is None and not comments_only and "{%" in text
         if comments_only:
             if env not in self._inline_comment_environments:
                 overlay = env.overlay(trim_blocks=True)
@@ -5148,6 +5171,8 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if inline_keys and isinstance(result, KeysView):
+                result = list(result)
             if comments_only:
                 result = _comment_template_result(result, text, ctx)
             elif inline_block and isinstance(result, str) and not isinstance(result, _Omit):

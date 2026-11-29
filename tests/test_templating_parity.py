@@ -98,6 +98,48 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
     return expected
 
 
+@pytest.mark.parametrize("native", ["true"] if MODERN_TEMPLATING else ["true", "false"])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_ordinary_inline_key_view_rendering(tmp_path, monkeypatch, native, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", native)
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native == "true")
+    playbook = """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    source: {alpha: 1, beta: 2}
+    bare: "{{ source.keys() }}"
+    stringified: "{{ source.keys() | string }}"
+    formatted: "{% set view = source.keys() %}{{ '%s' | format(view) }}"
+  tasks:
+    - debug:
+        msg: "Keys: {{ source.keys() }}"
+    - debug:
+        msg: "{% set d = source %}Keys: {{ d.keys() }}."
+    - debug:
+        msg: "String: {{ stringified }}"
+    - debug:
+        msg: "Format: {{ formatted }}"
+    - debug:
+        msg: "JSON: {{ bare | to_json }}"
+"""
+    expected_keys = "['alpha', 'beta']" if MODERN_TEMPLATING else "dict_keys(['alpha', 'beta'])"
+    expected = ["Keys: ['alpha', 'beta']", "Keys: ['alpha', 'beta'].",
+                "String: " + expected_keys, "Format: " + expected_keys, 'JSON: ["alpha", "beta"]']
+    if MODERN_TEMPLATING:
+        playbook += """
+    - vars:
+        keys: "{% set d = source %}{% set view = d.keys() %}{{ view }}"
+      debug:
+        msg: "JSON: {{ keys | to_json }}"
+"""
+        expected.append('JSON: ["alpha", "beta"]')
+    messages, recap = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
+    assert messages == expected
+    assert recap == (str(len(expected)), "0", "0", "0", "0", "0", "0")
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
 def test_ordinary_inline_blocks_preserve_output_types(tmp_path, monkeypatch, use_strategy, native):

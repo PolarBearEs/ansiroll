@@ -344,6 +344,43 @@ runtime.agent_main()
     assert frames["delegate_play_var_result"]["fallback"]["value"] == run_date + "|" + mtime
 
 
+@pytest.mark.parametrize("version", ["2.10.17", "2.21.1"])
+def test_inline_keys_preserve_lazy_values_and_other_render_modes(monkeypatch, version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    templater = Runtime({}, "", {}).templater
+    calls = []
+    templater.env.globals["lookup"] = lambda name: calls.append(name) or name
+    templater.env.globals["is_list"] = lambda value: isinstance(value, list)
+    ctx = {"source": {"alpha": "{{ lookup('unused') }}"}}
+    assert templater.render_string("Keys: {{ source.keys() }}", ctx) == "Keys: ['alpha']"
+    text = "Keys: {{ source.keys() | string }}"
+    original_text = "Keys: dict_keys(['alpha'])"
+    inline_text = "Keys: ['alpha']" if version == "2.21.1" else original_text
+    assert templater.render_string(text, ctx) == inline_text
+    assert templater.render_string(text, ctx, file_newline="\n") == original_text
+    for keyword_mode in (False, True):
+        assert templater.render_string(text, {**ctx, runtime._CHECK_MODE_TEMPLATE: keyword_mode}) == original_text
+    assert templater.render_string(text, ctx) == inline_text
+    assert templater.render_string("{{ is_list(source.keys()) }}", ctx) is (version == "2.21.1")
+    assert calls == []
+
+
+def test_inline_key_views_keep_conditional_cache_separate_from_keywords(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    templater.env.globals["is_list"] = lambda value: isinstance(value, list)
+    ctx = {"source": {"alpha": 1}}
+    templater._untrusted_task_interpolation = False
+    text = "{{ [is_list(source.keys())] }}"
+    assert templater.render_string(text, ctx) == [True]
+    assert templater.render_string(text, {**ctx, runtime._CHECK_MODE_TEMPLATE: True}) == [False]
+    assert templater.render_string(text, {**ctx, runtime._CHECK_MODE_TEMPLATE: False}) == [False]
+
+
 def test_lookup_followed_by_another_template_segment_renders_as_text():
     templater = Runtime({}, "", {}).templater
     calls = []
