@@ -5324,11 +5324,38 @@ def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkey
       when: "{{ (('2 ' + '== 2') if true else 'false',) }}"
     - debug: {msg: selected-tuple}
       when: "{{ ('1 == 1',) if true else ('1 == 2',) }}"
+    - debug: {msg: list-selected-tuple}
+      when: "{{ ('1 == 1',) if 1 in [1, 2] else ('1 == 2',) }}"
+    - debug: {msg: dict-selected-tuple}
+      when: "{{ ('1 == 1',) if 'selected' in {'selected': 1} else ('1 == 2',) }}"
     - debug: {msg: uppercase-variable-in-tuple}
       when: "{{ ('TRUE',) }}"
     - debug: {msg: false-list}
       when: '{{ [false] }}'
 """, use_strategy=use_strategy)
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core tracks expression trust")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_scalar_assert_rejects_untrusted_mapping_keys(tmp_path, use_strategy):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    mapping:
+      !unsafe '1 == 1': fixture
+  tasks:
+    - assert:
+        that: "{{ mapping.keys() }}"
+      ignore_errors: true
+    - assert:
+        that: "{{ {'1 == 1': 1}.keys() }}"
+      ignore_errors: true
+    - debug:
+        msg: "{{ mapping.keys() | first }}"
+""", use_strategy=use_strategy)
+    assert messages == ["1 == 1"]
+    assert recap[-1] == "2"
 
 
 @pytest.mark.skipif(not Version("2.17") <= Version(__version__) < Version("2.18"),

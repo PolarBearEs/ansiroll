@@ -4153,7 +4153,9 @@ def _resume_scoped_generator(generator, templater, converted):
 
 
 def _normalize_modern_keys(value):
-    return list(value) if isinstance(value, KeysView) and _core_at_least(2, 19) else value
+    if isinstance(value, KeysView) and _core_at_least(2, 19):
+        return [key if isinstance(key, _Omit) else _mark_unsafe_key(key, condition_text=True) for key in value]
+    return value
 
 
 def _wrap_filter(fn):
@@ -4489,7 +4491,7 @@ def _matches_authored_tuple_text(environment, source, value):
     if len(body) != 1 or not isinstance(body[0], nodes.Output) or len(body[0].nodes) != 1:
         return False
     member = body[0].nodes[0]
-    pure = (nodes.Const, nodes.Tuple, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
+    pure = (nodes.Const, nodes.Tuple, nodes.List, nodes.Dict, nodes.Pair, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
             nodes.Compare, nodes.Operand, nodes.CondExpr)
     # as_const can execute filters and tests. Only fold literal operators.
     if not isinstance(member, pure) or any(not isinstance(child, pure) for child in member.find_all(nodes.Node)):
@@ -5269,7 +5271,7 @@ class _Templater:
             # Core exposes a returned key view as a list. Iterating just
             # the keys keeps unused mapping values lazy.
             if file_newline is None and isinstance(result, KeysView):
-                result = list(result)
+                result = list(result) if _legacy_templating() else _normalize_modern_keys(result)
                 if (not conditional_output and _legacy_templating() and expr is not None
                         and not legacy_bare and text != stripped):
                     tokens = list(env.lex(text))
