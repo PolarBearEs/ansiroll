@@ -6233,8 +6233,11 @@ class Runtime:
         if failure is not None or not (authored_flags or authored_vars):
             return no_log, {}, {}, failure
         try:
+            apply_ctx = self._check_mode_template_context(ctx)
             flags = {
-                key: self._execution_flag_value(value, ctx, check_mode=key == "check_mode")
+                key: self._execution_flag_value(
+                    value, apply_ctx if key == "become" and node.get("action") == "include_role" else ctx,
+                    check_mode=key == "check_mode")
                 for key, value in authored_flags.items()
             }
             for key, value in flags.items():
@@ -6244,7 +6247,7 @@ class Runtime:
                     if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
                         inherited = _OmittedApplyBecome(inherited)
                     flags[key] = inherited
-            applied_vars = _setup_omit(self.template(authored_vars, self._check_mode_template_context(ctx)))
+            applied_vars = _setup_omit(self.template(authored_vars, apply_ctx))
         except Exception as ex:
             return no_log or "no_log" in authored_flags, {}, {}, {
                 "failed": True, "changed": False, "msg": str(ex),
@@ -7359,16 +7362,24 @@ class Runtime:
                 task.get(key + "_on_omit", default), ctx)
             if isinstance(fallback, _OmittedApplyBecome):
                 fallback = fallback.fallback
-            if check_mode and fallback == "invocation":
+            if key == "become_override":
+                # Core validates the restored keyword before applying inventory
+                # settings. An apply binding can supply an include-time value.
+                try:
+                    value = fallback is not None and _boolean(fallback, strict=True)
+                except TypeError as ex:
+                    raise ValueError("invalid inherited become value") from ex
+                if not (self.delegate_fn and task.get("delegate_to")):
+                    inventory_become = ctx.get("ansible_become")
+                    if inventory_become is not None:
+                        value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
+                        return _boolean(value, strict=True), omitted
+            elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
-            if check_mode and fallback == "invalid":
+            elif check_mode and fallback == "invalid":
                 raise ValueError("invalid inherited check_mode value")
-            value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
-            if key == "become_override" and not (self.delegate_fn and task.get("delegate_to")):
-                inventory_become = ctx.get("ansible_become")
-                if inventory_become is not None:
-                    value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
-                    return _boolean(value, strict=True), omitted
+            else:
+                value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
