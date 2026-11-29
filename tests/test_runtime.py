@@ -3743,6 +3743,64 @@ def test_legacy_include_loop_keeps_break_when_diagnostics_private(monkeypatch, c
 
 
 @pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
+@pytest.mark.parametrize("no_log", [False, "{{ item == 'private fixture' }}"])
+def test_include_loop_item_failure_censors_protected_register_diagnostic(monkeypatch, capsys, version, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["private fixture", "public fixture"],
+        when=["item != 'public fixture' or prior.item | regex_replace('absent', 'value', mandatory_count=1)"],
+        no_log=no_log, tasks=[],
+    )
+    rt, frames = run([include])
+    assert rt.failed
+    failed_item = next(frame for frame in frames if frame["status"] == "failed" and frame["is_item"])
+    assert failed_item["no_log"] is False
+    public = capsys.readouterr().err + repr([frame["result"] for frame in frames])
+    raw_message = rt.vars["prior"]["results"][1]["msg"]
+    assert "private fixture" in raw_message
+    if no_log:
+        assert "private fixture" not in public
+        assert "details censored due to no_log" in failed_item["result"]["msg"]
+        aggregate = next(frame for frame in frames if not frame["is_item"])
+        assert aggregate["include_register"]["value"]["results"][1]["msg"] == raw_message
+    else:
+        assert failed_item["result"]["msg"] == raw_message
+
+
+@pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
+@pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
+def test_include_loop_break_when_censors_private_neighbor_without_label(monkeypatch, capsys, version, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["public fixture", "private fixture"], loop_extended=True,
+        loop_break_when=["ansible_loop.nextitem | regex_replace('absent', 'value', mandatory_count=1)"],
+        no_log=no_log, tasks=[],
+    )
+    rt, frames = run([include])
+    assert rt.failed
+    register = rt.vars["prior"]
+    payload = register["results"][0] if version == "2.21.1" else register
+    key = "break_when_result" if version == "2.21.1" else "msg"
+    raw_message = payload[key]
+    assert "private fixture" in raw_message
+    public = capsys.readouterr().err + repr([frame["result"] for frame in frames])
+    if no_log:
+        assert "private fixture" not in public
+        assert "Failed to evaluate break_when: details censored due to no_log" in public
+        transported = frames[-1]["include_register"]["value"]
+        transported = transported["results"][0] if version == "2.21.1" else transported
+        assert transported[key] == raw_message
+    else:
+        assert "private fixture" in public
+
+
+@pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
 @pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
 def test_nested_include_labels_keep_enclosing_neighbors_private(monkeypatch, version, no_log):
     from ansiroll import runtime

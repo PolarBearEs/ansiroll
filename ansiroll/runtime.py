@@ -6284,7 +6284,7 @@ class Runtime:
         registered_items = []
         shared_register_items = {} if register and metadata_flags == (True, True) else None
         label_warnings = []
-        label_diagnostics = []
+        item_diagnostics = []
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
@@ -6325,8 +6325,11 @@ class Runtime:
                     result = {"changed": False, "failed": True, "msg": str(error)}
             else:
                 result = blocked
-            if _result_failed(result) and not _core_at_least(2, 19):
+            failed = _result_failed(result)
+            item_diagnostic = result.get("msg") if failed else None
+            if failed and not _core_at_least(2, 19):
                 legacy_failure = (result, ignored, item_no_log)
+                legacy_diagnostic = "item"
                 break
             # Older executors added loop metadata directly to the result before
             # aggregating item status and omitted failed on non-failing items.
@@ -6408,10 +6411,11 @@ class Runtime:
                 if (label_source or (unified_results and label is not item))
                 and (not unified_results or label is not None) else reported
             )
-            if label_diagnostic is not None or break_diagnostic is not None:
+            if not item_no_log and any(message is not None for message in (
+                    item_diagnostic, label_diagnostic, break_diagnostic)):
                 if presentation is reported:
                     presentation = _LoopItemResult(reported, reported.extended)
-                label_diagnostics.append((presentation, label_diagnostic, break_diagnostic, item_no_log))
+                item_diagnostics.append((presentation, item_diagnostic, label_diagnostic, break_diagnostic))
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars, label if not unified_results or label is not None
@@ -6430,7 +6434,8 @@ class Runtime:
             if (metadata_flags[0] or carries_register) and (aggregate_no_log or unchecked_items):
                 private_neighbors = True
             hide_labels = label_source and private_neighbors
-            hidden_error = "Failed to template loop_control label: details censored due to no_log"
+            hidden_item_error = "Include item failed: details censored due to no_log"
+            hidden_label_error = "Failed to template loop_control label: details censored due to no_log"
             hidden_break_error = "Failed to evaluate break_when: details censored due to no_log"
             if hide_labels:
                 # Formatting and filter diagnostics can erase a neighboring
@@ -6438,27 +6443,34 @@ class Runtime:
                 for (_, _, presentation, hidden), registered in zip(results, registered_items):
                     if not hidden and presentation is not registered and "_ansible_item_label" in presentation:
                         presentation["_ansible_item_label"] = "(label censored due to no_log)"
-            for presentation, diagnostic, break_error, hidden in label_diagnostics:
-                if hidden:
+            # A public item can read the previous register or extended loop
+            # metadata. Redact diagnostics on its callback copy.
+            for presentation, item_error, label_error, break_error in item_diagnostics:
+                if private_neighbors:
+                    if item_error is not None and presentation.get("msg") is item_error:
+                        presentation["msg"] = hidden_item_error
+                    if break_error is not None and presentation.get("break_when_result") is break_error:
+                        presentation["break_when_result"] = hidden_break_error
+                if label_error is None:
                     continue
-                if hide_labels and break_error is not None and presentation.get("break_when_result") is break_error:
-                    presentation["break_when_result"] = hidden_break_error
-                if diagnostic is None:
-                    continue
-                field, message = diagnostic
+                field, message = label_error
                 if field == "warnings":
                     if hide_labels:
                         warnings = presentation.get(field)
                         if type(warnings) is list and warnings and warnings[-1] is message:
-                            presentation[field] = warnings[:-1] + [hidden_error]
-                    self.on_warning(hidden_error if hide_labels else message)
+                            presentation[field] = warnings[:-1] + [hidden_label_error]
+                    self.on_warning(hidden_label_error if hide_labels else message)
                 elif hide_labels and presentation.get(field) is message:
-                    presentation[field] = hidden_error
+                    presentation[field] = hidden_label_error
             if legacy_failure is not None:
                 aggregate, ignored, failed_no_log = legacy_failure
                 aggregate_no_log = aggregate_no_log or failed_no_log
-                if hide_labels and legacy_diagnostic:
-                    message = hidden_break_error if legacy_diagnostic == "break_when" else hidden_error
+                if private_neighbors and legacy_diagnostic:
+                    message = {
+                        "item": hidden_item_error,
+                        "label": hidden_label_error,
+                        "break_when": hidden_break_error,
+                    }[legacy_diagnostic]
                     callback_result = {**aggregate, "msg": message}
                 selected.clear()
                 status = _status_of(aggregate)
@@ -6488,7 +6500,7 @@ class Runtime:
                         self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
-            report_no_log = aggregate_no_log or bool(hide_labels and label_diagnostics)
+            report_no_log = aggregate_no_log or bool(private_neighbors and item_diagnostics)
             if status != "ok":
                 self.emit(node, status, aggregate, ignored=ignored, name=name,
                           no_log=report_no_log, callback_result=callback_result)
