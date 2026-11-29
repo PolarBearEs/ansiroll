@@ -5306,6 +5306,7 @@ def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkey
     _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
+  vars: {"TRUE": false}
   tasks:
     - debug: {msg: false-tuple}
       when: '{{ (false,) }}'
@@ -5321,6 +5322,10 @@ def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkey
       when: "{{ ('1 ' ~ '== 1',) }}"
     - debug: {msg: selected-expression-tuple}
       when: "{{ (('2 ' + '== 2') if true else 'false',) }}"
+    - debug: {msg: selected-tuple}
+      when: "{{ ('1 == 1',) if true else ('1 == 2',) }}"
+    - debug: {msg: uppercase-variable-in-tuple}
+      when: "{{ ('TRUE',) }}"
     - debug: {msg: false-list}
       when: '{{ [false] }}'
 """, use_strategy=use_strategy)

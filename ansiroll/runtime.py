@@ -4489,16 +4489,13 @@ def _matches_authored_tuple_text(environment, source, value):
     if len(body) != 1 or not isinstance(body[0], nodes.Output) or len(body[0].nodes) != 1:
         return False
     member = body[0].nodes[0]
-    if not isinstance(member, nodes.Tuple) or len(member.items) != 1:
-        return False
-    item = member.items[0]
-    pure = (nodes.Const, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
+    pure = (nodes.Const, nodes.Tuple, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
             nodes.Compare, nodes.Operand, nodes.CondExpr)
     # as_const can execute filters and tests. Only fold literal operators.
-    if not isinstance(item, pure) or any(not isinstance(child, pure) for child in item.find_all(nodes.Node)):
+    if not isinstance(member, pure) or any(not isinstance(child, pure) for child in member.find_all(nodes.Node)):
         return False
     try:
-        return item.as_const() == value
+        return member.as_const() == (value,)
     except nodes.Impossible:
         return False
 
@@ -5773,7 +5770,7 @@ class Runtime:
                     raise UntrustedConditional(
                         "Encountered untrusted template or expression."
                     )
-                if boolean_text:
+                if boolean_text and not legacy_tuple_literal:
                     if not until or not modern:
                         result = _to_bool(result)
                 else:
