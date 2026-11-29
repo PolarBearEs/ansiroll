@@ -5714,6 +5714,29 @@ def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_tok
     assert "above threshold fixture" not in proc.stdout
 
 
+def test_standalone_debug_rejects_verbosity_that_resembles_a_legacy_omit_token(tmp_path, monkeypatch):
+    literal_token = "__omit_place_holder__" + "a" * 40
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text(json.dumps({"omit": literal_token}))
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: invalid verbosity fixture
+        verbosity: "{literal_token}"
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "invalid verbosity fixture" not in proc.stdout
+
+
 @pytest.mark.parametrize("override", ["disabled", 1])
 @pytest.mark.parametrize("source", ["launch", "group_vars"])
 def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypatch, override, source):
