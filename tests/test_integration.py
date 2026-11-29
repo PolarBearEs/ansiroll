@@ -10373,6 +10373,115 @@ DELEGATION
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+@pytest.mark.parametrize("final_action", ["set_fact", "debug"])
+def test_strategy_keeps_always_delegated_loop_facts(tmp_path, final_action):
+    from ansiroll.loader import _core_version
+
+    if not (2, 19) <= _core_version() < (2, 21):
+        pytest.skip("requires Core's legacy publication of templated loop actions")
+    final_item = ("{action: set_fact, args: {last: last}}"
+                  if final_action == "set_fact" else "{action: debug, args: {msg: last}}")
+    playbook = """- hosts: origin
+  connection: local
+  gather_facts: false
+  vars:
+    operation: {action: set_fact}
+  tasks:
+    - action: "{{ operation.action }}"
+      args: "{{ operation.args }}"
+      loop_control: {loop_var: operation}
+      loop:
+        - {action: set_fact, args: {discovered_interpreter_fixture: inert, ordinary_marker: local}}
+        - FINAL_ITEM
+      delegate_to: recipient
+    - assert:
+        that:
+          - ordinary_marker == 'local'
+          - hostvars.recipient.ordinary_marker is undefined
+          - discovered_interpreter_fixture is undefined
+""".replace("FINAL_ITEM", final_item)
+    strategies = ("linear", "ansiroll.core.ansiroll") if final_action == "set_fact" else ("ansiroll.core.ansiroll",)
+    for strategy in strategies:
+        cache = tmp_path / strategy
+        cache.mkdir()
+        proc = _run_strategy_play(tmp_path, playbook, inventory="origin,recipient,", environment={
+            "ANSIBLE_STRATEGY": strategy,
+            "ANSIBLE_CACHE_PLUGIN": "jsonfile",
+            "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache),
+        })
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert len(entries := list(cache.iterdir())) == 1
+        assert entries[0].name.endswith("recipient")
+        assert "discovered_interpreter_fixture" in entries[0].read_text()
+
+
+def test_strategy_validates_each_notification_before_publishing_legacy_loop_facts(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if not (2, 19) <= _core_version() < (2, 21):
+        pytest.skip("requires Core's legacy publication of templated loop actions")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    operation: {action: set_fact}
+  tasks:
+    - action: "{{ operation.action }}"
+      args: "{{ operation.args }}"
+      loop_control: {loop_var: operation}
+      loop:
+        - {action: set_fact, args: {accepted_marker: saved, cacheable: true}, handler: present}
+        - {action: set_fact, args: {rejected_marker: discarded, cacheable: true}, handler: absent}
+        - {action: debug, args: {msg: last}, handler: present}
+      changed_when: true
+      notify: "{{ operation.handler }}"
+  handlers:
+    - name: present
+      debug: {msg: handler}
+"""
+    proc = _run_strategy_play(tmp_path, playbook, environment={
+        "ANSIBLE_CACHE_PLUGIN": "jsonfile",
+        "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache),
+        "ANSIBLE_ERROR_ON_MISSING_HANDLER": "true",
+    })
+    assert proc.returncode != 0
+    assert "The requested handler 'absent' was not found" in proc.stdout + proc.stderr
+    contents = "".join(path.read_text() for path in cache.iterdir())
+    assert "accepted_marker" in contents
+    assert "rejected_marker" not in contents
+
+
+def test_strategy_applies_earlier_inventory_updates_before_legacy_loop_fact_routing(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if not (2, 19) <= _core_version() < (2, 21):
+        pytest.skip("requires Core's legacy publication of templated loop actions")
+    playbook = """- hosts: origin
+  connection: local
+  gather_facts: false
+  vars:
+    operation: {action: set_fact}
+  tasks:
+    - action: "{{ operation.action }}"
+      args: "{{ operation.args }}"
+      loop_control: {loop_var: operation}
+      loop:
+        - {action: add_host, args: {name: localhost}}
+        - {action: set_fact, args: {routed_marker: intended}, recipient: 127.0.0.1}
+        - {action: debug, args: {msg: last}}
+      delegate_to: "{{ operation.recipient | default(omit) }}"
+      delegate_facts: true
+    - assert:
+        that:
+          - hostvars.localhost.routed_marker == 'intended'
+          - routed_marker is undefined
+"""
+    proc = _run_strategy_play(tmp_path, playbook, inventory="origin,")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 @pytest.mark.parametrize(("action", "looped"), [("debug", True), ("set_fact", True), ("debug", False)])
 def test_strategy_discards_unpublished_legacy_fact_routes(monkeypatch, action, looped):
     from types import SimpleNamespace

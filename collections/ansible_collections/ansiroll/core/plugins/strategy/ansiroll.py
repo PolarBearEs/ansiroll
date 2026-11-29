@@ -37,7 +37,7 @@ import threading
 import time
 from collections.abc import Mapping, MappingView, Set
 from dataclasses import asdict
-from functools import wraps
+from functools import partial, wraps
 from itertools import count
 
 DOCUMENTATION = """
@@ -2466,6 +2466,22 @@ class _LegacyFactResultQueue(collections.deque):
         return result
 
 
+class _LegacyDebugFactItem(dict):
+    """Run a deferred fact write at linear's per-item fact check."""
+
+    def __init__(self, item, publish):
+        super().__init__(item)
+        self._publish = publish
+
+    def __contains__(self, key):
+        # Core 2.19–2.20 checks this key after the item's notifications
+        # and inventory changes, just before it skips facts for debug.
+        if key == "ansible_facts" and self._publish is not None:
+            publish, self._publish = self._publish, None
+            publish(self)
+        return super().__contains__(key)
+
+
 _UNROUTED_FACT_RESULT = object()
 
 
@@ -2512,7 +2528,7 @@ class _SetFactLinearStrategy(_LinearStrategy):
         raw_queues = {}
         if _UnifiedTaskResult is None:
             if hasattr(_LinearStrategy, "_convert_wire_task_result_to_raw"):
-                raw_queues["_results"] = self._publish_legacy_debug_loop_facts
+                raw_queues["_results"] = self._stage_legacy_debug_loop_facts
             elif not hasattr(_LinearStrategy, "normalize_task_result"):
                 raw_queues = dict.fromkeys(("_results", "_handler_results"), self._record_legacy_routes)
         if raw_queues:
@@ -2574,33 +2590,50 @@ class _SetFactLinearStrategy(_LinearStrategy):
             self._legacy_fact_items.update((id(item), (item, host, target)) for item, target in zip(items, routes)
                                            if target is not _UNROUTED_FACT_RESULT and "ansible_facts" in item)
 
-    def _publish_legacy_debug_loop_facts(self, result):
-        # Core uses the final item action for the whole successful aggregate.
-        # A final debug skips all facts, so publish the earlier set_fact items
-        # before Core applies the task register.
+    def _stage_legacy_debug_loop_facts(self, result):
         task = result.task
         if task.action not in C._ACTION_DEBUG:
             return
-        for item in result._loop_results:
+        items = result._loop_results
+        for index, item in enumerate(items):
             route = self._legacy_fact_items.pop(id(item), None)
-            if route is None:
-                continue
-            _, host, target = route
-            recipients = (self.get_task_hosts(self._fact_iterator, host, task) if target is None
-                          else [self._fact_recipient(target)])
-            facts = item["ansible_facts"]
-            for recipient in recipients:
-                if item.get("_ansible_facts_cacheable"):
-                    self._variable_manager.set_host_facts(recipient, dict(facts))
-                self._variable_manager.set_nonpersistent_facts(recipient, dict(facts))
+            if route is not None:
+                _, host, target = route
+                items[index] = _LegacyDebugFactItem(
+                    item, partial(self._publish_legacy_debug_loop_facts, host, target, task),
+                )
+
+    def _publish_legacy_debug_loop_facts(self, host, target, task, item):
+        from ansible.plugins.strategy import ALWAYS_DELEGATE_FACT_PREFIXES
+
+        facts = dict(item["ansible_facts"])
+        if target is None:
+            delegated_host = item.get("_ansible_delegated_vars", {}).get("ansible_delegated_host")
+            if delegated_host:
+                prefixes = tuple(ALWAYS_DELEGATE_FACT_PREFIXES)
+                always_facts = {key: facts.pop(key) for key in list(facts) if key.startswith(prefixes)}
+                if always_facts:
+                    self._variable_manager.set_host_facts(
+                        self._fact_recipient(delegated_host), {"ansible_facts": always_facts},
+                    )
+            recipients = self.get_task_hosts(self._fact_iterator, host, task)
+        else:
+            recipients = [self._fact_recipient(target)]
+        for recipient in recipients:
+            if item.get("_ansible_facts_cacheable"):
+                self._variable_manager.set_host_facts(recipient, dict(facts))
+            self._variable_manager.set_nonpersistent_facts(recipient, dict(facts))
 
     def get_delegated_hosts(self, result, task):
-        route = self._legacy_fact_items.pop(id(result), None)
-        if route is not None:
-            _, host, target = route
-            if target is None:
-                return self.get_task_hosts(self._fact_iterator, host, task)
-            return [self._fact_recipient(target)]
+        # Core also calls this method to publish always-delegated facts
+        # when delegate_facts is false. Those facts use the native route.
+        if task.delegate_to is not None and task.delegate_facts:
+            route = self._legacy_fact_items.pop(id(result), None)
+            if route is not None:
+                _, host, target = route
+                if target is None:
+                    return self.get_task_hosts(self._fact_iterator, host, task)
+                return [self._fact_recipient(target)]
         hosts = super().get_delegated_hosts(result, task)
         return [self._fact_recipient(name) for name in hosts] if task.action in C._ACTION_SET_FACT else hosts
 
