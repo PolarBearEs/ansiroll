@@ -36,6 +36,26 @@ def _env():
     return env
 
 
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ role_name }}",
+    "{{ query('ansible.builtin.varnames', '^profile') }}",
+    "{{ lookup('ansible.builtin.template', 'display.j2') }}",
+    "{{ 'display' | context_selector }}",
+])
+def test_controller_include_defers_unproven_vars_file_dependencies(monkeypatch, source):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    play = SimpleNamespace(vars_files=["settings-{{ profile }}.yml"])
+    task = SimpleNamespace(_play=play)
+    includes = loader._IncludeVariables({}, {}, set(), controller_execution=True)
+    includes.incomplete = True
+    monkeypatch.setattr(loader, "_include_template_variables", lambda *_: ({}, ({},)))
+    assert loader._template_include_value(task, source, includes) is loader._UNRESOLVED_INCLUDE_VALUE
+
+
 def _write(base, files):
     for rel, text in files.items():
         path = base / rel
@@ -1576,6 +1596,92 @@ def test_selected_vault_source_honors_decrypt_option(tmp_path, action, decrypt, 
     assert installed.read_bytes() == (payload if decrypt else ciphertext)
     if action == "copy":
         assert S_IMODE(installed.stat().st_mode) == (0o600 if decrypt else 0o644)
+
+
+@pytest.mark.parametrize("source_kind", [
+    "vault-with-seed", "vault-without-seed", "vault-block", "vault-literal-loop",
+    "vault-custom-loop", "vault-loop-block", "vault-numeric-loop-block", "vault-complete-block", "vault-index-loop",
+    "plaintext", "remote", "templated-remote",
+])
+def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path, source_kind):
+    from ansible.parsing.vault import VaultLib, VaultSecret
+    from tests import ansible_playbook_command
+
+    secret = VaultSecret(b"synthetic-test-password")
+    password_file = tmp_path / "vault-password"
+    password_file.write_bytes(secret.bytes)
+    payload = b"runtime archive payload\x00"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("content.txt", payload)
+    data = buffer.getvalue()
+    files = tmp_path / "files"
+    files.mkdir()
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    if source_kind == "vault-with-seed":
+        (files / "seed.zip").write_bytes(data)
+    remote = source_kind in ("remote", "templated-remote")
+    vault_source = source_kind.startswith("vault-")
+    live = files / ("live-0.zip" if source_kind == "vault-index-loop" else "live.zip")
+    if not vault_source:
+        live.write_bytes(data)
+    ciphertext = VaultLib([("default", secret)]).encrypt(data, secret=secret)
+    playbook = tmp_path / "pb.yml"
+    write_archive = """    - copy:
+        content: "{{ ciphertext }}"
+        dest: "{{ playbook_dir }}/files/%s"
+        decrypt: false
+      no_log: true
+""" % live.name
+    selector = ("{% if source_name == 'live' %}live{% else %}seed{% endif %}" if source_kind == "vault-block"
+                else "{{ source_name }}")
+    source = "{{ playbook_dir }}/files/" + selector + ".zip"
+    loop = ""
+    if source_kind in ("vault-literal-loop", "vault-custom-loop"):
+        source = "{{ archive_path }}" if source_kind == "vault-custom-loop" else "{{ item }}"
+        loop = "\n      loop: " + json.dumps([str(live)])
+        if source_kind == "vault-custom-loop":
+            loop += "\n      loop_control: {loop_var: archive_path}"
+    elif source_kind == "vault-loop-block":
+        source = "{{ playbook_dir }}/files/{% if item == 'live' %}{{ item }}{% else %}seed{% endif %}.zip"
+        loop = "\n      loop: [live]"
+    elif source_kind == "vault-numeric-loop-block":
+        source = "{% if item == 7 %}files/live.zip{% else %}files/seed.zip{% endif %}"
+        loop = "\n      loop: [7]"
+    elif source_kind == "vault-complete-block":
+        source = "{% if source_name == 'live' %}files/live.zip{% else %}files/seed.zip{% endif %}"
+    elif source_kind == "vault-index-loop":
+        source = "files/live-{{ archive_index }}.zip"
+        loop = "\n      loop: [selected]\n      loop_control: {index_var: archive_index}"
+    remote_option = '"{{ use_remote }}"' if source_kind == "templated-remote" else str(remote).lower()
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+%s    - set_fact: {source_name: live, use_remote: %s}
+    - unarchive:
+        src: "%s"
+        dest: "{{ playbook_dir }}/extracted"
+        remote_src: %s%s
+""" % (write_archive if vault_source else "", str(remote).lower(), source, remote_option, loop))
+    cmd = ansible_playbook_command() + [
+        "-i", "localhost,", "-c", "local", "--vault-password-file", str(password_file),
+        "-e", json.dumps({"ciphertext": ciphertext.decode("ascii"), "ansible_python_interpreter": sys.executable}),
+        str(playbook),
+    ]
+    installed = destination / "content.txt"
+    env = {**_env(), "ANSIBLE_COLLECTIONS_PATH": os.path.join(ROOT, "collections")}
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        if vault_source and live.exists():
+            live.unlink()
+        run = subprocess.run(cmd, cwd=tmp_path, env={**env, "ANSIBLE_STRATEGY": strategy,
+                             "ANSIROLL_NATIVE_ONLY": "0" if vault_source else "1"},
+                             capture_output=True, text=True, timeout=90)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert installed.read_bytes() == payload
+        if vault_source:
+            assert live.read_bytes() == ciphertext
+        installed.unlink()
 
 
 def test_vault_strategy_keeps_literal_source_controller_side(tmp_path):
@@ -3174,6 +3280,71 @@ def test_dynamic_role_template_bounds_expansion_of_assigned_path_parts():
     path = "sites/{{ prefix }}-{{ name }}.j2"
     assert _linked_role_source_patterns(setup + doubling * 4 + path) is not None
     assert _linked_role_source_patterns(setup + doubling * 14 + path) is None
+
+
+def test_complete_statement_source_patterns_keep_existing_role_restriction():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "{% if selected %}files/selected.zip{% else %}files/alternate.zip{% endif %}"
+    assert _linked_role_source_patterns(src) is None
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True)
+    assert [prefix for prefix, _ in patterns] == ["files/selected.zip", "files/alternate.zip"]
+
+
+def test_literal_loop_archive_patterns_require_exact_output():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns("files/{{ archive_name | lower }}.zip", allow_absolute=True,
+                                        literal_loop=("archive_name", ["selected"])) is None
+    assert _linked_role_source_patterns("{{ item }}", allow_absolute=True,
+                                        literal_loop=("archive_name", ["files/selected.zip"])) is None
+
+
+def test_literal_loop_archive_patterns_follow_known_conditions():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "files/{% if archive_name == 'first' %}{{ archive_name }}-a{% else %}{{ archive_name }}-b{% endif %}.zip"
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("archive_name", ["first", "second"]))
+    assert [prefix for prefix, _ in patterns] == ["files/first-a.zip", "files/second-b.zip"]
+
+
+def test_literal_numeric_loop_archive_patterns_keep_scalar_types():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = ("{% set archive_id = item %}files/"
+           "{% if archive_id == 7 %}number{% else %}text{% endif %}-{{ archive_id }}.zip")
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("item", [7, "7"]))
+    assert [pattern for _, pattern in patterns] == ["files/number-7.zip", "files/text-7.zip"]
+
+
+def test_live_archive_wildcard_retains_literal_path_spelling():
+    from ansiroll.loader import _linked_role_source_matches, _linked_role_source_patterns
+
+    _, ((_, pattern),) = _linked_role_source_patterns("./archives//{{ name }}.zip", allow_absolute=True)
+    assert _linked_role_source_matches(pattern, "./archives//fixture.zip")
+    assert not _linked_role_source_matches(pattern, "archives/fixture.zip")
+
+
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ name | basename }}",
+    "archives/{{ name | lower }}.zip",
+    "archives/{{ paths.current }}.zip",
+    "{% set path = name | lower %}archives/{{ path }}.zip",
+])
+def test_live_archive_rejects_output_without_known_shape(source):
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns(source, allow_absolute=True) is None
+
+
+def test_literal_archive_loop_preserves_original_indices():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    source = "archives/{% if archive_index == 0 %}first{% else %}next{% endif %}-{{ archive_index }}.zip"
+    _, patterns = _linked_role_source_patterns(
+        source, allow_absolute=True, literal_loop=("item", [{"label": "first"}, "second"]), index_var="archive_index")
+    assert [pattern for _, pattern in patterns] == ["archives/first-0.zip", "archives/next-1.zip"]
 
 
 @pytest.mark.parametrize(("literal_directory", "prefix"), [("", "alias/"), ("alias", "/")])
