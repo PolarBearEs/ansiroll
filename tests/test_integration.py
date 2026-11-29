@@ -344,7 +344,8 @@ def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, m
     assert "ready-suffix-second" in frames[-1]["result"].values()
 
 
-@pytest.mark.parametrize("variation", ["plain", "split-group", "starred", "block-guard", "trim-default"])
+@pytest.mark.parametrize("variation", ["plain", "split-group", "starred", "block-guard", "trim-default",
+                                       "crlf", "grouped-callable", "raw-nested", "nested-guard"])
 def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_path, monkeypatch, variation):
     values = {
         "ANSIROLL_SYNTHETIC_FIRST": "first",
@@ -352,6 +353,8 @@ def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_
         "ANSIROLL_SYNTHETIC_DEFAULT": "ready",
         "ANSIROLL_SYNTHETIC_UNUSED": "unused-fixture",
     }
+    if variation == "raw-nested":
+        values["ANSIROLL_SYNTHETIC_ASSERT_DEFAULT"] = "assert-ready"
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("ANSIROLL_SYNTHETIC_MISS", raising=False)
@@ -368,9 +371,23 @@ def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_
         )
     if variation == "starred":
         condition = condition.replace("'ANSIROLL_SYNTHETIC_SECOND'", "*['ANSIROLL_SYNTHETIC_SECOND']")
+    if variation == "crlf":
+        condition = condition.replace(prefix, prefix + r"{{ '\r' }}{{ '\n' }}", 1)
+    if variation == "grouped-callable":
+        condition = condition.replace("q('env'", "((q))(('env')")
+    if variation == "raw-nested":
+        condition += """ and {% raw %}lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
+            default="{{ lookup('env', 'ANSIROLL_SYNTHETIC_ASSERT_DEFAULT') }}") == 'assert-ready'{% endraw %}"""
+    if variation == "block-guard":
+        guarded = "{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=fallback ~ '-suffix') }}{% endif %}"
+    elif variation == "nested-guard":
+        guarded = """{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
+            default="{{ q('env', 'ANSIROLL_SYNTHETIC_UNUSED') if not flag else 'fixed' }}") }}{% endif %}"""
+    else:
+        guarded = "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=(fallback ~ '-suffix') if flag else '') }}"
     playbook = tmp_path / "play.yml"
     play_vars = {f"flag_{index}": False for index in range(7)}
-    play_vars["flag"] = False
+    play_vars["flag"] = variation == "nested-guard"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
   vars: PLAY_VARS
@@ -388,11 +405,7 @@ def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_
           GUARDED_LOOKUP
 """.replace("PLAY_VARS", json.dumps(play_vars)).replace("CONDITION", json.dumps(condition))
         .replace("TRIM", " | trim" if variation == "trim-default" else "")
-        .replace("GUARDED_LOOKUP", (
-            "{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=fallback ~ '-suffix') }}{% endif %}"
-            if variation == "block-guard"
-            else "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=(fallback ~ '-suffix') if flag else '') }}"
-        )))
+        .replace("GUARDED_LOOKUP", guarded))
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
     assert plan["controller_env"] == {key: value for key, value in values.items() if not key.endswith("_UNUSED")}
     for name in values:
@@ -583,6 +596,73 @@ def test_controller_lookup_names_recovers_all_literal_terms_in_authored_overflow
     expected = {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND", "SYNTHETIC_THIRD", "SYNTHETIC_FOURTH"}
     assert _controller_lookup_names(_lookup_expression_source(prefix + choice)) == {
         "env": expected, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("call", "arguments", "separator"), [
+    ("query", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", r"{{ '\r\n' }}"),
+    ("query", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", r"{{ '\r' }}{{ '\n' }}"),
+    ("((q))", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", ""),
+    ("q", "(('env')), 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", ""),
+], ids=["normalized-newline", "split-newline", "grouped-callable", "grouped-plugin"])
+def test_controller_lookup_names_recovers_authored_overflow_call_syntax(call, arguments, separator):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index < 3 else "(true)")
+                     for index in range(7))
+    source = _lookup_expression_source(prefix + separator + call + "(" + arguments + ") == ['first', 'second']")
+    assert _controller_lookup_names(source) == {
+        "env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set(),
+    }
+
+
+def test_controller_lookup_names_recovers_nested_defaults_from_authored_overflow():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index < 3 else "(true)")
+                     for index in range(7))
+    authored = """{% raw %}lookup('env', 'SYNTHETIC_MISS',
+                                      default="{{ lookup('env', 'SYNTHETIC_NESTED') }}") == 'ready'{% endraw %}"""
+    assert _controller_lookup_names(_lookup_expression_source(prefix + authored)) == {
+        "env": {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ q('env', *[('SYNTHETIC_FIRST' if flag else 'SYNTHETIC_INACTIVE')] if flag else ['SYNTHETIC_OTHER']) }}",
+     {"SYNTHETIC_FIRST", "SYNTHETIC_OTHER"}),
+    ("""{{ lookup('env', 'SYNTHETIC_MISS', **{
+                'default': "{{ q('env', 'SYNTHETIC_FIRST') }}" if flag else "{{ q('env', 'SYNTHETIC_INACTIVE') }}"
+            } if flag else {'default': "{{ q('env', 'SYNTHETIC_OTHER') }}"}) }}""",
+     {"SYNTHETIC_MISS", "SYNTHETIC_FIRST", "SYNTHETIC_OTHER"}),
+], ids=["positional", "keyword"])
+def test_controller_lookup_names_preserves_starred_argument_paths(source, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    assert _controller_lookup_names(source) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize("shadow", [False, True], ids=["shared-context", "local-shadow"])
+def test_controller_lookup_names_applies_outer_guard_to_nested_argument(shadow):
+    from ansiroll.loader import _controller_lookup_names
+
+    nested = "{% set flag = false %}" if shadow else ""
+    nested += "{{ q('env', 'SYNTHETIC_NESTED') | join(',') if not flag else 'fixed' }}"
+    template = """{% if flag %}{{ lookup('env', 'SYNTHETIC_MISS', default="NESTED") }}{% endif %}"""
+    expected = {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"} if shadow else {"SYNTHETIC_MISS"}
+    assert _controller_lookup_names(template.replace("NESTED", nested)) == {"env": expected, "config": set()}
+
+
+def test_controller_lookup_names_applies_projected_guard_to_nested_argument():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    source = """{% if flag %}{% raw %}lookup('env', 'SYNTHETIC_MISS',
+                    default="{{ q('env', 'SYNTHETIC_UNUSED') if not flag else 'fixed' }}") == 'fixed'{% endraw %}
+                {% else %}true{% endif %}"""
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {
+        "env": {"SYNTHETIC_MISS"}, "config": set(),
     }
 
 
