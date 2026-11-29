@@ -26,7 +26,9 @@ from .embed import ModuleEmbedder
 from .loader import (
     COPY_ACTION_MODULES,
     _can_write_var,
+    _controller_config_values,
     _depends_on_vars,
+    _gather_timeout_dependencies,
     _is_templated,
     _loop_binding_names,
     _runtime_write_names,
@@ -56,7 +58,7 @@ _FOOTER = '''
 if __name__ == "__main__":
     import sys as _sys
     _host = globals().get("_INJECTED_HOST") or os.environ.get("ANSIROLL_HOST", _ANSIROLL_HOST)
-    _host_vars = {"inventory_hostname": _host}
+    _host_vars = {"inventory_hostname": _mark_unsafe(_host)}
     _host_vars.update(_BAKED_GROUP_VARS)
     # ANSIROLL_VARS_FILE follows `ansible-playbook -e` semantics: extra vars,
     # highest precedence (play vars must not override them).
@@ -81,6 +83,8 @@ if __name__ == "__main__":
             _sys.exit(2)
     if "_INJECTED_VARS" in globals():
         _host_vars.update(_INJECTED_VARS)
+        if "inventory_hostname" in _INJECTED_VARS:
+            _host_vars["inventory_hostname"] = _mark_unsafe(_host_vars["inventory_hostname"])
     _become_pass = globals().get("_INJECTED_BECOME_PASS") or os.environ.get("ANSIROLL_BECOME_PASS")
     # Direct runs are for humans: Ansible-like output by default. Controllers use
     # agent mode and never come through here; ANSIROLL_RAW=1 restores the framed
@@ -103,7 +107,7 @@ if __name__ == "__main__":
                    pretty=_pretty, profile=_profile, native_only=_native_only,
                    module_bundle=_ansiroll_import_bytes,
                    resource_reader=_ansiroll_resource_read,
-                   engine_bootstrap=_ANSIROLL_BOOTSTRAP_SECONDS))
+                   engine_bootstrap=_ANSIROLL_BOOTSTRAP_SECONDS, launcher_host=_host))
 '''
 
 
@@ -127,6 +131,13 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                     "files cannot be bundled; make it resolvable at compile time (e.g. with -e)"
                     % entry["unmodeled"][0])
     group_vars = group_data()
+    alias = group_vars.get("inventory_hostname")
+    if plays and _is_templated(alias):
+        lookups = {"env": set(), "config": set()}
+        _gather_timeout_dependencies(alias, group_vars, allow_controller=True, retain_mutable=True, lookups=lookups)
+        plays[0]["inventory_controller_env"] = {name: os.environ[name] for name in sorted(lookups["env"])
+                                                if name in os.environ}
+        plays[0]["inventory_controller_config"] = _controller_config_values(lookups["config"])
     frozen_vars, freeze_info = _resolve_frozen_vars(
         plays, group_vars, extra_vars or {}, bool(freeze_playbook_vars),
         set(freeze_vars or []),

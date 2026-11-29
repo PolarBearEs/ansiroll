@@ -108,6 +108,9 @@ configured filter search paths. Extra sources must resolve inside their filter
 directory. An alias supplied only at launch cannot add a configured filter
 source to the compiled artifact.
 
+Use the Ansiroll strategy plugin for `include_vars` tasks. A standalone artifact
+has no strategy controller, so any `include_vars` task it reaches fails at runtime.
+
 ### Run a playbook locally (compile + execute)
 
 ```bash

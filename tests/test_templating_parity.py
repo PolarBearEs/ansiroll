@@ -1586,6 +1586,10 @@ def test_legacy_datetime_filter_keeps_observed_slots_through_jinja_list_changes(
             "{% set first = dates[0] %}{% set copied = dates.copy() %}{% set ignored = dates.pop(0) %}"
             "{{ copied | ansible.legacy.to_datetime }}:{{ dates | ansible.legacy.to_datetime }}"
         )}},
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set ignored = dates.extend(dates) %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
     ])
     play = {"hosts": "localhost", "gather_facts": False,
             "vars": {"dates": ["present", "other", "{{ missing_date }}"]}, "tasks": tasks}
@@ -1594,7 +1598,7 @@ class FilterModule:
     def filters(self):
         return {"to_datetime": lambda dates: "count=%d" % dates.count("present")}
 """}, use_strategy=use_strategy)
-    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0"]
+    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0", "count=2"]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
