@@ -5624,10 +5624,14 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
   vars:
     threshold: 1
     _sample: explicit variable fixture
+    _ansible_sample: prefixed variable fixture
   tasks:
     - ansible.builtin.debug:
         msg: above threshold fixture
         verbosity: "{{ threshold }}"
+    - ansible.builtin.debug:
+        msg: default threshold fixture
+        verbosity: "{{ missing_threshold | default(omit) }}"
     - ansible.builtin.debug:
         msg: "{{ item.label }}"
       loop: [{label: selected fixture, other: unselected fixture}]
@@ -5637,6 +5641,8 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
         msg: "{{ {('one', 'two'): 'tuple value fixture'} }}"
     - ansible.builtin.debug:
         var: _sample
+    - ansible.builtin.debug:
+        var: _ansible_sample
 """)
     artifact = tmp_path / "compiled.py"
     artifact.write_text(compile_playbook(str(playbook))[0])
@@ -5646,11 +5652,13 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "above threshold fixture" not in proc.stdout
+    assert '"msg": "default threshold fixture"' in proc.stdout
     assert "(item=selected fixture)" in proc.stdout
     assert "unselected fixture" not in proc.stdout
     assert '"msg": "selected fixture"' in proc.stdout
     assert "tuple value fixture" in proc.stdout
     assert '"_sample": "explicit variable fixture"' in proc.stdout
+    assert '"_ansible_sample": "prefixed variable fixture"' in proc.stdout
 
 
 def test_compiled_simple_runs_and_matches(tmp_path):

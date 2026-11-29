@@ -5764,8 +5764,10 @@ class Runtime:
             verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
             if debug:
+                requested = (self._executed_task_args or {}).get("var")
                 shown = {k: v for k, v in res.items()
-                         if k not in ("changed", "failed") and not k.startswith(("_ansible_", "_ansiroll_"))}
+                         if k == requested or
+                         (k not in ("changed", "failed") and not k.startswith(("_ansible_", "_ansiroll_")))}
                 line += " => %s" % json.dumps(shown, default=str, indent=4)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -7880,7 +7882,9 @@ class Runtime:
                         }
                     raise
             # Standalone artifacts run at verbosity zero.
-            if self.on_result is None and int(args.get("verbosity") or 0) > 0:
+            verbosity = args.get("verbosity")
+            if (self.on_result is None and verbosity not in (None, _OMIT, _KEYWORD_OMIT, ctx.get("omit", _OMIT))
+                    and int(verbosity) > 0):
                 return {"changed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
