@@ -4071,7 +4071,51 @@ def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monke
     monkeypatch.setattr(runtime, "run_module", run_module)
     runtime.run_play(plans[0])
     assert runtime.failed is (case == "missing-module")
-    assert seen == ([] if case == "missing-module" else [(action, True, True)])
+    expected_decrypt = True if case == "local-module" else None
+    assert seen == ([] if case == "missing-module" else [(action, True, expected_decrypt)])
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["builtin", "local-module"])
+def test_compile_legacy_remote_copy_passes_decrypt_only_to_local_modules(tmp_path, override):
+    files = {
+        "fixture.txt": "remote source fixture\n",
+        "play.yml": """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.copy:
+        content: builtin copy fixture
+        dest: "{{ playbook_dir }}/builtin.txt"
+    - ansible.legacy.copy:
+        src: "{{ playbook_dir }}/fixture.txt"
+        dest: "{{ playbook_dir }}/copied.txt"
+        remote_src: true
+        decrypt: true
+""",
+    }
+    if override:
+        files["library/copy.py"] = """
+from pathlib import Path
+
+from ansible.module_utils.basic import AnsibleModule
+
+
+module = AnsibleModule(argument_spec={
+    "src": {"type": "path", "required": True},
+    "dest": {"type": "path", "required": True},
+    "remote_src": {"type": "bool", "required": True},
+    "decrypt": {"type": "bool", "required": True},
+})
+assert module.params["remote_src"] and module.params["decrypt"]
+source = Path(module.params["src"]).read_text()
+Path(module.params["dest"]).write_text("local override: " + source)
+module.exit_json(changed=True)
+"""
+    _write(tmp_path, files)
+    _, recap = _ansiroll(tmp_path / "play.yml", tmp_path, returncode=0)
+    assert recap[:4] == (2, 2, 0, 0)
+    assert (tmp_path / "builtin.txt").read_text() == "builtin copy fixture"
+    output = (tmp_path / "copied.txt").read_text()
+    assert output == ("local override: " if override else "") + files["fixture.txt"]
 
 
 def test_absolute_legacy_copy_rejects_nonregular_opened_candidate(tmp_path, monkeypatch):

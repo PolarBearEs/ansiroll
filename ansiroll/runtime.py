@@ -8721,8 +8721,9 @@ class Runtime:
                                 "msg": "ansible.legacy.copy requires its embedded remote copy module"}
                     action = _COPY_MODULE
                 builtin = self.modules.get(_COPY_MODULE, {}).get("module_fqn")
-                if not legacy_copy and (action == _COPY_MODULE
-                                        or (builtin and self.modules[action].get("module_fqn") == builtin)):
+                # The builtin module does not take the action's decrypt option,
+                # including when the same module is embedded under a legacy alias.
+                if action == _COPY_MODULE or (builtin and self.modules[action].get("module_fqn") == builtin):
                     args.pop("decrypt", None)
                 return self.run_module(action, _fail_on_undef(args), become=become)
             if legacy_fallback:
