@@ -84,6 +84,96 @@ def test_omitted_become_does_not_render_comment_only_data(monkeypatch, source):
         rt._execution_flag(task, "become_override", rt.ctx(), False)
 
 
+@pytest.mark.parametrize("keyword", ["{{ omit }}", None])
+def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"ansible_become": "{{ none }}"})
+    task = {"become_override": keyword, "become_override_on_omit": False}
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag(task, "become_override", rt.ctx(), False)
+
+
+@pytest.mark.parametrize("native_capture", [False, True])
+@pytest.mark.parametrize(("source", "text_capture_result", "native_capture_result"), [
+    ("{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag('False') is string }}", True, False),
+    ("{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag(false) is string }}", None, False),
+    ("{% set flag %}{{ false }}{% endset %}{{ flag is string }}", True, False),
+])
+def test_legacy_native_become_uses_controller_capture_semantics(
+        monkeypatch, native_capture, source, text_capture_result, native_capture_result):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.10.17")
+    config = {"DEFAULT_JINJA2_NATIVE": True, "ansiroll_native_capture": native_capture}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config})
+    task = {"become_override": source}
+    expected = native_capture_result if native_capture else text_capture_result
+    if expected is None:
+        with pytest.raises(TypeError, match="expected str instance"):
+            rt._execution_flag(task, "become_override", rt.ctx(), False)
+    else:
+        assert rt._execution_flag(task, "become_override", rt.ctx(), False) == (expected, False)
+
+
+@pytest.mark.parametrize(("core_version", "expected"), [("2.10.17", False), ("2.12.10", False), ("2.13.13", True)])
+@pytest.mark.parametrize("capture", [
+    ("{% macro flagged(v) %}{{ v | string }}{% endmacro %}"
+     "{% macro bare(v) %}{{ v }}{% endmacro %}{{ flagged('None') != bare('None') }}"),
+    ("{% set flagged %}{{ seed | string }}{% endset %}"
+     "{% set bare %}{{ seed }}{% endset %}{{ flagged != bare }}"),
+])
+def test_legacy_native_become_uses_native_concat_for_captures(monkeypatch, core_version, expected, capture):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", core_version)
+    config = {"DEFAULT_JINJA2_NATIVE": True, "ansiroll_native_capture": True}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "seed": "None"})
+    assert rt._execution_flag({"become_override": capture}, "become_override", rt.ctx(), False) == (expected, False)
+    # The final render still honors Ansible's string-filter marker.
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag({"become_override": "{# guard #}{{ seed | string }}"}, "become_override", rt.ctx(), False)
+
+
+def test_legacy_native_nullable_become_renders_inventory_as_a_native_value(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    config = {"DEFAULT_JINJA2_NATIVE": True}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "ansible_become": "{# guard #}{{ 1.0 }}"})
+    assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (True, True)
+
+
+@pytest.mark.parametrize("mode,expected", [(0.0, False), (1.0, True)])
+def test_legacy_nullable_become_preserves_bare_inventory_variable_type(monkeypatch, mode, expected):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    config = {"DEFAULT_JINJA2_NATIVE": False}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "ansible_become": "{{ mode }}\n", "mode": mode})
+    assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (expected, True)
+
+
+def test_legacy_nullable_become_keeps_literal_inventory_text(monkeypatch):
+    from ansiroll.runtime import _UnsafeText
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    rt = Runtime({}, "", {"ansible_become": _UnsafeText("{{ mode }}"), "mode": 1.0})
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False)
+
+
+@pytest.mark.parametrize("bound,inventory,expected", [(True, False, False), (False, True, True)])
+def test_role_apply_become_uses_inventory_after_validation(monkeypatch, bound, inventory, expected):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"ansible_become": inventory})
+    task = {"become_override": {"__ansiroll_apply_flag__": "become"}}
+    ctx = rt.ctx({runtime._INCLUDE_APPLY_FLAGS: {"become": bound}})
+    assert rt._execution_flag(task, "become_override", ctx, False) == (expected, True)
+    rt.delegate_fn = lambda *_: None
+    assert rt._execution_flag(dict(task, delegate_to="fixture"), "become_override", ctx, False) == (bound, True)
+    bad_ctx = rt.ctx({runtime._INCLUDE_APPLY_FLAGS: {"become": "invalid"}})
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag(task, "become_override", bad_ctx, False)
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 
@@ -4989,6 +5079,141 @@ def test_to_yaml_filters_accept_lazy_vars_and_set_fact_values():
     assert by_name(frames, "cfg")[0]["result"]["msg"] == "enabled: true\nnested:\n- 2\n"
     assert by_name(frames, "nice")[0]["result"]["msg"] == "hi\n...\n"
     assert by_name(frames, "lst")[0]["result"]["msg"] == "- a\n- b\n"
+
+
+@pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
+def test_retry_exhaustion_preserves_controller_error_summary(monkeypatch, version):
+    from ansiroll.runtime import _ExecutorResult
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    exception = {"event": {"msg": "controller failure", "formatted_source_context": "Origin: play.yml:5:7"}}
+    warning = {"event": {"msg": "earlier attempt", "help_text": "First help"}}
+    other_warning = {"event": {"msg": "earlier attempt", "help_text": "Different help"}}
+    deprecation = {"event": {"msg": "deprecated fixture"}, "version": "9.0"}
+    attempts = iter([
+        _ExecutorResult({"failed": True}, callback_diagnostics={"warnings": [warning],
+                                                               "deprecations": [deprecation]}),
+        _ExecutorResult({"failed": True}, callback_diagnostics={
+            "exception": exception,
+            "warnings": [{"event": {"help_text": "First help", "msg": "earlier attempt"}}, other_warning],
+            "deprecations": [dict(deprecation)],
+        }),
+    ])
+    rt.delegate_fn = lambda *args: next(attempts)
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
+                 retries=1, delay=0)
+
+    result = rt._exec_with_retries(task, {})
+
+    assert result["failed"] is True
+    assert result["attempts"] == 1
+    assert result["exception"] == "(traceback unavailable)"
+    assert "warnings" not in result
+    rt.emit(task, "failed", result)
+    rt.emit(task, "failed", result, no_log=True)
+    assert frames[0]["callback_diagnostics"] == {
+        "exception": exception,
+        "warnings": [warning, other_warning],
+        "deprecations": [deprecation],
+    }
+    assert "callback_diagnostics" not in frames[1]
+
+
+@pytest.mark.parametrize(("keyword", "condition"), [
+    ("failed_when", "false"),
+    ("failed_when", "missing_condition"),
+    ("failed_when", "untrusted_condition"),
+    ("changed_when", "untrusted_condition"),
+])
+def test_controller_error_diagnostics_follow_task_conditions(monkeypatch, keyword, condition):
+    from ansiroll.runtime import UntrustedConditional, _ExecutorResult, _core_at_least
+
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    if condition == "untrusted_condition":
+        def reject_condition(*args, **kwargs):
+            raise UntrustedConditional("fixture condition rejected")
+
+        monkeypatch.setattr(rt, "when", reject_condition)
+    diagnostics = {
+        "exception": {"event": {"msg": "controller failure"}},
+        "warnings": [{"event": {"msg": "controller warning"}}],
+    }
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"failed": True, "exception": "original exception"}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True, **{keyword: condition})
+    result = rt._exec_with_retries(task, {})
+    rt.emit(task, "failed" if result.get("failed") else "ok", result)
+
+    assert result["failed"] is (condition != "false")
+    if condition == "untrusted_condition":
+        assert result["msg"] == "fixture condition rejected"
+        assert result["exception"] == "original exception"
+    callback = frames[0]["callback_diagnostics"]
+    assert callback["warnings"] == diagnostics["warnings"]
+    if condition == "missing_condition" and _core_at_least(2, 21):
+        assert callback["exception"].startswith("A 'failed_when' expression failed")
+    else:
+        assert "exception" not in callback
+    assert "exception" in diagnostics
+
+
+def test_loop_label_warning_joins_controller_diagnostics(monkeypatch):
+    from ansiroll.runtime import _ExecutorResult
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    controller_warning = {"event": {"msg": "controller warning", "help_text": "controller help"}}
+    diagnostics = {"warnings": [controller_warning]}
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"changed": False, "warnings": ["controller warning"]}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
+                 loop=["one"], loop_label="{{ undefined_label }}")
+    rt.run_play({"tasks": [task], "gather_facts": False})
+
+    item, aggregate = by_name(frames, "Synchronize")
+    assert item["status"] == aggregate["status"] == "ok"
+    label_warning = item["result"]["warnings"][-1]
+    assert "undefined_label" in label_warning
+    expected = [controller_warning, {"event": {"msg": label_warning}}]
+    assert item["callback_diagnostics"]["warnings"] == expected
+    assert aggregate["loop_diagnostics"]["0"]["summaries"]["warnings"] == expected
+    assert diagnostics == {"warnings": [controller_warning]}
+
+
+def test_break_when_error_replaces_controller_exception_in_callbacks(monkeypatch):
+    from ansiroll.runtime import _ExecutorResult
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    diagnostics = {
+        "exception": {"event": {"msg": "original controller failure"}},
+        "warnings": [{"event": {"msg": "fixture warning"}}],
+        "deprecations": [{"event": {"msg": "fixture deprecation"}}],
+    }
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"failed": True, "exception": "original controller failure"}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
+                 loop=["one"], loop_break_when=["missing_condition"])
+    rt.run_play({"tasks": [task], "gather_facts": False})
+
+    item, aggregate = by_name(frames, "Synchronize")
+    assert item["status"] == aggregate["status"] == "failed"
+    error = item["callback_diagnostics"]["exception"]["event"]["msg"]
+    assert "missing_condition" in error
+    expected = dict(diagnostics, exception={"event": {"msg": error}})
+    assert item["callback_diagnostics"] == expected
+    assert aggregate["loop_diagnostics"]["0"]["summaries"] == expected
+    assert diagnostics["exception"]["event"]["msg"] == "original controller failure"
 
 
 def test_retry_conditions_see_current_facts_and_arguments_are_stable(monkeypatch):
