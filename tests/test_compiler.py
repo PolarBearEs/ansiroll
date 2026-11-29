@@ -756,6 +756,48 @@ def test_standalone_delegated_facts_keep_authored_loopback_hosts_distinct(tmp_pa
     assert state["vars"]["hostvars"]["127.0.0.1"]["saved"] == "target"
 
 
+@pytest.mark.parametrize("looped", [False, True], ids=["single", "loop"])
+@pytest.mark.parametrize("broken", [False, True], ids=["mapping", "error"])
+def test_standalone_resolves_templated_hosts_before_first_delegated_write(tmp_path, looped, broken):
+    from ansiroll import compile_playbook
+    from ansiroll.runtime import STATE_MARKER, STATS_MARKER
+
+    target = '"{{ item }}"' if looped else "fixture-target"
+    hostvars = "before {{ 1 / 0 }}" if broken else "{{ authored_hosts }}"
+    loop = "      loop: [fixture-target, absent-target]\n" if looped else ""
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(f"""- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: "{hostvars}"
+    authored_hosts:
+      fixture-target: {{saved: prior, kept: authored}}
+  tasks:
+    - debug: {{msg: reached before delegation}}
+    - set_fact: {{saved: written}}
+      delegate_to: {target}
+      delegate_facts: true
+      ignore_errors: true
+{loop}    - debug: {{msg: reached after delegation}}
+""")
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)],
+                            env=dict(os.environ, ANSIROLL_HOST="fixture-runner", ANSIROLL_RAW="1"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reached before delegation" in result.stdout
+    assert "reached after delegation" in result.stdout
+    frames = dict(line.split(" ", 1) for line in result.stdout.splitlines() if line.startswith("__ANSIROLL_"))
+    stats = json.loads(frames[STATS_MARKER])["stats"]
+    assert stats["ignored"] == int(broken)
+    if not broken:
+        state = json.loads(frames[STATE_MARKER])["vars"]
+        assert state["hostvars"]["fixture-target"] == {"saved": "written", "kept": "authored"}
+        assert "absent-target" not in state["hostvars"]
+        assert "saved" not in state
+
+
 def test_standalone_raw_state_replays_saved_delegated_facts_when_setup_fails(monkeypatch, capsys):
     from ansiroll.runtime import Runtime, STATE_MARKER, STATS_MARKER, main
 

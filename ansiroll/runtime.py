@@ -6897,11 +6897,13 @@ class Runtime:
         else:
             res, ignore = self._task_gate(task, base_ctx)
             if res is None:
-                res, fact_host = self._exec_notifying_task(task, base_ctx, effective_become, notifications)
+                res, fact_host, fact_host_present = self._exec_notifying_task(
+                    task, base_ctx, effective_become, notifications)
                 no_log = res.pop("_ansiroll_no_log", no_log)
                 if fact_host is None or not (_result_failed(res) or res.get("unreachable")):
                     self._absorb_facts(task, res, fact_host,
-                                       rescue_overrides=rescue_overrides if no_log else None, no_log=no_log)
+                                       rescue_overrides=rescue_overrides if no_log else None, no_log=no_log,
+                                       fact_host_present=fact_host_present)
         ignore_unreachable = res.pop("_ansiroll_ignore_unreachable", False)
         if task.get("register"):
             res.setdefault("failed", False)
@@ -7104,6 +7106,7 @@ class Runtime:
         try:
             for i, it in enumerate(items):
                 fact_host = None
+                fact_host_present = None
                 ctx = dict(base_ctx)
                 loop_item = self._loop_item(
                     loop_task, items, i, base_ctx, metadata_flags=metadata_flags, loop_var=loop_var
@@ -7115,11 +7118,11 @@ class Runtime:
                 res, ignore = self._task_gate(task, ctx)
                 no_log = bool(task.get("no_log"))
                 if res is None:
-                    res, fact_host = self._exec_notifying_task(task, ctx, become, notifications)
+                    res, fact_host, fact_host_present = self._exec_notifying_task(task, ctx, become, notifications)
                     no_log = res.pop("_ansiroll_no_log", no_log)
                     if fact_host is None:
                         if commits_delegated_facts:
-                            pending_facts.append((None, dict(res), no_log))
+                            pending_facts.append((None, dict(res), no_log, None))
                         else:
                             self._absorb_facts(task, res, rescue_overrides=rescue_overrides, no_log=no_log)
                     facts = res.get("ansible_facts") if fact_host is None else None
@@ -7217,7 +7220,7 @@ class Runtime:
                         agg["_ansiroll_ignore_unreachable"] = agg.get("_ansiroll_ignore_unreachable", True) and ignored
                 ignore_loop = ignore_loop or ignore
                 if fact_host is not None:
-                    pending_facts.append((fact_host, res, no_log))
+                    pending_facts.append((fact_host, res, no_log, fact_host_present))
                 self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log,
                           loop_item=loop_item, loop_label=loop_label)
                 if stop:
@@ -7232,12 +7235,13 @@ class Runtime:
                     loop_failed = any(decisions)
             loop_succeeded = not (loop_failed or agg.get("unreachable"))
         finally:
-            for fact_host, result, no_log in pending_facts:
+            for fact_host, result, no_log, fact_host_present in pending_facts:
                 if fact_host is None or loop_succeeded:
                     # An earlier write in this loop can establish implicit localhost aliases.
                     if self._standalone_delegated_facts is not None:
                         fact_host = self._delegated_fact_host(fact_host)
-                    self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log)
+                    self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log,
+                                       fact_host_present=fact_host_present)
         # Export bindings for registration and rescue after fact processing.
         # Accounting above uses the raw result, independent of binding names.
         agg["results"] = [_loop_item_result(result, loop_item) for result, loop_item in item_results]
@@ -7360,13 +7364,14 @@ class Runtime:
         # before dispatch, including on unchanged tasks and per loop item.
         no_log, blocked = self._resolve_task_no_log(task, ctx)
         if blocked is not None:
-            return {**blocked, "_ansiroll_no_log": no_log}, None
+            return {**blocked, "_ansiroll_no_log": no_log}, None, None
         try:
             names = self._notification_names(task, ctx)
         except Exception as ex:
             return {"failed": True, "changed": False,
-                    "msg": "Failed to template notify: %s" % ex, "_ansiroll_no_log": no_log}, None
+                    "msg": "Failed to template notify: %s" % ex, "_ansiroll_no_log": no_log}, None, None
         fact_host = None
+        fact_host_present = None
         concrete = task if task.get("no_log") in (None, no_log) else dict(task, no_log=no_log)
         if task.get("delegate_to") and task["action"].rsplit(".", 1)[-1] == "set_fact":
             try:
@@ -7382,10 +7387,18 @@ class Runtime:
                 fact_host = self._delegated_fact_host(target) if delegate_facts else None
                 if self.delegate_on_target and fact_host is not None:
                     raise ValueError("delegate_facts is incompatible with ansiroll_delegate_on_target")
+                hostvars = self.vars.get("hostvars")
+                if (self._standalone_delegated_facts is not None and not self._standalone_delegated_facts
+                        and fact_host is not None and fact_host != self.host and fact_host not in _LOCALHOST_NAMES
+                        and _looks_templated(hostvars) and not isinstance(hostvars, _NO_TEMPLATE)):
+                    # The first write has no replay view yet. Validate the
+                    # authored mapping while task errors can still be handled.
+                    hosts = _fail_on_undef(self.templater.resolve_variable("hostvars", hostvars, ctx, strict=True))
+                    fact_host_present = isinstance(hosts, dict) and fact_host in hosts
                 concrete = dict(concrete, delegate_to=target, delegate_facts=bool(fact_host))
             except Exception as ex:
                 return {"failed": True, "changed": False,
-                        "msg": "Failed to resolve delegated fact host: %s" % ex, "_ansiroll_no_log": no_log}, None
+                        "msg": "Failed to resolve delegated fact host: %s" % ex, "_ansiroll_no_log": no_log}, None, None
         res = self._exec_with_retries(concrete, ctx, become)
         res["_ansiroll_no_log"] = no_log
         if concrete is not task:
@@ -7393,7 +7406,7 @@ class Runtime:
             self._task_diff_modes[id(task)] = self._task_diff_modes.pop(id(concrete), False)
         if notifications is not None and not _result_failed(res):
             notifications.extend(names)
-        return res, fact_host
+        return res, fact_host, fact_host_present
 
     def _exec_with_retries(self, task, ctx, become=False):
         until = task.get("until")
@@ -8972,7 +8985,8 @@ class Runtime:
                                        reserved=self._standalone_delegated_facts)
         return hostvars
 
-    def _absorb_facts(self, task, res, fact_host=None, *, rescue_overrides=None, no_log=False):
+    def _absorb_facts(self, task, res, fact_host=None, *, rescue_overrides=None, no_log=False,
+                      fact_host_present=None):
         refreshed_vars = res.pop("_ansiroll_vars", None)
         if isinstance(refreshed_vars, dict):
             self.vars.update(refreshed_vars)
@@ -8989,9 +9003,11 @@ class Runtime:
             if fact_host is not None and fact_host != self.host:
                 hostvars = self.vars.get("hostvars") or {}
                 if fact_host not in _LOCALHOST_NAMES:
-                    if isinstance(hostvars, _StandaloneHostVarsBinding):
-                        hostvars = hostvars.resolve(self, self.ctx())
-                    if fact_host not in hostvars:
+                    if fact_host_present is None:
+                        if isinstance(hostvars, _StandaloneHostVarsBinding):
+                            hostvars = hostvars.resolve(self, self.ctx())
+                        fact_host_present = fact_host in hostvars
+                    if not fact_host_present:
                         return
                 exposed = {key: value for key, value in facts.items() if key not in self.extra_vars}
                 if "ansible_facts" in exposed:
