@@ -2787,6 +2787,59 @@ def test_strategy_restores_omit_keys_from_jsonfile_fact_cache(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_strategy_keeps_newer_stock_jsonfile_fact_without_decoding_literal_keys(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN", "jsonfile")
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN_CONNECTION", str(cache))
+    first = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        cacheable: true
+        values_by_key: "{{ {omit: 1, '__omit_place_holder__ansiroll': 'literal'} }}"
+        unchanged_by_key: "{{ {omit: 'retained'} }}"
+""")
+    proc = _ansible(first, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    replaced = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        cacheable: true
+        values_by_key:
+          '<<Omit>>': true
+          '__omit_place_holder__ansiroll': literal
+""")
+    proc = _ansible(replaced, tmp_path, strategy="linear", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    document, = cache.iterdir()
+    cached = json.loads(document.read_text())
+    if "__payload__" in cached:
+        cached = json.loads(cached["__payload__"])
+    assert "values_by_key" in cached["_ansiroll:typed-omit-facts:v1"]
+
+    final = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - values_by_key[omit] is undefined
+          - values_by_key['<<Omit>>'] is true
+          - values_by_key['__omit_place_holder__ansiroll'] == 'literal'
+          - ansible_facts.values_by_key == values_by_key
+          - unchanged_by_key[omit] == 'retained'
+          - "'_ansiroll:typed-omit-facts:v1' not in ansible_facts"
+""")
+    proc = _ansible(final, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
 @pytest.mark.parametrize("delegated,override", [(False, True), (True, False), (True, True)])
 def test_template_file_distinguishes_omit_override_from_magic_variable(tmp_path, delegated, override):
     path = _write(tmp_path, """

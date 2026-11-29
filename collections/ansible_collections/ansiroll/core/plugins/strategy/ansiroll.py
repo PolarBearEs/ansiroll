@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
+from copy import deepcopy
 from dataclasses import asdict
 from functools import wraps
 from itertools import count
@@ -280,7 +281,7 @@ class _OmitKeyJsonFactCache:
         return self._plugin.set(key, projection)
 
     def get(self, key):
-        from ansiroll.runtime import _restore_delegated_mapping_keys, _restore_rescue_scalars
+        from ansiroll.runtime import _public_loop_payload, _restore_delegated_mapping_keys, _restore_rescue_scalars
 
         value = self._plugin.get(key)
         metadata = value.get(self._metadata_key) if isinstance(value, dict) else None
@@ -289,8 +290,22 @@ class _OmitKeyJsonFactCache:
         restored = dict(value)
         del restored[self._metadata_key]
         for name, packed in metadata.items():
-            fact = _restore_rescue_scalars(packed)
-            restored[name] = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
+            if name not in value or not isinstance(packed, dict):
+                continue
+            try:
+                # Decoding mutates wire containers, including when the
+                # backing cache returns the same snapshot more than once.
+                fact = _restore_rescue_scalars(deepcopy(packed))
+                fact = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
+                projection = json.dumps(_public_loop_payload(fact))
+                current = json.dumps(value[name])
+            except (IndexError, KeyError, TypeError, ValueError):
+                continue
+            # A stock Ansible writer may update the JSON fact while keeping
+            # metadata at the top level. Compare the JSON form so, for
+            # example, a change from 1 to true also invalidates the entry.
+            if current == projection:
+                restored[name] = fact
         return restored
 
 
