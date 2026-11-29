@@ -1901,7 +1901,7 @@ def _fact_write_name(key):
 
     if not isinstance(key, _FactKeyTemplate) and not isinstance(_tag_untrusted(key), str):
         return key
-    if _is_templated(key) or key.startswith("#jinja2:") or key.endswith("\n"):
+    if _is_templated(key) or key.startswith("#jinja2:"):
         return None
     from jinja2 import Environment, TemplateSyntaxError
 
@@ -1910,7 +1910,10 @@ def _fact_write_name(key):
     except TemplateSyntaxError:
         return None
     if all(kind in ("data", "comment_begin", "comment", "comment_end") for _, kind, _ in tokens):
-        return "".join(value for _, kind, value in tokens if kind == "data")
+        rendered = "".join(value for _, kind, value in tokens if kind == "data")
+        source_newlines = len(key) - len(key.rstrip("\n"))
+        rendered_newlines = len(rendered) - len(rendered.rstrip("\n"))
+        return rendered + "\n" * (source_newlines - rendered_newlines)
     return None
 
 

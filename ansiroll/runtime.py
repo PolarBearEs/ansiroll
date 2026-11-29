@@ -4225,8 +4225,10 @@ def _file_string_filter(value):
 
 
 def _concat_file_expression(eval_ctx, values):
-    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
-    return join(_finalize_file_value(value, preserve_omit=True) for value in values)
+    values = (_finalize_file_value(value, preserve_omit=True) for value in values)
+    if eval_ctx.autoescape:
+        return jinja2.runtime.markup_join(values)
+    return "".join(map(str, values))
 
 
 def _finalize_file_value(value, *, preserve_omit=False):
@@ -4426,6 +4428,7 @@ class _Templater:
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
+        self._legacy_fact_args_unsafe = None
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
@@ -4706,6 +4709,8 @@ class _Templater:
         if isinstance(value, _UntrustedConditionValue):
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
+            if self._legacy_fact_args_unsafe is not None:
+                self._legacy_fact_args_unsafe = True
             if self._native_inline_unsafe is not None:
                 self._native_inline_unsafe = True
         return value
@@ -5053,6 +5058,7 @@ class _Templater:
                     template_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     template_env.concat = _concat_file_output
                     template_env.finalize = _concretize
+                    template_env._ansiroll_concat_expression = _concat_file_expression
                 if native_file:
                     file_filters = {name: _wrap_filter(_file_string_filter)
                                     for name in ("string", "ansible.builtin.string")
@@ -5061,7 +5067,6 @@ class _Templater:
                     if env.filters.get("first") is first:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
                     template_env.filters = ChainMap(file_filters, env.filters)
-                    template_env._ansiroll_concat_expression = _concat_file_expression
                 self._template_environments[key] = template_env
             env = self._template_environments[key]
         expr = None
@@ -8341,38 +8346,46 @@ class Runtime:
                      and not task.get("set_fact_raw_params_is_fact") and isinstance(raw["_raw_params"], str))
         if free_form:
             source = raw["_raw_params"]
-        params = {}
-        if source is not None:
-            params = self.templater.render_string(source, ctx)
-            if _is_undef(params):
-                _fail_on_undef(params)
-            if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
-                if free_form:
-                    raw["_raw_params"] = params
-                elif modern:
-                    if not omitted(params):
-                        raise ValueError("set_fact args must resolve to a dictionary")
-                elif _core_at_least(2, 14, 3) or (_core_at_least(2, 13, 8) and not _core_at_least(2, 14)):
-                    raise ValueError("invalid or malformed argument: '%s'" % _as_text(params))
-                params = {}
-            elif free_form:
-                raw.pop("_raw_params")
-        explicit_templates = set(task.get("set_fact_key_templates", ()))
-        if modern:
-            # Core sorts the combined keys before evaluating any values, including omit.
-            sorted(set(params) | raw.keys())
-        # Modern Core checks only the surviving value for a key. Keeping a
-        # lazy mapping here avoids evaluating shadowed aliases and lookups.
-        args = {}
-        for key in params:
-            if key not in raw or not modern:
-                value = finalize(params[key])
-                if not modern or value is not _OMIT:
-                    args[key] = value
+        previous_unsafe = self.templater._legacy_fact_args_unsafe
+        track_unsafe = not modern and source is not None
+        if track_unsafe:
+            self.templater._legacy_fact_args_unsafe = False
+        try:
+            params = {}
+            if source is not None:
+                params = self.templater.render_string(source, ctx)
+                if _is_undef(params):
+                    _fail_on_undef(params)
+                if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
+                    if free_form:
+                        raw["_raw_params"] = params
+                    elif modern:
+                        if not omitted(params):
+                            raise ValueError("set_fact args must resolve to a dictionary")
+                    elif _core_at_least(2, 14, 3) or (_core_at_least(2, 13, 8) and not _core_at_least(2, 14)):
+                        raise ValueError("invalid or malformed argument: '%s'" % _as_text(params))
+                    params = {}
+                elif free_form:
+                    raw.pop("_raw_params")
+            explicit_templates = set(task.get("set_fact_key_templates", ()))
+            if modern:
+                # Core sorts the combined keys before evaluating any values, including omit.
+                sorted(set(params) | raw.keys())
+            # Modern Core checks only the surviving value for a key. Keeping a
+            # lazy mapping here avoids evaluating shadowed aliases and lookups.
+            args = {}
+            for key in params:
+                if key not in raw or not modern:
+                    value = finalize(params[key])
+                    if not modern or value is not _OMIT:
+                        args[key] = value
+            expanded_unsafe = track_unsafe and self.templater._legacy_fact_args_unsafe
+        finally:
+            self.templater._legacy_fact_args_unsafe = previous_unsafe
         if not modern and any(isinstance(key, _FactKeyTemplate) and "{#" in key for key in args):
             # Legacy Templar marks the result of expanding a mapping unsafe
             # when evaluating it observes unsafe data.
-            if _condition_contains_string(args, _NO_TEMPLATE):
+            if expanded_unsafe or _condition_contains_string(args, _NO_TEMPLATE):
                 args = {str(key) if isinstance(key, _FactKeyTemplate) and "{#" in key else key: value
                         for key, value in args.items()}
         for key, value in raw.items():

@@ -9907,6 +9907,24 @@ def test_comment_in_set_fact_key_prevents_conflicting_freeze(tmp_path):
         compile_playbook(str(playbook), freeze_vars=["status"])
 
 
+def test_comment_fact_key_with_final_newline_allows_freezing_valid_names(tmp_path):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""
+- hosts: localhost
+  gather_facts: false
+  vars:
+    status: before
+    unrelated: constant
+  tasks:
+    - set_fact:
+        ? |
+          status{# note #}
+        : invalid
+      ignore_errors: true
+""")
+    compile_playbook(str(playbook), freeze_vars=["status", "unrelated"])
+
+
 def test_explicit_raw_params_fact_allows_unrelated_freeze(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
