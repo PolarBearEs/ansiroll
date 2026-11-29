@@ -1,4 +1,5 @@
 import errno
+import io
 import json
 import os
 import stat
@@ -113,6 +114,65 @@ def test_file_compile_rechecks_manifest_before_reporting_late_conflict(
         assert compile_command(args) == 2
         log.seek(0)
         assert log.read() == ("ansiroll: output path points to stdout\n" if manifest_identity == "separate" else "")
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO])
+@pytest.mark.parametrize("live_descriptor", [True, False])
+def test_file_compile_requires_known_destination_for_live_diagnostics(
+    monkeypatch, cli_os, tmp_path, error, live_descriptor,
+):
+    args = Namespace(output=tmp_path / "compiled.py", manifest=tmp_path / "manifest.json")
+
+    def destination_stat(path):
+        if path == args.manifest:
+            raise OSError(error, "cannot inspect destination")
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", destination_stat)
+    monkeypatch.setattr(cli, "_fd_is_read_only", lambda fd: fd in (1, 2))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    with (tmp_path / "compile.log").open("w+") as log:
+        monkeypatch.setattr(sys, "stderr", log if live_descriptor else io.StringIO())
+        calls = []
+
+        @cli._guard_file_compile
+        def compile_command(args, stdout):
+            calls.append(args)
+            return 0
+
+        assert compile_command(args) == (2 if live_descriptor else 0)
+        assert calls == ([] if live_descriptor else [args])
+        assert log.tell() == 0
+
+
+@pytest.mark.parametrize("mode", ["missing", "closed", "read-only", "write-error", "memory"])
+def test_file_compile_succeeds_when_stderr_is_unavailable(monkeypatch, tmp_path, mode):
+    class UnavailableStream:
+        def write(self, message):
+            raise OSError(errno.EIO, "unavailable stream")
+
+    memory = io.StringIO()
+    closed = io.StringIO()
+    closed.close()
+    log = tmp_path / "compile.log"
+    log.touch()
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    playbook = tmp_path / "play.yml"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+    with log.open() as read_only:
+        streams = {"missing": None, "closed": closed, "read-only": read_only,
+                   "write-error": UnavailableStream(), "memory": memory}
+        monkeypatch.setattr(sys, "stderr", streams[mode])
+        assert cli.main(["compile", str(playbook), "-o", str(output), "-m", str(manifest)]) == 0
+
+    assert output.read_text() == "pass\n"
+    assert json.loads(manifest.read_text()) == {"modules": [], "fallback_tasks": []}
+    assert log.read_text() == ""
+    if mode == "memory":
+        assert f"ansiroll: compiled {playbook} -> {output}" in memory.getvalue()
 
 
 @pytest.mark.parametrize("destination", ["output", "manifest"])
