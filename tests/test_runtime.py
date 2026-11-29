@@ -128,6 +128,11 @@ def test_legacy_inline_and_selector_convert_boolean_text_at_the_same_stage(monke
     assert templater.render_string("{{ flag | lower == 'true' }}", dict(ctx, flag=source)) is (expected is True)
     assert templater.render_string("{{ flag }}\n", dict(ctx, flag="{{ 'True' | string }}")) == "True\n"
 
+    block = "{% if true %}{{ 'True' }}{% endif -%}\n"
+    assert templater.render_string("{{ flag | lower == 'true' }}", dict(ctx, flag=block)) is (expected is True)
+    protected = "{% if true %}{{ 'True' | string }}{% endif %}"
+    assert templater.render_string("{{ flag }}\n", dict(ctx, flag=protected)) == "True\n"
+
 
 @pytest.mark.parametrize("keyword", ["{{ omit }}", None])
 def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):

@@ -148,6 +148,13 @@ def test_inline_template_whitespace_matches_linear(tmp_path, monkeypatch, use_st
                 ("{{ 'True' | string }}\n", "True\n"),
                 ("{{ [1] }}\n \n", [1] if early_conversion else "[1]\n \n"),
                 ("{{ [1] | string }}\n \n", "[1]\n \n"),
+                ("{% if true %}{{ 'True' }}{% endif -%}\n", "True\n" if early_conversion else True),
+                ("{% if true %}{{ 'False' }}{% endif -%}\n", "False\n" if early_conversion else False),
+                ("{% if true %}{{ 'True' | string }}{% endif -%}\n", "True\n"),
+                ("{% if true %} {{ 'True' }}{% endif -%}\n", " True\n"),
+                ("{% if true %}{{ 'True' | string }}{{ '' }}{% endif -%}\n",
+                 "True\n" if early_conversion else True),
+                ("{% set text %}{{ 'True' | string }}{% endset %}{{ text }}\n", "True\n"),
             ])
         if not legacy_native and Version(__version__) < Version("2.13"):
             cases.extend([

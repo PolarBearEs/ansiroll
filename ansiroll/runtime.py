@@ -3803,6 +3803,14 @@ def _legacy_inline_boolean(value):
     return value
 
 
+def _concat_legacy_inline_booleans(nodes):
+    values = list(nodes)
+    # Core protects an explicit string filter only when it is the sole output.
+    if len(values) == 1 and isinstance(values[0], _LegacyNativeText):
+        return values[0]
+    return _legacy_inline_boolean("".join(map(str, values)))
+
+
 def _legacy_padded_expression_value(result, source, ctx):
     """Restore the native values legacy Core parses from concatenated text."""
     import ast
@@ -5117,6 +5125,23 @@ class _Templater:
                     pending.extend(value)
         return False
 
+    def _legacy_filter_environment(self, env, ctx, *, boolean_output=False, lazy_names=False):
+        config = ctx.get("__ansiroll_controller_config") or {}
+        string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+        key = (env, string_filters, boolean_output)
+        if key not in self._legacy_native_expression_environments:
+            overlay = env.overlay()
+            overlay.filters = _LegacyNativeFilters(env.filters, string_filters)
+            if boolean_output:
+                # Preserve output segments until concatenation, including
+                # explicit string values emitted through a Jinja capture.
+                overlay.concat = _concat_legacy_inline_booleans
+                overlay._ansiroll_keyword_capture = overlay.concat
+                overlay._ansiroll_legacy_text_capture = False
+                overlay.code_generator_class = _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator
+            self._legacy_native_expression_environments[key] = overlay
+        return self._legacy_native_expression_environments[key]
+
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
@@ -5124,6 +5149,7 @@ class _Templater:
         legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
         inline = file_newline is None and keyword_template is None
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
+        legacy_inline_booleans = inline and not loop_control and _legacy_non_native(ctx) and _core_at_least(2, 13)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         tracking = self._untrusted_task_interpolation is not None
@@ -5207,8 +5233,11 @@ class _Templater:
                     finalize = pass_context(_finalize_padded_legacy_segment)
                 self._padded_inline_environments[env] = env.overlay(finalize=finalize)
             env = self._padded_inline_environments[env]
+        boolean_output = legacy_inline_booleans and expr is None and not padded_inline
+        if boolean_output:
+            env = self._legacy_filter_environment(env, ctx, boolean_output=True, lazy_names=lazy_names)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, keyword_template)
-        template_key = (text, *template_options)
+        template_key = (text, env, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
@@ -5224,15 +5253,8 @@ class _Templater:
                     legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
-                non_native_inline = inline and legacy_bare and _legacy_non_native(ctx) and _core_at_least(2, 13)
-                if native_bare or non_native_loop_control or non_native_inline:
-                    string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
-                    key = (env, string_filters)
-                    if key not in self._legacy_native_expression_environments:
-                        native_env = env.overlay()
-                        native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
-                        self._legacy_native_expression_environments[key] = native_env
-                    env = self._legacy_native_expression_environments[key]
+                if native_bare or non_native_loop_control or (legacy_inline_booleans and legacy_bare):
+                    env = self._legacy_filter_environment(env, ctx)
                 if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
                     sequence = self._conditional_list(text.strip(), env, ctx, strict)
                     if sequence is not _NO_CONDITIONAL_LIST:
@@ -5267,7 +5289,7 @@ class _Templater:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
-                elif native_keyword or legacy_native_keyword:
+                elif native_keyword or legacy_native_keyword or boolean_output:
                     result = env.concat(tmpl.generate(ctx))
                 else:
                     result = tmpl.render(ctx)
@@ -5330,7 +5352,7 @@ class _Templater:
                         if _legacy_direct_null(text, ctx):
                             return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
                         result = ""
-                    if expr is not None and not loop_control and _legacy_non_native(ctx) and _core_at_least(2, 13):
+                    if expr is not None and legacy_inline_booleans:
                         result = _legacy_inline_boolean(result)
                     if isinstance(result, str) and not isinstance(result, _Omit):
                         result = _with_inline_newlines(text, result)
