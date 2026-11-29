@@ -561,7 +561,7 @@ def test_standalone_fact_replay_resolves_local_members_in_completed_scope(tmp_pa
     assert "handler reached" in result.stdout
 
 
-@pytest.mark.parametrize("namespace", ["existing_facts", "{'copied': hostvars}"])
+@pytest.mark.parametrize("namespace", ["{{ existing_facts }}", "{{ {'copied': hostvars} }}", "before {{ 1 / 0 }}"])
 def test_standalone_raw_state_keeps_unread_host_templates(tmp_path, namespace):
     from ansiroll import compile_playbook
     from ansiroll.runtime import STATE_MARKER, STATS_MARKER
@@ -571,7 +571,7 @@ def test_standalone_raw_state_keeps_unread_host_templates(tmp_path, namespace):
     (group_vars / "all.yml").write_text("""hostvars:
   other: "{{ hostvars }}"
   localhost:
-    ansible_facts: "{{ NAMESPACE }}"
+    ansible_facts: "NAMESPACE"
 existing_facts:
   copied: ordinary
   pending: "{{ missing }}"
@@ -599,10 +599,12 @@ existing_facts:
     assert hostvars["localhost"]["saved"] == "fixture"
     facts = hostvars["localhost"]["ansible_facts"]
     assert facts["saved"] == "fixture"
-    if namespace == "existing_facts":
+    if namespace == "{{ existing_facts }}":
         assert facts == {"saved": "fixture", "copied": "ordinary", "pending": "{{ missing }}"}
-    else:
+    elif namespace == "{{ {'copied': hostvars} }}":
         assert facts["copied"]["other"] == "{{ hostvars }}"
+    else:
+        assert facts == {"saved": "fixture"}
     assert json.loads(frames[STATS_MARKER])["stats"]["ok"] == 1
 
 
@@ -671,6 +673,32 @@ def test_standalone_implicit_setup_replays_delegated_facts(monkeypatch):
     }]
     assert main(plays, {}, "", host_vars={"inventory_hostname": "worker"}, pretty=True) == 0
     assert setup == [("persisted", {"ANSIROLL_SETUP_PROBE": "persisted"})]
+
+
+def test_standalone_implicit_setup_preserves_written_fact_namespace(monkeypatch):
+    from ansiroll.runtime import Runtime, main
+
+    setup = []
+    observed = []
+
+    def run_nodes(runtime, tasks, overlay, become):
+        if tasks == ["seed"]:
+            runtime._absorb_facts({"action": "set_fact"}, {"ansible_facts": {"ansible_facts": {"manual": True}}})
+        elif tasks == ["observe"]:
+            observed.append(dict(runtime.vars["ansible_facts"]))
+
+    def run_module(runtime, name, args, **kwargs):
+        assert name == "ansible.builtin.setup"
+        setup.append(name)
+        return {"ansible_facts": {"ansible_system": "fixture"}}
+
+    monkeypatch.setattr(Runtime, "run_nodes", run_nodes)
+    monkeypatch.setattr(Runtime, "run_module", run_module)
+    monkeypatch.setenv("ANSIROLL_FAST_FACTS", "0")
+    gather = {"gather_facts": True, "smart_gathering": True, "tasks": ["observe"]}
+    assert main([{"tasks": ["seed"]}, gather, gather], {}, "", pretty=True) == 0
+    assert observed == [{"manual": True, "system": "fixture", "_ansible_facts_gathered": True}] * 2
+    assert len(setup) == 1
 
 
 @pytest.mark.parametrize("host_entry", ["{alias: '{{ changing }}'}", "'{{ inventory_entry }}'"])

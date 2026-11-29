@@ -2667,8 +2667,17 @@ class _StandaloneHostFactBinding:
         self.writes = writes
         self.merge_cached = merge_cached
 
-    def resolve(self, runtime, ctx):
-        resolved = runtime.templater.render_string(self.source, ctx) if isinstance(self.source, str) else self.source
+    def resolve(self, runtime, ctx, *, snapshot=False):
+        resolved = self.source
+        if isinstance(resolved, str):
+            try:
+                resolved = runtime.templater.render_string(resolved, ctx)
+            except Exception:
+                if not snapshot:
+                    raise
+                # A raw state frame can carry saved writes even when an
+                # otherwise unread authored binding cannot be rendered.
+                resolved = None
         target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
         cached = target.get("ansible_facts")
         target.update(self.writes)
@@ -8874,7 +8883,7 @@ class Runtime:
             active.add(key)
             try:
                 if isinstance(value, _StandaloneHostFactBinding):
-                    return snapshot(value.resolve(self, ctx))
+                    return snapshot(value.resolve(self, ctx, snapshot=True))
                 if isinstance(value, _SnapshotBinding):
                     return snapshot(value.source)
                 if isinstance(value, dict):
@@ -8964,6 +8973,9 @@ class Runtime:
                 self._standalone_host_state["ansible_facts"] = {
                     **(saved if isinstance(saved, dict) else {}), **normalized,
                 }
+                written = self._set_fact_overrides.get("ansible_facts")
+                if short_action == "setup" and isinstance(written, dict):
+                    self._set_fact_overrides["ansible_facts"] = {**written, **normalized}
 
     def _notification_names(self, task, ctx):
         with self._strict_vars():
