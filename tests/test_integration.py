@@ -7616,6 +7616,9 @@ def test_compile_skips_include_apply_lookups(tmp_path, monkeypatch, nested, incl
 @pytest.mark.parametrize("selector", [
     "{{ chosen_name }}.yml",
     "{{ basename.replace('raw', 'chosen') }}.yml",
+    "{{ uppercase.lower() }}.yml",
+    "{{ names['selected'].strip().lower() }}.yml",
+    "{{ 'chosen.yml' if true else lookup('file', 'unused.yml') }}",
 ])
 def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monkeypatch, selector):
     from ansible.plugins.loader import lookup_loader
@@ -7633,7 +7636,7 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     play = tmp_path / "play.yml"
     play.write_text("""- hosts: localhost
   gather_facts: false
-  vars: {basename: raw, chosen_name: chosen}
+  vars: {basename: raw, chosen_name: chosen, uppercase: CHOSEN, names: {selected: ' CHOSEN '}}
   tasks:
     - include_tasks:
         file: main.yml
@@ -7652,6 +7655,44 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "nested-runtime" in proc.stdout
+
+
+def test_compile_skips_deferred_child_include_under_active_apply(tmp_path, monkeypatch):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["unused.yml"])
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_UNUSED", "unused.yml")
+    (tmp_path / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n  when: false\n")
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars: {source_file: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"}
+    - debug: {msg: continued}
+"""
+    path = tmp_path / "play.yml"
+    path.write_text(play)
+    source, manifest = compile_playbook(str(path))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    standalone = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    for result in (standalone, _run_strategy_play(tmp_path, play, environment={"ANSIROLL_NATIVE_ONLY": "1"}),
+                   _run_strategy_play(tmp_path, play, environment={"ANSIBLE_STRATEGY": "linear"})):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "continued" in result.stdout
+        assert "skipped=1" in result.stdout
 
 
 def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypatch):
@@ -7690,8 +7731,15 @@ def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypat
     assert "unreachable-child" not in proc.stdout
 
 
-@pytest.mark.parametrize("selector", ["{{ options.filename }}", "{{ 'chosen.yml' if true else options.unused }}"])
-def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector):
+@pytest.mark.parametrize(("selector", "deferred"), [
+    ("{{ options.filename }}", False),
+    ("{{ 'chosen.yml' if true else options.unused }}", False),
+    ("{{ filenames[0] }}", False),
+    ("{{ filenames[1] }}", True),
+    ("{{ filenames[-2] }}", True),
+    ("{{ reversed_filenames[1] }}", True),
+])
+def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector, deferred):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
 
@@ -7715,10 +7763,15 @@ def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypat
             options:
               filename: chosen.yml
               unused: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"
+            filenames: [chosen.yml, "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"]
+            reversed_filenames: ["{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}", chosen.yml]
 """)
     source, manifest = compile_playbook(str(play))
     assert not calls
-    assert not manifest["fallback_tasks"]
+    assert bool(manifest["fallback_tasks"]) == deferred
+    if deferred:
+        assert "runtime apply variables" in manifest["fallback_tasks"][0]["reason"]
+        return
     script = tmp_path / "compiled.py"
     script.write_text(source)
     proc = subprocess.run(
