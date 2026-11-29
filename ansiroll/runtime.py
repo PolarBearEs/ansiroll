@@ -71,6 +71,12 @@ def _legacy_non_native(ctx):
     return config.get("DEFAULT_JINJA2_NATIVE") is False and _legacy_templating()
 
 
+def _bare_null_variable(source, ctx):
+    # Legacy Templar's anchored match also accepts a single final LF.
+    bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source) if isinstance(source, str) else None
+    return bare is not None and bare.group(1) in ctx and ctx[bare.group(1)] is None
+
+
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
@@ -217,6 +223,11 @@ _KEYWORD_OMIT = _NATIVE_OMIT
 
 def _is_omit_marker(value):
     return value is _NATIVE_OMIT or isinstance(value, _Omit)
+
+
+def _is_native_omit_key(value):
+    # Older loop results can still carry the internal string marker.
+    return value is _NATIVE_OMIT or (isinstance(value, _Omit) and _core_at_least(2, 19))
 
 
 def _default_omit():
@@ -1023,7 +1034,9 @@ def _vars_file_glob_covers(pattern, name):
 
 
 def _mark_unsafe_key(key, **options):
-    return key if isinstance(key, _FactKeyTemplate) else _mark_unsafe(key, **options)
+    if isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key):
+        return key
+    return _mark_unsafe(key, **options)
 
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
@@ -5445,6 +5458,7 @@ class Runtime:
         self.check_mode = check_mode
         self._invocation_check_mode = check_mode
         self._copy_transfer_check_mode = None
+        self._copy_content_diff_mode = None
         self.diff_mode = diff_mode
         self.on_result = on_result
         self.become_password = become_password
@@ -5893,7 +5907,7 @@ class Runtime:
             elif isinstance(result.get("ansible_facts"), dict) and (
                     no_log or node.get("loop") is not None
                     or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"
-                     or _has_omit_mapping_key(result)):
+                    or _has_omit_mapping_key(result)):
                 state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
                 if not no_log and not native_values and not _contains_typed_mapping_keys(state):
                     state = None
@@ -5901,8 +5915,7 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None
-                                           or _has_omit_mapping_key(emitted_result)):
+        if not no_log and not include:
             if _contains_typed_mapping_keys(emitted_result):
                 emitted_result = _public_loop_payload(emitted_result)
             if _contains_typed_mapping_keys(item):
@@ -6517,6 +6530,8 @@ class Runtime:
             for key, value in flags.items():
                 if _is_omit_marker(value):
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
+                    if key == "diff" and inherited is None:
+                        inherited = self.diff_mode
                     inherited = self._bound_apply_flag(inherited, ctx)
                     if key == "become":
                         parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
@@ -6895,10 +6910,11 @@ class Runtime:
             isinstance(value, _TaskVarTemplate) or isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic
             for value in (higher_vars.get(name) for name in overlay.get(_INCLUDE_PARAMS_KEY, ()))
         )
-        check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
+        keyword_aliases = (bool(task_vars) and _core_at_least(2, 19)
+                           and (_looks_templated(task.get("check_mode")) or _looks_templated(task.get("diff"))))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or lazy_template_vars or include_aliases or check_mode_aliases
+                                      or lazy_template_vars or include_aliases or keyword_aliases
                                       or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
@@ -7742,7 +7758,8 @@ class Runtime:
         applied = self._bound_apply_flag(authored, ctx)
         applied_omit = isinstance(applied, _OmittedApplyBecome)
         value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, keyword=key)
-        legacy_omit = ((check_mode or become) and _legacy_templating() and isinstance(omit_token, str)
+        legacy_omit = ((check_mode or become or key == "diff") and _legacy_templating()
+                       and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
         omitted = _is_omit_marker(value) or legacy_omit
         if omitted:
@@ -7763,8 +7780,8 @@ class Runtime:
                     raise ValueError("invalid inherited become value") from ex
             elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
-            elif check_mode and fallback == "invalid":
-                raise ValueError("invalid inherited check_mode value")
+            elif (check_mode or key == "diff") and fallback == "invalid":
+                raise ValueError("invalid inherited %s value" % key)
             else:
                 value = self._execution_flag_value(fallback, ctx, keyword=key, on_omit=True)
         applied_become = isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
@@ -7782,6 +7799,14 @@ class Runtime:
                         value = self._execution_flag_value(inventory_become, ctx, keyword=key)
                     return _boolean(value, strict=True), True
             return effective, True
+        if value is None and key == "diff" and authored is not None:
+            if _legacy_templating() and _bare_null_variable(authored, ctx):
+                config = ctx.get("__ansiroll_controller_config") or {}
+                value = config.get("DEFAULT_NULL_REPRESENTATION")
+            elif _legacy_non_native(ctx):
+                raise TypeError("Invalid boolean value for 'diff'")
+            if value is None:
+                return False, omitted
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
@@ -7810,7 +7835,8 @@ class Runtime:
                     return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
                 if isinstance(raw, Number):
                     return raw
-        if (keyword == "check_mode" or become) and isinstance(value, str):
+        keyword_template = keyword == "check_mode" or become or (keyword == "diff" and _core_at_least(2, 19))
+        if keyword_template and isinstance(value, str):
             ctx = self._check_mode_template_context(ctx, become=become)
         rendered = _fail_on_undef(self.template(value, ctx))
         return "" if legacy_become and rendered is None and _legacy_non_native(ctx) else rendered
@@ -7874,6 +7900,7 @@ class Runtime:
         task_started = time.monotonic()
         inherited_check_mode = self.check_mode
         inherited_transfer_check_mode = self._copy_transfer_check_mode
+        inherited_content_diff_mode = self._copy_content_diff_mode
         inherited_diff_mode = self.diff_mode
         inherited_become_user = self.become_user
         provenance = {"mode": "native-agent"}
@@ -7884,13 +7911,19 @@ class Runtime:
             modes = args_cache.get("execution_modes") if args_cache is not None else None
             if modes is None:
                 check_mode, check_omitted = self._execution_flag(task, "check_mode", ctx, inherited_check_mode)
-                diff_mode, _ = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
+                diff_mode, diff_omitted = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
                 become, become_omitted = self._execution_flag(task, "become_override", ctx, become)
                 # Older copy actions gate transfer on PlayContext.
                 keep_transfer_mode = check_omitted or task.get("check_mode_null")
                 transfer_mode = (self._invocation_check_mode if keep_transfer_mode and not _core_at_least(2, 17)
                                  else inherited_transfer_check_mode)
-                modes = check_mode, diff_mode, become, transfer_mode, become_omitted
+                content_diff_mode = inherited_content_diff_mode
+                if (task.get("special") in ("copy", "template") and diff_omitted
+                        and _core_at_least(2, 14) and not _core_at_least(2, 17)):
+                    # These Core releases use PlayContext.diff for copy action
+                    # content and the restored task flag for module calls.
+                    content_diff_mode = inherited_diff_mode
+                modes = check_mode, diff_mode, become, transfer_mode, become_omitted, content_diff_mode
                 if args_cache is not None:
                     args_cache["execution_modes"] = modes
         except Exception as ex:
@@ -7898,8 +7931,14 @@ class Runtime:
                     "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex),
                     "_ansiroll_unknown_outcome": True}
         try:
-            self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode, become_omitted = modes
-            self._task_diff_modes[id(task)] = self.diff_mode
+            (self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode,
+             become_omitted, self._copy_content_diff_mode) = modes
+            callback_diff_mode = self.diff_mode or bool(self._copy_content_diff_mode)
+            if task.get("loop") is not None and self._copy_content_diff_mode is not None:
+                # Core restores the authored task after each loop item and
+                # checks its unrendered diff keyword before sending the callback.
+                callback_diff_mode = bool(task.get("diff"))
+            self._task_diff_modes[id(task)] = callback_diff_mode
             become_user = task.get("become_user")
             if become and become_omitted and not (self.delegate_fn and task.get("delegate_to")):
                 become_user = ctx.get("ansible_become_user", become_user)
@@ -8008,6 +8047,7 @@ class Runtime:
             self._module_env = None
             self.check_mode = inherited_check_mode
             self._copy_transfer_check_mode = inherited_transfer_check_mode
+            self._copy_content_diff_mode = inherited_content_diff_mode
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
@@ -9127,7 +9167,10 @@ class Runtime:
         local_checksum = hashlib.sha1(data).hexdigest()
         result = {"diff": []}
         if local_checksum != dest_status.get("checksum"):
-            if self.diff_mode and not raw:
+            content_diff_mode = self._copy_content_diff_mode
+            if content_diff_mode is None:
+                content_diff_mode = self.diff_mode
+            if content_diff_mode and not raw:
                 result["diff"].append(self._copy_diff(
                     task, dest_file, data, source_display, from_content, become))
             transfer_check_mode = self._copy_transfer_check_mode
@@ -10698,7 +10741,7 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
 
 def _delegate_wire_keys(value, mapping_keys, path, native_text_type=None, on_bad_key=None):
     keys = list(value)
-    if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+    if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) and not _is_native_omit_key(key)
            and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
         wire_keys = keys
     else:
@@ -10779,7 +10822,7 @@ class _LegacyDatetimeKey:
 def _encode_delegated_key(key):
     from datetime import date, datetime
 
-    if key is _NATIVE_OMIT:
+    if _is_native_omit_key(key):
         return {"omit": True}
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
         return {"datetime": key.isoformat()}
@@ -10802,7 +10845,7 @@ _WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis), _NativeOm
 def _wire_mapping_key(key, native_text_type, *, encode=False):
     if isinstance(key, tuple):
         return [_wire_mapping_key(part, native_text_type, encode=encode) for part in key]
-    if key is _NATIVE_OMIT:
+    if _is_native_omit_key(key):
         return {"omit": True}
     if isinstance(key, _FactKeyTemplate):
         return {"fact_template": str(key)}
@@ -10859,7 +10902,7 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
             raise ValueError("Circular reference detected")
         if isinstance(member, (dict, _RawSnapshotMapping)):
             keys, wire_keys = _delegate_wire_keys(member, mapping_keys, path)
-            if wire_keys is not keys and _contains_wire_types(keys, (_NativeOmit,)):
+            if wire_keys is not keys and _contains_wire_types(keys, (_NativeOmit, _Omit)):
                 has_omit_or_vault = True
             packed = {}
         elif isinstance(member, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
@@ -10867,7 +10910,7 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
             packed = [None] * len(keys)
         else:
             _fail_on_undef(member)
-            if isinstance(member, _WIRE_SCALAR_TYPES):
+            if isinstance(member, _WIRE_SCALAR_TYPES) or _is_native_omit_key(member):
                 scalars.append((path, _encode_delegated_key(member)))
                 return None
             if isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True):
@@ -10922,8 +10965,8 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
     return result
 
 
-def _has_omit_mapping_key(value, *, include_values=False):
-    # Already resolved aliases keep their members in raw storage. Do not
+def _has_omit_mapping_key(value):
+    # Already resolved aliases keep their keys in raw storage. Do not
     # evaluate unrelated lazy members just to decide how to serialize them.
     pending = [value]
     seen = set()
@@ -10932,14 +10975,8 @@ def _has_omit_mapping_key(value, *, include_values=False):
         if id(member) in seen:
             continue
         seen.add(id(member))
-        # Plain JSON loses the types on lazy, undefined and annotated members.
-        if include_values and (isinstance(
-                member, (_LazyTplDict, _LazyTplList, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList,
-                         _UnavailableControllerVault, jinja2.Undefined) + _WIRE_SCALAR_TYPES)
-                or isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True)):
-            return True
         if isinstance(member, dict):
-            if any(key is _NATIVE_OMIT for key in dict.keys(member)):
+            if any(_is_native_omit_key(key) for key in dict.keys(member)):
                 return True
             pending.extend(dict.values(member))
         elif isinstance(member, list):
@@ -10953,6 +10990,12 @@ def _has_omit_mapping_key(value, *, include_values=False):
     return False
 
 
+def _has_typed_mapping_key(keys):
+    return any(type(key) is not str and
+               (not isinstance(key, str) or isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key))
+               for key in keys)
+
+
 def _contains_typed_mapping_keys(value):
     pending = [value]
     seen = set()
@@ -10961,11 +11004,48 @@ def _contains_typed_mapping_keys(value):
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
-                if any(not isinstance(key, str) or isinstance(key, _FactKeyTemplate) for key in member):
+                if _has_typed_mapping_key(member):
                     return True
                 pending.extend(member.values())
             else:
                 pending.extend(member)
+    return False
+
+
+_EAGER_TEMPLATE_PACK_TYPES = (
+    _LazyTplDict, _LazyTplList, _LazyTplTuple, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList,
+    _UnavailableControllerVault, jinja2.Undefined, _Omit,
+) + _WIRE_SCALAR_TYPES
+_PLAIN_WIRE_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+def _needs_eager_template_pack(value):
+    """Check raw keys and members in one pass before taking the JSON path."""
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if type(member) in _PLAIN_WIRE_SCALAR_TYPES:
+            continue
+        if (isinstance(member, _EAGER_TEMPLATE_PACK_TYPES)
+                or isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True)):
+            return True
+        if not isinstance(member, (dict, list, tuple, _SnapshotBinding)):
+            continue
+        identity = id(member)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(member, dict):
+            if _has_typed_mapping_key(dict.keys(member)):
+                return True
+            pending.extend(dict.values(member))
+        elif isinstance(member, list):
+            pending.extend(list.__iter__(member))
+        elif isinstance(member, tuple):
+            pending.extend(tuple.__iter__(member))
+        else:
+            pending.append(member._value if member._resolved else member.source)
     return False
 
 
@@ -11292,6 +11372,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     """Return the serializable part of a task context for controller actions."""
     modern_template = template_metadata is not None and not _legacy_templating()
     safe = {}
+    omit_types = (_NativeOmit, _Omit) if template_metadata is not None and _core_at_least(2, 19) else (_NativeOmit,)
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -11336,8 +11417,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if modern_template:
-                if (eager_snapshot or _has_omit_mapping_key(value, include_values=True)
-                        or _contains_typed_mapping_keys(value)):
+                if eager_snapshot or _needs_eager_template_pack(value):
                     packed = _pack_eager_template_value(value, preserve_member_errors=key == "hostvars")
                     safe[key] = packed.pop("value")
                     if any(packed.values()):
@@ -11350,7 +11430,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or _contains_wire_types(value, (_NativeOmit,))
+                    unavailable_vault or _contains_wire_types(value, omit_types)
                     or (template_native_text and (_contains_typed_mapping_keys(value)
                                                   or _contains_wire_types(
                                                       value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
@@ -11555,8 +11635,11 @@ def agent_main():
             frame["host_metadata"] = host_metadata
         if template_metadata:
             frame["template_metadata"] = template_metadata
-        if action == "template" and rt._copy_transfer_check_mode is not None:
-            frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+        if action == "template":
+            if rt._copy_transfer_check_mode is not None:
+                frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+            if rt._copy_content_diff_mode is not None:
+                frame["copy_content_diff_mode"] = rt._copy_content_diff_mode
         if task.get("become_omitted"):
             frame["become_omitted"] = True
         if lazy_play is not None and deferred:

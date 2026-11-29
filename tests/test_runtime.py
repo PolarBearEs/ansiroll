@@ -130,6 +130,22 @@ def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
     assert frame["result"]["msg"] == {"8080": "enabled"}
 
 
+def test_non_loop_result_preserves_typed_display_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    rt.emit({"name": "show", "action": "debug"}, "ok", {
+        "msg": {1: "numeric", "1": "literal", (1, 2): "tuple"},
+    })
+    frame, = frames
+    assert json.loads(json.dumps(frame))["result"]["msg"] == {
+        "1 (1)": "numeric", "1": "literal", "(1, 2)": "tuple",
+    }
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
@@ -2329,6 +2345,78 @@ def test_template_delegate_plain_hostvars_use_json(monkeypatch):
     assert metadata == {}
 
 
+@pytest.mark.parametrize("check", ["scan", "identity"])
+def test_template_delegate_uses_one_container_scan_for_plain_inventory(monkeypatch, check):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    if check == "scan":
+        monkeypatch.setattr(runtime_mod, "_contains_typed_mapping_keys",
+                            lambda value: pytest.fail("plain inventory must not use a second scan"))
+    else:
+        def container_id(value):
+            assert isinstance(value, (dict, list, tuple)), "only containers need identity tracking"
+            return id(value)
+
+        monkeypatch.setattr(runtime_mod, "id", container_id, raising=False)
+    shared = {"label": "fixture", "rank": 5, "nested": [None, True, 2.5]}
+    hostvars = {"first": shared, "second": shared, "third": {**shared, "rank": 3}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars}, template_metadata=metadata)
+    assert sent == {"hostvars": hostvars}
+    assert metadata == {}
+
+
+@pytest.mark.parametrize("nested_key", [False, True], ids=["omit-key", "tuple-key"])
+def test_template_delegate_old_omit_key_retains_member_errors_on_modern_core(monkeypatch, nested_key):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    omit, old_omit = runtime_mod._NATIVE_OMIT, runtime_mod._OMIT
+    key = (old_omit, "fixture") if nested_key else old_omit
+    data = {key: "typed", "plain": str(old_omit), "broken": runtime_mod._AnsirollUndefined(name="missing")}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_agent_rescue_value({"value": sent["data"], **metadata["data"]})
+    assert restored[(omit, "fixture") if nested_key else omit] == "typed"
+    assert type(restored["plain"]) is str
+    assert restored["plain"] == old_omit
+    assert runtime_mod._is_undef(restored["broken"])
+
+
+def test_template_delegate_reads_lazy_tuple_members_once(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return runtime_mod._OMIT
+
+    runtime.templater.env.globals["lookup"] = lookup
+    data = runtime_mod._LazyTplTuple(("{{ lookup('fixture') }}", "plain"), runtime, {})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["data"], **metadata["data"]})
+    assert calls == ["fixture"]
+    assert restored[0] is runtime_mod._NATIVE_OMIT
+    assert restored[1] == "plain"
+
+
+def test_template_delegate_promotes_eager_old_omit_value_on_modern_core(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    data = {"typed": runtime_mod._OMIT, "plain": str(runtime_mod._OMIT)}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["data"], **metadata["data"]})
+    assert restored["typed"] is runtime_mod._NATIVE_OMIT
+    assert type(restored["plain"]) is str
+
+
 def test_template_delegate_keeps_hostvars_omit_and_unavailable_vault_metadata(monkeypatch):
     from ansiroll import runtime as runtime_mod
 
@@ -2522,6 +2610,30 @@ def test_delegation_resolves_selected_action_variables():
     sent = _delegate_vars(values, rt.templater, {"ansible_rsync_path"})
     assert sent["ansible_rsync_path"] == "/usr/bin/rsync"
     assert sent["unused"] == "{{ rsync_binary }}"
+
+
+@pytest.mark.parametrize("version", ["2.18.20", "2.21.1"])
+def test_delegated_registered_result_keeps_legacy_omit_key_identity_in_modern_templates(monkeypatch, version):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", version)
+    token = str(runtime_mod._OMIT)
+    saved = runtime_mod._RegisteredResult({"results": [
+        {"item": {runtime_mod._OMIT: "kept"}},
+        {"item": {token: "literal"}},
+    ]}, current=False)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"saved": saved}, resolve_keys={"omit"}, deferred={},
+                                      template_metadata=metadata)
+    value = sent["saved"]
+    if version.startswith("2.21"):
+        value = runtime_mod._restore_delegated_mapping_keys(value, metadata["saved"]["mapping_keys"])
+        assert value["results"][0]["item"] == {runtime_mod._KEYWORD_OMIT: "kept"}
+    else:
+        assert metadata == {}
+        assert value["results"][0]["item"] == {token: "kept"}
+    assert list(value["results"][1]["item"]) == [token]
+    assert type(next(iter(value["results"][1]["item"]))) is str
 
 
 @pytest.mark.parametrize("task_vars", [False, True], ids=["play", "task"])
