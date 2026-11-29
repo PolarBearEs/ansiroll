@@ -4038,10 +4038,10 @@ class _RoleSourceLeaseError(ValueError):
     pass
 
 
-def _open_role_source(path):
+def _open_role_source(path, *, opener=None):
     for attempt in range(5):
         try:
-            return os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            return os.open(path, os.O_RDONLY | os.O_NONBLOCK) if opener is None else opener(path)
         except OSError as ex:
             if ex.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
@@ -4052,8 +4052,7 @@ def _open_role_source(path):
 
 @contextmanager
 def _open_checked_copy_source(path, mode="rb", *, opener=None, **options):
-    opener = opener or _open_role_source
-    fd = opener(path)
+    fd = _open_role_source(path, opener=opener)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):

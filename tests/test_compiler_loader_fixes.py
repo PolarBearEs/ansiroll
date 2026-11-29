@@ -1,6 +1,7 @@
 """Regressions for compiler/loader/CLI behavior, checked against ansible-playbook."""
 
 import base64
+import errno
 import io
 import json
 import os
@@ -2859,7 +2860,8 @@ def test_absolute_legacy_copy_rejects_nonregular_opened_candidate(tmp_path, monk
     assert not node.get("_baked_meta")
 
 
-def test_absolute_legacy_copy_opens_validated_canonical_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("busy", [False, True], ids=["opens", "retries"])
+def test_absolute_legacy_copy_opens_validated_canonical_path(tmp_path, monkeypatch, busy):
     from ansiroll import loader
 
     folder = tmp_path / "assets"
@@ -2873,12 +2875,15 @@ def test_absolute_legacy_copy_opens_validated_canonical_path(tmp_path, monkeypat
 
     def record(path):
         opened.append(path)
+        if busy and len(opened) == 1:
+            raise BlockingIOError(errno.EWOULDBLOCK, "synthetic transient lease")
         return original(path)
 
     monkeypatch.setattr(loader, "_open_linked_role_source", record)
+    monkeypatch.setattr(loader.time, "sleep", lambda _: None)
     node = {"action": "ansible.legacy.copy"}
     assert loader._bake_absolute_tree(node, str(folder / "{{ name }}.txt"), str(tmp_path), True, newline="")
-    assert opened == [str(source)]
+    assert opened == [str(source)] * (2 if busy else 1)
     assert node["_baked"] == {str(alias): "fixture"}
 
 
