@@ -2654,8 +2654,9 @@ class _StandaloneHostFactBinding:
         target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
         cached = target.get("ansible_facts")
         target.update(self.writes)
-        if self.merge_cached and isinstance(cached, dict) and isinstance(self.writes.get("ansible_facts"), dict):
-            target["ansible_facts"] = {**dict(dict.items(cached)), **self.writes["ansible_facts"]}
+        if self.merge_cached and cached is not None and isinstance(self.writes.get("ansible_facts"), dict):
+            target["ansible_facts"] = _StandaloneHostFactBinding(
+                self.host, cached, self.writes["ansible_facts"], False)
         return target
 
 
@@ -7125,6 +7126,9 @@ class Runtime:
         finally:
             for fact_host, result, no_log in pending_facts:
                 if fact_host is None or loop_succeeded:
+                    # An earlier write in this loop can establish implicit localhost aliases.
+                    if self._standalone_delegated_facts is not None:
+                        fact_host = self._delegated_fact_host(fact_host)
                     self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log)
         # Export bindings for registration and rescue after fact processing.
         # Accounting above uses the raw result, independent of binding names.

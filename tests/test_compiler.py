@@ -352,6 +352,75 @@ def test_standalone_keeps_delegated_localhost_alias_writes_ordered(monkeypatch, 
     assert seen == [expected, expected]
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_standalone_applies_delegated_localhost_loop_writes_in_order(tmp_path, explicit):
+    from ansiroll import compile_playbook
+
+    scope = "  vars:\n    hostvars: {localhost: {}, '127.0.0.1': {}}\n" if explicit else ""
+    check_aliases = """    - assert:
+        that:
+          - hostvars.localhost.saved | int == 3
+          - hostvars['127.0.0.1'].saved | int == EXPECTED
+""".replace("EXPECTED", "2" if explicit else "3")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+""" + scope + """  tasks:
+    - set_fact:
+        saved: "{{ item.value }}"
+      delegate_to: "{{ item.host }}"
+      delegate_facts: true
+      loop:
+        - {host: localhost, value: 1}
+        - {host: '127.0.0.1', value: 2}
+        - {host: localhost, value: 3}
+""" + check_aliases + """- hosts: all
+  gather_facts: false
+""" + scope + "  tasks:\n" + check_aliases)
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_merges_delegated_cached_facts_into_templated_namespace(tmp_path):
+    from ansiroll import compile_playbook
+
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    existing_facts:
+      existing: "{{ changing }}"
+      pending: "{{ undefined_sibling }}"
+    changing: before
+    hostvars:
+      recipient:
+        ansible_facts: "{{ existing_facts }}"
+  tasks:
+    - set_fact:
+        saved: new
+        cacheable: true
+      delegate_to: recipient
+      delegate_facts: true
+    - assert:
+        that:
+          - hostvars.recipient.ansible_facts.saved == 'new'
+          - hostvars.recipient.ansible_facts.existing == 'before'
+    - set_fact: {changing: after}
+    - assert:
+        that:
+          - hostvars.recipient.ansible_facts.saved == 'new'
+          - hostvars.recipient.ansible_facts.existing == 'after'
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_standalone_implicit_setup_replays_delegated_facts(monkeypatch):
     from ansiroll.runtime import Runtime, main
 
