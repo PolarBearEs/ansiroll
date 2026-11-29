@@ -5374,6 +5374,26 @@ def test_mapping_resolves_an_inherited_member_before_removing_it(method):
     assert len(mapping) == 1
 
 
+@pytest.mark.parametrize("method", ["pop", "popitem"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_mapping_pop_preserves_mutations_during_member_resolution(method, replace):
+    from ansiroll.runtime import _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"value": "{{ rewrite() }}"}, runtime, {})
+
+    def rewrite():
+        mapping.clear()
+        if replace:
+            mapping["value"] = "replacement"
+        return "rendered"
+
+    runtime.templater.env.globals["rewrite"] = rewrite
+    result = mapping.popitem() if method == "popitem" else mapping.pop("value")
+    assert result == (("value", "rendered") if method == "popitem" else "rendered")
+    assert dict.copy(mapping) == ({"value": "replacement"} if replace else {})
+
+
 def test_plugin_mapping_entries_can_sort_with_a_jinja_callback():
     from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
 

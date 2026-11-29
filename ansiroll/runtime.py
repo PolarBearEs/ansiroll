@@ -2271,8 +2271,10 @@ class _LazyTplDict(dict):
     def pop(self, key, *default):
         if len(default) > 1 or key not in self:
             return dict.pop(self, key, *default)
-        value = self._mutation_value(key, dict.__getitem__(self, key))
-        del self[key]
+        original = dict.__getitem__(self, key)
+        value = self._mutation_value(key, original)
+        if key in self and dict.__getitem__(self, key) is original:
+            del self[key]
         return value
 
     def popitem(self):
