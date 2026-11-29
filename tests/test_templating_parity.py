@@ -759,25 +759,50 @@ def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core setup lookup wrapping")
 @pytest.mark.parametrize("native", [False, True])
-@pytest.mark.parametrize("plain", [False, True])
+@pytest.mark.parametrize("plain", [False, True, None], ids=["wrapped", "explicit-plain", "controller-default"])
 def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native, plain):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
     monkeypatch.setenv("ANSIROLL_SETUP_UNSAFE_FIXTURE", "synthetic")
+    if plain is None:
+        config = tmp_path / "ansible.cfg"
+        config.write_text("[defaults]\nallow_unsafe_lookups = True\n")
+        monkeypatch.setenv("ANSIBLE_CONFIG", str(config))
+        get_config_value = C.config.get_config_value
+        monkeypatch.setattr(C.config, "get_config_value", lambda name, *args, **kwargs:
+                            True if name == "DEFAULT_ALLOW_UNSAFE_LOOKUPS"
+                            else get_config_value(name, *args, **kwargs))
+    expected_plain = plain is not False
+    option = "" if plain is None else ", allow_unsafe=" + str(plain).lower()
     _, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
   vars:
-    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)MEMBER }}"
+    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE'OPTION)MEMBER }}"
   module_defaults:
     COPY_ACTION:
       content: >-
         {{ 'valid' if alias | type_debug == 'EXPECTED'
-           and query('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)[0] | type_debug == 'EXPECTED'
+           and query('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE'OPTION)[0] | type_debug == 'EXPECTED'
            else missing | mandatory }}
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
-       .replace("PLAIN", str(plain).lower()).replace("MEMBER", "[0]" if plain else "")
-       .replace("EXPECTED", "str" if plain else "AnsibleUnsafeText"))
+       .replace("OPTION", option).replace("MEMBER", "[0]" if expected_plain else "")
+       .replace("EXPECTED", "str" if expected_plain else "AnsibleUnsafeText"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
+def test_legacy_setup_preserves_local_lookup_results(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if lookup('list', 1, 2) == [1, 2] and lookup('list') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
     assert recap[3] == "0"
 
 
