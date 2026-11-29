@@ -15,6 +15,7 @@ Python standard library. Importing this module directly uses the controller's
 installed Jinja2.
 """
 
+import ast
 import datetime as _dt
 import base64
 from decimal import Decimal
@@ -182,6 +183,8 @@ class _WorkerStderr:
 # __ANSIROLL_JINJA_BUNDLE__
 import jinja2  # type: ignore
 from jinja2.nativetypes import NativeCodeGenerator
+
+_jinja_pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
 
 
 # Sentinel for the `omit` magic variable; args/env entries equal to it are
@@ -1820,7 +1823,18 @@ def _f_quote(v):
         return _to_text_str(v)
 
 
+def _date_json_default(value, fallback=str):
+    # datetime is a subclass of date and supplies its own ISO format.
+    return value.isoformat() if isinstance(value, _dt.date) else fallback(value)
+
+
+class _DateJSONEncoder(json.JSONEncoder):
+    def default(self, value):
+        return _date_json_default(value, super().default)
+
+
 def _f_to_json(v, **kwargs):
+    kwargs.setdefault("cls", _DateJSONEncoder)
     return json.dumps(_mark_unsafe(v, reject_vault=True), **kwargs)
 
 
@@ -4213,6 +4227,28 @@ class _ConditionalName:
         self.key = key
 
 
+@_jinja_pass_context
+def _finalize_legacy_inline_segment(context, value):
+    if not isinstance(value, KeysView):
+        return str(_finalize_text_segment(context, value))
+    # Iterating only the keys keeps unused mapping values lazy.
+    keys = result = list(value)
+    if _legacy_non_native(context):
+        # Non-native Core converts the rendered list back to data only when
+        # its representation is a literal. Date and datetime reprs are calls.
+        rendered = str(keys)
+        try:
+            result = ast.literal_eval(rendered)
+        except (SyntaxError, ValueError):
+            result = rendered
+    # Materialized keys also carry provenance from any unsafe data read
+    # while rendering the assignments that produced the mapping.
+    templater = context.environment._ansiroll_templater
+    if templater._legacy_inline_has_unsafe() or _contains_wire_types(keys, _NO_TEMPLATE):
+        return _mark_unsafe(result, condition_text=True)
+    return result
+
+
 class _AnsirollCodeGenerator(jinja2.compiler.CodeGenerator):
     def write_commons(self):
         super().write_commons()
@@ -4242,11 +4278,11 @@ class _ConditionalCodeGenerator(_AnsirollCodeGenerator):
             self.write(")")
 
 
-class _FileCodeGenerator(_AnsirollCodeGenerator):
+class _OutputValueCodeGenerator(_AnsirollCodeGenerator):
     def write_commons(self):
         super().write_commons()
         # Jinja 2.11 uses its string-only global concat unless we bind the
-        # file environment's concatenator in the root and block functions.
+        # environment's concatenator in the root and block functions.
         self.writeline("concat = environment.concat")
 
     def _output_child_to_const(self, node, frame, finalize):
@@ -4262,6 +4298,12 @@ class _FileCodeGenerator(_AnsirollCodeGenerator):
         if finalize.src is not None:
             self.write(")")
 
+
+class _ConditionalOutputValueCodeGenerator(_ConditionalCodeGenerator, _OutputValueCodeGenerator):
+    pass
+
+
+class _FileCodeGenerator(_OutputValueCodeGenerator):
     def visit_Concat(self, node, frame):
         self.write("environment._ansiroll_concat_expression(" + self.get_context_ref() + ".eval_ctx, (")
         for operand in node.nodes:
@@ -4494,7 +4536,7 @@ class _Templater:
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
-        self._native_inline_unsafe = None
+        self._legacy_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
@@ -4546,6 +4588,7 @@ class _Templater:
         self._conditional_env = self.env.overlay()
         self._conditional_env.code_generator_class = _ConditionalCodeGenerator
         self._strict_conditional_env = self._conditional_env.overlay(undefined=_StrictAnsirollUndefined)
+        self._legacy_inline_environments = {}
 
     @contextmanager
     def _plugin_arg_scope(self, converted, previous_results=None):
@@ -4773,12 +4816,36 @@ class _Templater:
         return value
 
     def _observe_untrusted(self, value):
+        observed = self._legacy_inline_unsafe
         if isinstance(value, _UntrustedConditionValue):
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
-            if self._native_inline_unsafe is not None:
-                self._native_inline_unsafe = True
+            if observed is not None:
+                self._legacy_inline_unsafe = True
+        elif isinstance(observed, dict) and isinstance(value, (dict, list, tuple)):
+            observed[id(value)] = value
         return value
+
+    def _legacy_inline_has_unsafe(self):
+        observed = self._legacy_inline_unsafe
+        # Inspect raw members so unused lazy values stay unresolved.
+        return observed is True or isinstance(observed, dict) and any(
+            _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True) for value in observed.values())
+
+    @contextmanager
+    def _track_legacy_inline_unsafe(self):
+        previous = self._legacy_inline_unsafe
+        self._legacy_inline_unsafe = {}
+        try:
+            yield
+        finally:
+            observed = self._legacy_inline_unsafe
+            if isinstance(previous, dict):
+                if observed is True:
+                    previous = True
+                elif isinstance(observed, dict):
+                    previous.update(observed)
+            self._legacy_inline_unsafe = previous
 
     def render_conditional_template(self, text, ctx, strict=False):
         # A rendered alias can lose its marker when combined with literal text.
@@ -5062,6 +5129,23 @@ class _Templater:
                     pending.extend(value)
         return False
 
+    def _compile_legacy_inline_template(self, env, text, lazy_names):
+        parsed = env.parse(text)
+        nodes = jinja2.nodes
+        if (len(parsed.body) > 1 and isinstance(parsed.body[-1], nodes.Output)
+                and all(isinstance(statement, nodes.Assign) for statement in parsed.body[:-1])):
+            output = parsed.body[-1].nodes
+            if len(output) == 1 and not isinstance(output[0], nodes.TemplateData):
+                if env not in self._legacy_inline_environments:
+                    inline_env = env.overlay(finalize=_finalize_legacy_inline_segment)
+                    # Keep the finalized object at the output boundary.
+                    inline_env.concat = "".join
+                    inline_env.code_generator_class = (
+                        _ConditionalOutputValueCodeGenerator if lazy_names else _OutputValueCodeGenerator)
+                    self._legacy_inline_environments[env] = inline_env
+                env = self._legacy_inline_environments[env]
+        return env.from_string(parsed)
+
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
@@ -5169,15 +5253,11 @@ class _Templater:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
                     self._expr_cache[expr_key] = compiled
                 if native_bare:
-                    previous_unsafe = self._native_inline_unsafe
-                    self._native_inline_unsafe = False
-                    try:
+                    # Numeric and other non-text results cannot carry this marker.
+                    with self._track_legacy_inline_unsafe():
                         result = compiled(ctx)
-                        if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
+                        if isinstance(result, _LegacyNativeText) and self._legacy_inline_has_unsafe():
                             result = _LegacyNativeUnsafeText(result)
-                    finally:
-                        self._native_inline_unsafe = (None if previous_unsafe is None
-                                                     else previous_unsafe or self._native_inline_unsafe)
                 else:
                     result = compiled(ctx)
             except Exception as e:
@@ -5185,16 +5265,23 @@ class _Templater:
                 return _captured_jinja_error(e, syntax=isinstance(e, jinja2.TemplateSyntaxError))
         else:
             try:
-                tmpl = self._template_cache.get(template_key)
+                preserve_key_view = (file_newline is None and keyword_template is None
+                                     and "{%" in text and "{{" in text and _legacy_templating())
+                output_key = (*template_key, preserve_key_view)
+                tmpl = self._template_cache.get(output_key)
                 if tmpl is None:
-                    tmpl = env.from_string(text)
-                    self._template_cache[template_key] = tmpl
+                    tmpl = (self._compile_legacy_inline_template(env, text, lazy_names)
+                            if preserve_key_view else env.from_string(text))
+                    self._template_cache[output_key] = tmpl
                 if native_file:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword or legacy_native_keyword:
                     result = env.concat(tmpl.generate(ctx))
+                elif tmpl.environment.finalize is _finalize_legacy_inline_segment:
+                    with self._track_legacy_inline_unsafe():
+                        result, = tmpl.generate(ctx)
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
@@ -5865,7 +5952,9 @@ class Runtime:
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
         if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
             if _contains_typed_mapping_keys(emitted_result):
-                emitted_result = _public_loop_payload(emitted_result)
+                action = (node.get("action") or "").rsplit(".", 1)[-1]
+                json_default = self._debug_json_default() if action == "debug" else str
+                emitted_result = _public_loop_payload(emitted_result, json_default=json_default)
             if _contains_typed_mapping_keys(item):
                 item = _public_loop_payload(item)
         if name is None:
@@ -5938,8 +6027,28 @@ class Runtime:
         elif self.pretty:
             self._emit_pretty(frame)
         else:
-            sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=str) + "\n")
+            frame, json_default = self._result_for_json(frame)
+            sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=json_default) + "\n")
             sys.stdout.flush()
+
+    def _debug_json_default(self):
+        config = self.vars.get("__ansiroll_controller_config") or {}
+        # Legacy non-native debug renders a scalar datetime as text with a space.
+        if config.get("DEFAULT_JINJA2_NATIVE") is True and _legacy_templating():
+            return _date_json_default
+        return str
+
+    def _result_for_json(self, frame):
+        action = (frame.get("action") or "").rsplit(".", 1)[-1]
+        json_default = self._debug_json_default() if action == "debug" else str
+        if json_default is not str and frame.get("is_item"):
+            result = frame["result"]
+            label = frame.get("item_label", result.get("_ansible_item_label", frame.get("item")))
+            if isinstance(label, (_dt.date, dict, list, tuple)):
+                # The callback uses the label as text outside the JSON payload.
+                label = json.loads(json.dumps(label, default=str))
+                frame = dict(frame, item_label=label, result=dict(result, _ansible_item_label=label))
+        return frame, json_default
 
     def _emit_pretty(self, frame):
         # Ansible-callback-style lines for humans running the compiled file
@@ -5978,7 +6087,7 @@ class Runtime:
             if frame.get("action") == "debug":
                 shown = {k: v for k, v in res.items()
                          if not k.startswith("_") and k not in ("changed", "failed")}
-                line += " => %s" % json.dumps(shown, default=str, indent=4)
+                line += " => %s" % json.dumps(shown, default=self._debug_json_default(), indent=4)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
@@ -9878,7 +9987,7 @@ class Runtime:
         module_args = dict(args)
         module_args["_ansible_check_mode"] = bool(self.check_mode)
         module_args["_ansible_diff"] = bool(self.diff_mode)
-        return json.dumps({"ANSIBLE_MODULE_ARGS": module_args})
+        return json.dumps({"ANSIBLE_MODULE_ARGS": module_args}, cls=_DateJSONEncoder)
 
     def run_module(self, action, args, become=False):
         meta = self.modules.get(action)
@@ -10174,8 +10283,6 @@ def _template_task_only_args():
 
 
 def _template_file_options(source, args, warn):
-    import ast
-
     options = {"trim_blocks": _boolean(args.get("trim_blocks", True)),
                "lstrip_blocks": _boolean(args.get("lstrip_blocks", False))}
     modern = _core_at_least(2, 19)
@@ -10625,8 +10732,8 @@ def _chan_recv():
     return json.loads(body.decode("utf-8", "surrogateescape"))
 
 
-def _chan_send(out_fd, obj):
-    b = json.dumps(obj, default=str).encode("utf-8", "surrogateescape")
+def _chan_send(out_fd, obj, *, json_default=str):
+    b = json.dumps(obj, default=json_default).encode("utf-8", "surrogateescape")
     view = memoryview(struct.pack(">I", len(b)) + b)
     while view:
         written = os.write(out_fd, view)
@@ -10789,7 +10896,7 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+                          on_bad_key=None, json_default=str):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
@@ -10797,7 +10904,7 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=Fals
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
                                      scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
-    result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
+    result = {"value": json.loads(json.dumps(value, default=json_default)), "undefined": undefined}
     if errors:
         result["errors"] = errors
     if mapping_keys:
@@ -10825,7 +10932,7 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_wire_types(value, scalar_types):
+def _contains_wire_types(value, scalar_types, *, raw_unsafe=False):
     pending = [value]
     seen = set()
     while pending:
@@ -10835,17 +10942,20 @@ def _contains_wire_types(value, scalar_types):
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
+                if (raw_unsafe and dict.__len__(member) == 1
+                        and isinstance(dict.get(member, "__ansiroll_unsafe__"), str)):
+                    return True
                 pending.extend(dict.keys(member))
                 pending.extend(dict.values(member))
             elif isinstance(member, list):
                 pending.extend(list.__iter__(member))
             else:
-                pending.extend(member)
+                pending.extend(tuple.__iter__(member))
     return False
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                        on_unsupported=None):
+                        on_unsupported=None, json_default=str):
     skipped_key = False
 
     def skip_key():
@@ -10854,10 +10964,10 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
     try:
         packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
-                                       native_text_type=native_text_type, on_bad_key=skip_key)
+                                       native_text_type=native_text_type, on_bad_key=skip_key, json_default=json_default)
     except (TypeError, ValueError):
         skip_key()
-        packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+        packed = {"value": json.loads(json.dumps(value, default=json_default, skipkeys=True)), "undefined": []}
     if skipped_key and on_unsupported is not None:
         on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
     return packed
@@ -11040,8 +11150,8 @@ def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactK
     return value
 
 
-def _public_loop_payload(value):
-    packed = _pack_include_value(value)
+def _public_loop_payload(value, *, json_default=str):
+    packed = _pack_include_value(value, json_default=json_default)
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
     for path, keys in reversed(packed.get("mapping_keys", ())):
@@ -11310,7 +11420,11 @@ def agent_main():
                  module_bundle=g.get("_ansiroll_import_bytes"),
                  resource_reader=g.get("_ansiroll_resource_read"))
     rt._invocation_check_mode = bool(g.get("_INJECTED_INVOCATION_CHECK_MODE", check_mode))
-    rt.on_result = lambda frame: _chan_send(resp_fd, {"t": "result", "frame": frame})
+    def send_result(frame):
+        frame, json_default = rt._result_for_json(frame)
+        _chan_send(resp_fd, {"t": "result", "frame": frame}, json_default=json_default)
+
+    rt.on_result = send_result
     rt._controller_result_transport = True
     rt.on_task_start = lambda frame: _chan_send(resp_fd, {"t": "task_start", "frame": frame})
     rt.on_rescue = lambda task, result, args: _chan_send(resp_fd, {
