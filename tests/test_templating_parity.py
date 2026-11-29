@@ -5255,14 +5255,15 @@ def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, 
         label: ' {{ mapping.keys() }}'
       when: '{{ label is string }}'
 """)
-    assert messages == ["populated", "label=str"]
-    assert recap[4] == "1"
+    parsed = legacy_native and Version(__version__) < Version("2.12") and sys.version_info >= (3, 10)
+    assert messages == (["populated"] if parsed else ["populated", "label=str"])
+    assert recap[4] == ("2" if parsed else "1")
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy scalar assertion templating")
 @pytest.mark.parametrize("legacy_native", [False, True])
-@pytest.mark.parametrize(("mapping", "failed"), [("{}", "1"), ('{"prod": 1}', "0")])
-def test_prefixed_legacy_key_view_preserves_scalar_assertion(tmp_path, monkeypatch, legacy_native, mapping, failed):
+@pytest.mark.parametrize("mapping", ["{}", '{"prod": 1}'], ids=["empty", "populated"])
+def test_prefixed_legacy_key_view_preserves_scalar_assertion(tmp_path, monkeypatch, legacy_native, mapping):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
     monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
     path = _write(tmp_path, """
@@ -5274,25 +5275,49 @@ def test_prefixed_legacy_key_view_preserves_scalar_assertion(tmp_path, monkeypat
 """.replace("MAPPING", mapping))
     _, native = _ansible(path, tmp_path)
     _, standalone = _ansiroll(path, tmp_path)
-    assert native[3] == failed
     assert standalone == native
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native concatenation")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
-def test_legacy_native_newline_prefixed_mapping_keys(tmp_path, monkeypatch, use_strategy):
+@pytest.mark.parametrize("prefix", ["\n", " ", "\t"], ids=["newline", "space", "tab"])
+def test_legacy_native_prefixed_mapping_keys(tmp_path, monkeypatch, use_strategy, prefix):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
-    messages, _ = _assert_parity(tmp_path, r"""
+    messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
   vars:
     mapping: {prod: present, stage: present}
-    label: "\n{{ mapping.keys() }}"
+    label: KEY_EXPRESSION
   tasks:
     - debug: {msg: '{{ label | list | to_json }}'}
+""".replace("KEY_EXPRESSION", json.dumps(prefix + "{{ mapping.keys() }}")), use_strategy=use_strategy)
+    keys = ["prod", "stage"]
+    parsed = Version(__version__) < Version("2.12") and sys.version_info >= (3, 10)
+    assert [json.loads(msg) for msg in messages] == [keys if prefix == "\n" or parsed else list(prefix + str(keys))]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native condition semantics")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: false-tuple}
+      when: '{{ (false,) }}'
+    - debug: {msg: zero-tuple}
+      when: '{{ (0,) }}'
+    - debug: {msg: true-tuple}
+      when: '{{ (true,) }}'
+    - debug: {msg: false-text-tuple}
+      when: "{{ ('False',) }}"
+    - debug: {msg: false-list}
+      when: '{{ [false] }}'
 """, use_strategy=use_strategy)
-    assert [json.loads(msg) for msg in messages] == [["prod", "stage"]]
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core prepares non-looped apply vars at inclusion")

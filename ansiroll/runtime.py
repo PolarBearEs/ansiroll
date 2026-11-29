@@ -3580,14 +3580,15 @@ def _legacy_unsafe_preserves_type():
             or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
 
 
-def _finalize_legacy_native_text(value, source):
+def _finalize_legacy_native_text(value, source, *, strip_literal_prefix=False):
     import ast
 
     if not isinstance(value, str) or isinstance(value, _Omit):
         return value
     if not isinstance(value, _LegacyNativeText):
         try:
-            parsed = ast.literal_eval(ast.parse(value, mode="eval"))
+            literal = value.lstrip(" \t") if strip_literal_prefix else value
+            parsed = ast.literal_eval(ast.parse(literal, mode="eval"))
         except (TypeError, ValueError, SyntaxError, MemoryError):
             pass
         else:
@@ -5184,7 +5185,11 @@ class _Templater:
                         keys = result
                         result = prefix + str(keys) + suffix
                         if config.get("DEFAULT_JINJA2_NATIVE") is True:
-                            result = _finalize_legacy_native_text(result, text)
+                            # Core 2.10–2.11 used literal_eval directly. Python
+                            # 3.10+ strips leading spaces and tabs on that path.
+                            strip_prefix = not _core_at_least(2, 12) and config.get(
+                                "ansiroll_native_literal_strips_prefix", sys.version_info >= (3, 10))
+                            result = _finalize_legacy_native_text(result, text, strip_literal_prefix=strip_prefix)
                         if scalar_assertion and isinstance(result, str) and not self._untrusted_task_interpolation:
                             # Only the already evaluated key view supplies truth here.
                             result = bool(keys)
@@ -5625,6 +5630,13 @@ class Runtime:
             if not modern and isinstance(result, (list, tuple)):
                 _fail_on_undef(result, legacy_condition=True,
                                allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
+                if isinstance(result, tuple) and len(result) == 1 and _core_at_least(2, 16):
+                    config = ctx.get("__ansiroll_controller_config") or {}
+                    if (config.get("DEFAULT_JINJA2_NATIVE") is True
+                            and config.get("_DISABLE_BACKPORTED_INSPECTIONS", True)):
+                        # Legacy Core interpolated the tuple with %-formatting,
+                        # which supplied its sole member as the condition.
+                        result = result[0]
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
