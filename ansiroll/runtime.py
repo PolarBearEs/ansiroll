@@ -7084,6 +7084,11 @@ class Runtime:
                             message = "Failed to template loop_control label: %s" % ex
                             warnings = res.get("warnings")
                             res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            diagnostics = getattr(res, "callback_diagnostics", None)
+                            if diagnostics and diagnostics.get("warnings"):
+                                res.callback_diagnostics = dict(
+                                    diagnostics, warnings=[*diagnostics["warnings"], {"event": {"msg": message}}],
+                                )
                             agg.setdefault("warnings", []).append(message)
                             if not no_log:
                                 self.on_warning(message)
