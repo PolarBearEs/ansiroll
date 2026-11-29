@@ -51,6 +51,7 @@ _JINJA_RE = re.compile(r"{{.*?}}")
 _ABSOLUTE_TREE_LIMIT = 4 * 1024 * 1024
 _PLAYBOOK_DIR_RE = re.compile(r"{{\s*playbook_dir\s*}}")
 _ROLE_PATH_RE = re.compile(r"{{\s*role_path\s*}}")
+_ROLE_DIRECTORY_SEARCH_FLAG = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
 _USES_PLAYBOOK_DIR_RE = re.compile(r"({{|{%)((?!}}|%}).)*(?<![.\w])playbook_dir\b", re.S)
 _ENV_LOOKUP_RE = re.compile(
     r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?env["']\s*,\s*["']"""
@@ -3891,18 +3892,28 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             read_path = task._loader.path_dwim(path) if role_path else path
             source_path = read_path
             opener = None
+            normalized_stat = lookup_stat = None
             if read_path != path:
-                source_path = os.path.realpath(read_path)
-                if source_path != os.path.realpath(path):
+                # A non-strict realpath alone does not prove that the spelling resolves.
+                normalized_stat = os.stat(read_path)
+                resolved = os.path.realpath(read_path)
+                different_target = resolved != os.path.realpath(path)
+                if different_target:
                     roots = _role_source_roots(task, basedir)
                     if not (any(_visible_below(read_path, root) for root in roots)
-                            and any(_visible_below(source_path, os.path.realpath(root)) for root in roots)):
+                            and any(_visible_below(resolved, os.path.realpath(root)) for root in roots)):
                         raise OSError("normalized source is outside the visible role and playbook roots")
-                opener = partial(_open_role_source, opener=_open_linked_role_source)
+                    if name == "template":
+                        lookup_stat = os.stat(path)
+                if different_target or _ROLE_DIRECTORY_SEARCH_FLAG is not None:
+                    source_path = resolved
+                    opener = partial(_open_role_source, opener=_open_linked_role_source)
             with _checked_role_source(source_path, opener=opener) as (fh, st):
+                if normalized_stat is not None and not os.path.samestat(normalized_stat, st):
+                    raise OSError("normalized source changed during lookup")
                 raw = fh.read()
-            if name == "template" and read_path != path:
-                st = os.stat(path)
+            if lookup_stat is not None and not os.path.samestat(lookup_stat, st):
+                st = lookup_stat
         except (OSError, _RoleSourceLeaseError) as ex:
             baked[rel] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (rel, ex)}
             continue
@@ -5317,7 +5328,7 @@ def _linked_role_source_prefix(pattern):
 def _open_linked_role_source(resolved_path):
     """Open a validated real path without following replacement symlinks."""
     *directories, filename = resolved_path.split(os.sep)[1:]
-    directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags = (_ROLE_DIRECTORY_SEARCH_FLAG or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = os.open(os.sep, directory_flags)
     try:
         for directory in directories:

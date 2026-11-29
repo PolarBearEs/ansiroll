@@ -9,7 +9,9 @@ import stat
 import subprocess
 import sys
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -183,6 +185,58 @@ def test_literal_role_source_retries_normalized_read(tmp_path, monkeypatch):
     task = next(node for node in _task_nodes(_bundle_json(artifact)[0]["tasks"]) if node.get("special") == "copy")
     assert "__ansiroll_asset__" in task["_baked"]["${ANSIROLL_TEST_ROLE_SOURCE_NAME}/app.txt"]
     assert attempts == [selected_path, selected_path]
+
+
+def test_literal_role_source_requires_normalized_lookup_to_resolve(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    source = str(tmp_path / "fixture.txt")
+    normalized = str(tmp_path / "missing.txt")
+    task = SimpleNamespace(
+        _role=SimpleNamespace(_role_path=str(tmp_path)),
+        _loader=SimpleNamespace(path_dwim=lambda _: normalized),
+    )
+    monkeypatch.setattr(loader, "_find_needle", lambda *_: source)
+    monkeypatch.setattr(loader, "_checked_role_source", lambda *_, **__: pytest.fail("unresolved path was opened"))
+
+    node = {"action": "template", "args": {"src": "fixture.txt"}}
+    loader._bake_sources(node, task, str(tmp_path))
+    assert "No such file" in node["_baked"]["fixture.txt"]["__ansiroll_source_error__"]
+
+
+@pytest.mark.parametrize("search_descriptors", [True, False])
+def test_literal_role_source_preserves_descriptor_metadata_for_same_file(tmp_path, monkeypatch, search_descriptors):
+    from ansiroll import loader
+
+    source = tmp_path / "fixture.txt"
+    source.write_text("first payload")
+    source.chmod(0o640)
+    replacement = tmp_path / "replacement.txt"
+    replacement.write_text("second payload")
+    replacement.chmod(0o644)
+    lookup_path = str(tmp_path) + "/./fixture.txt"
+    task = SimpleNamespace(
+        _role=SimpleNamespace(_role_path=str(tmp_path)),
+        _loader=SimpleNamespace(path_dwim=lambda _: str(source)),
+    )
+    monkeypatch.setattr(loader, "_find_needle", lambda *_: lookup_path)
+    checked_open = loader._checked_role_source
+
+    @contextmanager
+    def replace_after_open(path, *, opener=None):
+        if not search_descriptors:
+            assert opener is None
+        with checked_open(path, opener=opener) as opened:
+            replacement.replace(source)
+            yield opened
+
+    if not search_descriptors:
+        monkeypatch.setattr(loader, "_ROLE_DIRECTORY_SEARCH_FLAG", None, raising=False)
+    monkeypatch.setattr(loader, "_checked_role_source", replace_after_open)
+    node = {"action": "template", "args": {"src": "fixture.txt"}}
+    loader._bake_sources(node, task, str(tmp_path))
+    assert node["_baked"]["fixture.txt"] == "first payload"
+    assert node["_baked_meta"]["fixture.txt"]["mode"] == 0o640
 
 
 def test_user_dicts_shaped_like_plugins_are_not_externalized(tmp_path):
