@@ -2632,6 +2632,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
                 continue
         if expanded is not None and expanded.get("type") == "include":
             actions.update(variant_actions)
+            includes.expanded_role_filter_dirs.update(branch.expanded_role_filter_dirs)
             writes.update(branch.runtime_writes | branch.variant_writes)
             body = {"type": "block", "block": expanded["tasks"], "include_variant": _include_variant_label(key),
                     "include_id": expanded.get("include_id"), "tasks_ref": expanded.get("tasks_ref"),

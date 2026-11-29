@@ -1695,6 +1695,37 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_discovers_role_filters_inside_include_variants(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  tasks:
+    - include_tasks: "{{ selected }}"
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+""", {
+        "config-dev.yml": "selected: with_role.yml",
+        "config-other.yml": "selected: plain.yml",
+        "with_role.yml": "- include_role: {name: fixtures}",
+        "plain.yml": "[]",
+        "roles/fixtures/tasks/main.yml": "[]",
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    })
+    assert messages == ["included fixture date"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 def test_legacy_to_datetime_discovery_prefers_include_params_to_child_vars(tmp_path, monkeypatch):
     from ansible.plugins.loader import filter_loader
 
