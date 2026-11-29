@@ -526,7 +526,43 @@ entry: {site: inventory}
     assert "handler reached" in result.stdout
 
 
-def test_standalone_raw_state_keeps_unread_host_templates(tmp_path):
+def test_standalone_fact_replay_resolves_local_members_in_completed_scope(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("""hostvars:
+  worker:
+    site: "{{ vars.entry }}"
+    unread: "{{ hostvars }}"
+""")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: localhost
+      delegate_facts: true
+    - debug: {msg: "{{ hostvars.worker.site }}"}
+      vars: {entry: task}
+      changed_when: true
+      notify: run handler
+  handlers:
+    - name: 'run {{ hostvars.worker.site }}'
+      vars: {entry: handler}
+      debug: {msg: handler reached}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"msg": "task"' in result.stdout
+    assert "handler reached" in result.stdout
+
+
+@pytest.mark.parametrize("namespace", ["existing_facts", "{'copied': hostvars}"])
+def test_standalone_raw_state_keeps_unread_host_templates(tmp_path, namespace):
     from ansiroll import compile_playbook
     from ansiroll.runtime import STATE_MARKER, STATS_MARKER
 
@@ -535,11 +571,11 @@ def test_standalone_raw_state_keeps_unread_host_templates(tmp_path):
     (group_vars / "all.yml").write_text("""hostvars:
   other: "{{ hostvars }}"
   localhost:
-    ansible_facts: "{{ existing_facts }}"
+    ansible_facts: "{{ NAMESPACE }}"
 existing_facts:
   copied: ordinary
   pending: "{{ missing }}"
-""")
+""".replace("NAMESPACE", namespace))
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: all
   gather_facts: false
@@ -560,10 +596,13 @@ existing_facts:
     state = json.loads(frames[STATE_MARKER])
     hostvars = state["vars"]["hostvars"]
     assert hostvars["other"] == "{{ hostvars }}"
-    assert hostvars["localhost"] == {
-        "saved": "fixture",
-        "ansible_facts": {"saved": "fixture", "copied": "ordinary", "pending": "{{ missing }}"},
-    }
+    assert hostvars["localhost"]["saved"] == "fixture"
+    facts = hostvars["localhost"]["ansible_facts"]
+    assert facts["saved"] == "fixture"
+    if namespace == "existing_facts":
+        assert facts == {"saved": "fixture", "copied": "ordinary", "pending": "{{ missing }}"}
+    else:
+        assert facts["copied"]["other"] == "{{ hostvars }}"
     assert json.loads(frames[STATS_MARKER])["stats"]["ok"] == 1
 
 
