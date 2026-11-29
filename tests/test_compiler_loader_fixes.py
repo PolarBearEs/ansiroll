@@ -37,6 +37,26 @@ def _env():
     return env
 
 
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ role_name }}",
+    "{{ query('ansible.builtin.varnames', '^profile') }}",
+    "{{ lookup('ansible.builtin.template', 'display.j2') }}",
+    "{{ 'display' | context_selector }}",
+])
+def test_controller_include_defers_unproven_vars_file_dependencies(monkeypatch, source):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    play = SimpleNamespace(vars_files=["settings-{{ profile }}.yml"])
+    task = SimpleNamespace(_play=play)
+    includes = loader._IncludeVariables({}, {}, set(), controller_execution=True)
+    includes.incomplete = True
+    monkeypatch.setattr(loader, "_include_template_variables", lambda *_: ({}, ({},)))
+    assert loader._template_include_value(task, source, includes) is loader._UNRESOLVED_INCLUDE_VALUE
+
+
 def _write(base, files):
     for rel, text in files.items():
         path = base / rel
@@ -507,6 +527,263 @@ def test_compiled_template_counts_only_real_components_in_literal_prefix(tmp_pat
     assert node["_baked"][key] == "normalized template\n"
 
 
+@pytest.mark.parametrize("shared", ["shared/", ""], ids=["nested-ancestor", "search-base"])
+@pytest.mark.parametrize("src", ["sites/{{ group }}/sibling/app.j2", "sites/{{ group }}.j2"])
+def test_role_traversal_keeps_earlier_sibling_route(tmp_path, monkeypatch, shared, src):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    earlier, later = tmp_path / "earlier", tmp_path / "later"
+    _write(earlier, {"sites/sibling/app.j2": "normalized", shared + "sibling/app.j2": "lookup only"})
+    _write(later, {"sites/sibling/app.j2": "later"})
+    (earlier / (shared + "child")).mkdir()
+    (earlier / "sites/alias").symlink_to("../" + shared + "child", target_is_directory=True)
+    (later / "sites/alias").mkdir()
+    roots = [(str(root), True) for root in (earlier, later)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates", src)
+    raw = "sites/alias/../sibling/app.j2"
+    key, meta = Runtime._baked_role_traversal(task, raw)
+    assert task["_baked"][key] == "normalized"
+    assert meta["fullpath"] == os.path.join(earlier, raw)
+    assert "lookup only" not in task["_baked"].values()
+
+
+@pytest.mark.parametrize("layout", ["different-target", "finite-cycle", "base-leaf"])
+def test_role_traversal_keeps_raw_metadata_for_linked_only_payload(tmp_path, monkeypatch, layout):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    root = tmp_path / "templates"
+    source, task_loader = "sites/{{ group }}/../app.j2", None
+    if layout == "different-target":
+        raw, target = "shared/other/app.j2", root / "shared/other/pivot"
+        target.mkdir(parents=True)
+    elif layout == "finite-cycle":
+        raw, target = "shared/app.j2", root / "shared/base"
+    else:
+        raw, target = "app.j2", root / "child"
+        target.mkdir(parents=True)
+        source, task_loader = "sites/{{ group }}.j2", object()
+        monkeypatch.setattr(loader, "_find_role_source_path",
+                            lambda task, subdir, path: str(root / path) if (root / path).exists() else None)
+    _write(root, {"shared/base/app.j2": "normalized", raw: "lookup only"})
+    (root / "shared/base/link").symlink_to(target, target_is_directory=True)
+    (root / "sites").mkdir()
+    (root / "sites/alias").symlink_to("../shared/base", target_is_directory=True)
+    (root / "shared/base/app.j2").chmod(0o640)
+    (root / raw).chmod(0o750)
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
+
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object(), _loader=task_loader),
+                                    str(tmp_path), "templates", source)
+    key, meta = Runtime._baked_role_traversal(task, "sites/alias/link/../app.j2")
+    assert task["_baked"][key] == "normalized"
+    assert meta["mode"] == 0o750
+
+
+def test_role_traversal_reads_linked_payloads_only_for_matching_lexical_routes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    root = tmp_path / "templates"
+    _write(root, {"sites/app.j2": "normalized", "shared/app.j2": "unrelated"})
+    (root / "sites/prod-group").mkdir()
+    (root / "shared/child").mkdir()
+    (root / "sites/alias").symlink_to("../shared", target_is_directory=True)
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
+
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                    "sites/prod-{{ group }}/../app.j2")
+    assert task["_baked"] == {"sites/app.j2": "normalized"}
+
+
+def test_literal_parent_in_source_head_keeps_eligible_linked_payload(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    root = tmp_path / "templates"
+    _write(tmp_path, {"shared/app.j2": "from shared"})
+    (root / "outer").mkdir(parents=True)
+    (root / "alias").symlink_to("../shared", target_is_directory=True)
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                    "outer/../alias/{{ name }}.j2")
+    key = Runtime._baked_source_key(task, "outer/../alias/app.j2")
+    assert task["_baked"][key] == "from shared"
+
+
+def test_role_parent_payload_requires_literal_prefix(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    earlier, later = tmp_path / "earlier", tmp_path / "later"
+    _write(earlier, {"app.j2": "no prefix"})
+    _write(later, {"sites/app.j2": "reachable"})
+    roots = [(str(root), True) for root in (earlier, later)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                    "sites/{{ name }}/../app.j2")
+    assert task["_baked"] == {"sites/app.j2": "reachable"}
+
+
+def test_role_skipped_root_reuses_discovery_for_different_endpoints(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    bare, templates = tmp_path / "bare", tmp_path / "templates"
+    _write(bare, {"unrelated/nested/app.j2": "unrelated", ".cache/app.j2": "hidden"})
+    (bare / "unrelated/nested/deep").mkdir()
+    (bare / "unrelated/other").mkdir()
+    (bare / "unrelated/other/alias").symlink_to("../nested/deep", target_is_directory=True)
+    _write(templates, {"app.j2": "app", "other.txt": "other"})
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
+    walks = []
+    original_walk = os.walk
+
+    def track_walk(path, *args, **kwargs):
+        walks.append(path)
+        return original_walk(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", track_walk)
+    cache = {}
+    for extension in ("j2", "txt"):
+        task = {}
+        assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                        "{{ name }}." + extension, source_walk_cache=cache)
+        _, directories, aliases, blocked, files, _, _ = task["_baked_tree_traversal"][0]
+        assert any(path.startswith("\0hidden:") for path in directories)
+        assert ".cache" not in directories
+        if extension == "j2":
+            assert "unrelated/nested" in directories
+            assert aliases == {"unrelated/other/alias": "unrelated/nested/deep"}
+        else:
+            assert all(path.startswith("\0hidden:") for path in directories)
+            assert aliases == {}
+        assert (blocked, files) == ({}, {})
+        assert "hidden" not in task["_baked"].values()
+        assert "unrelated" not in task["_baked"].values()
+    assert walks.count(str(bare)) == 1
+
+
+def test_role_skipped_root_retains_visible_routes_that_can_select_a_file(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    bare, templates = tmp_path / "bare", tmp_path / "templates"
+    _write(bare, {"app.j2": "skipped", "routes/nested/note.txt": "unrelated", ".cache/note.txt": "hidden"})
+    _write(templates, {"app.j2": "later"})
+    (templates / "routes/nested").mkdir(parents=True)
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates", "{{ name }}.j2")
+    assert Runtime._baked_source_key(task, "routes/nested/../../app.j2") == "\0live"
+    _, directories, _, _, files, _, _ = task["_baked_tree_traversal"][0]
+    assert "routes/nested" in directories and ".cache" not in directories
+    assert files == {"app.j2": None}
+    assert "skipped" not in task["_baked"].values()
+
+
+@pytest.mark.parametrize(("skipped_dir", "has_early_source", "route"), [
+    (".scratch", True, "single"), (".unrelated", True, "single"), (".scratch", False, "single"),
+    (".scratch", True, "missing-child"), (".scratch", True, "existing-child"),
+    (".scratch", False, "existing-child"),
+])
+def test_role_skipped_root_revalidates_a_hidden_cancellation_without_saving_names(
+        tmp_path, monkeypatch, skipped_dir, has_early_source, route):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    bare, templates = tmp_path / "bare", tmp_path / "templates"
+    if has_early_source:
+        _write(bare, {"app.j2": "skipped"})
+    _write(templates, {"app.j2": "later"})
+    (bare / skipped_dir).mkdir(parents=True)
+    (templates / ".scratch").mkdir()
+    if route != "single":
+        (templates / ".scratch/nested").mkdir()
+    if route == "existing-child":
+        (bare / skipped_dir / "nested").mkdir()
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates", "{{ name }}.j2")
+    source = ".scratch/../app.j2" if route == "single" else ".scratch/nested/../../app.j2"
+    key = Runtime._baked_source_key(task, source)
+    if has_early_source and skipped_dir == ".scratch" and route != "missing-child":
+        assert key == "\0live"
+    else:
+        assert task["_baked"][key] == "later"
+    assert all(skipped_dir not in path for path in task["_baked_tree_traversal"][0][1])
+
+
+@pytest.mark.parametrize("has_endpoint", [False, True])
+def test_role_skipped_root_checks_omitted_dot_endpoint(tmp_path, monkeypatch, has_endpoint):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    (early / ".scratch").mkdir(parents=True)
+    _write(late, {".scratch/.app.j2": "later fixture"})
+    if has_endpoint:
+        _write(early, {".scratch/.app.j2": "live fixture"})
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates", "{{ name }}.j2")
+
+    key = Runtime._baked_source_key(task, ".scratch/../.scratch/.app.j2")
+    if has_endpoint:
+        assert key == "\0live"
+    else:
+        assert task["_baked"][key] == "later fixture"
+
+
+@pytest.mark.parametrize("has_matching_directory", [False, True])
+def test_skipped_role_root_keeps_routes_only_when_a_fixed_head_can_enter_them(
+        tmp_path, monkeypatch, has_matching_directory):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    bare, templates = tmp_path / "bare", tmp_path / "templates"
+    _write(bare, {"prod-app.j2": "first", "unrelated/nested/note.txt": "unrelated"})
+    _write(templates, {"prod-app.j2": "later"})
+    if has_matching_directory:
+        (bare / "prod-entry").mkdir()
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(bare), False), (str(templates), True)])
+    task = {"action": "template"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
+                                    "prod-{{ name }}.j2")
+    _, directories, _, _, files, _, _ = task["_baked_tree_traversal"][0]
+    assert files == {"prod-app.j2": None}
+    assert ("unrelated/nested" in directories) is has_matching_directory
+    if has_matching_directory:
+        raw = "prod-entry/../unrelated/nested/../../prod-app.j2"
+        assert Runtime._baked_source_key(task, raw) == "\0live"
+
+
 @pytest.mark.parametrize("case", ["skipped_directory", "skipped_shared_directory", "bare_regular",
                                   "walked_regular", "raw_mode"])
 def test_compiled_template_separates_raw_and_normalized_search_candidates(tmp_path, case):
@@ -565,15 +842,31 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
 
     source = tmp_path / "templates/app.j2"
     _write(tmp_path, {"templates/app.j2": "regular input\n"})
+    source_info = source.stat()
+    original_open = os.open
     original_fstat = os.fstat
+    original_fdopen = os.fdopen
+    source_opens = []
+
+    def checked_open(path, flags, *args, **kwargs):
+        fd = original_open(path, flags, *args, **kwargs)
+        if os.path.samestat(original_fstat(fd), source_info):
+            source_opens.append(flags)
+        return fd
 
     def nonregular_descriptor(fd):
         info = original_fstat(fd)
-        if info.st_ino == source.stat().st_ino and info.st_dev == source.stat().st_dev:
+        if os.path.samestat(info, source_info):
             return SimpleNamespace(st_mode=stat.S_IFIFO)
         return info
 
+    def checked_reader(fd, *args, **kwargs):
+        assert not os.path.samestat(original_fstat(fd), source_info), "nonregular descriptor reached fdopen"
+        return original_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
     monkeypatch.setattr(os, "fstat", nonregular_descriptor)
+    monkeypatch.setattr(os, "fdopen", checked_reader)
     node = {"action": "template"}
     if dynamic_tree:
         assert loader._bake_absolute_tree(node, str(source.parent / "{{ selection }}.j2"), str(tmp_path), True)
@@ -582,6 +875,7 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
         task = SimpleNamespace(_loader=SimpleNamespace(path_dwim_relative_stack=lambda *args: str(source)),
                                get_search_path=lambda: [str(tmp_path)])
         loader._bake_sources(node, task, str(tmp_path))
+    assert len(source_opens) == 1 and source_opens[0] & os.O_NONBLOCK
     assert "not a regular file" in node["_baked"][str(source)]["__ansiroll_source_error__"]
     assert "_baked_meta" not in node
 
@@ -1024,6 +1318,176 @@ def test_compile_dynamic_role_source_retains_selectable_traversal_duplicates(tmp
         key = Runtime._baked_source_key(node, route)
         assert node["_baked"][key] == "later\n"
     assert duplicate.exists() is not disappears
+
+
+@pytest.mark.parametrize("skipped_middle", [False, True])
+def test_compile_dynamic_role_source_does_not_mark_shadowed_archive_live(tmp_path, monkeypatch, skipped_middle):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    _write(tmp_path, {"earlier/app.zip": "earlier archive", "later/app.zip": "shadowed archive"})
+    for name in ("earlier", "later"):
+        (tmp_path / name / "branch").mkdir()
+    roots = [(str(tmp_path / name), True) for name in ("earlier", "later")]
+    if skipped_middle:
+        _write(tmp_path, {"middle/app.zip": "skipped archive"})
+        roots.insert(1, (str(tmp_path / "middle"), False))
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files",
+                                    "{{ selection }}.zip")
+
+    assert task["_baked"]["app.zip"] == "earlier archive"
+    assert "shadowed archive" not in task["_baked"].values()
+    assert task["_baked_tree_traversal"][-1][4] == {}
+    if skipped_middle:
+        assert task["_baked_tree_traversal"][1][4] == {"app.zip": None}
+    assert not task["_baked_role_live_archive"]
+
+
+def test_compile_dynamic_archive_ignores_lookup_placeholders_outside_a_fixed_head(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    _write(tmp_path, {"files/prod-ready.tar": "selected fixture", "files/scratch.tar": "unrelated fixture"})
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(tmp_path / "files"), True)])
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files",
+                                    "prod-{{ name }}.tar")
+    assert task["_baked"] == {"prod-ready.tar": "selected fixture"}
+    assert task["_baked_tree_traversal"][0][4]["scratch.tar"] is None
+    assert not task["_baked_role_live_archive"]
+
+
+@pytest.mark.parametrize("omitted", [False, True])
+def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypatch, omitted):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    parent = ".scratch/" if omitted else ""
+    _write(tmp_path, {"early/" + parent + "app.zip": "early fixture", "late/app.zip": "later fixture"})
+    (tmp_path / "early" / parent / "branch").mkdir()
+    roots = [(str(tmp_path / "early"), False), (str(tmp_path / "late"), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+    assert Runtime._baked_source_key(task, parent + "branch/../app.zip") == "\0live"
+    assert task["_baked_role_live_archive"]
+
+
+@pytest.mark.parametrize("early_branch", [False, True])
+@pytest.mark.parametrize("layout", ["directory", "link", "empty-link", "outside-link"])
+def test_compile_dynamic_archive_reaches_omitted_endpoint_after_visible_cancellation(
+        tmp_path, monkeypatch, early_branch, layout):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    if layout == "directory":
+        _write(early, {".scratch/app.zip": "early fixture"})
+    else:
+        target = tmp_path / "outside" if layout == "outside-link" else early / "target"
+        target.mkdir(parents=True)
+        early.mkdir(exist_ok=True)
+        (early / ".scratch").symlink_to(target, target_is_directory=True)
+        if layout != "empty-link":
+            _write(target, {"app.zip": "early fixture"})
+    _write(late, {".scratch/app.zip": "later fixture"})
+    (late / "branch").mkdir()
+    if early_branch:
+        (early / "branch").mkdir()
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    monkeypatch.setattr(loader, "_role_source_roots", lambda *args: (str(early), str(late)))
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+
+    key = Runtime._baked_source_key(task, "branch/../.scratch/app.zip")
+    if early_branch and layout != "empty-link":
+        assert key == "\0live"
+    else:
+        assert task["_baked"][key] == "later fixture"
+    assert task["_baked_role_live_archive"] is (layout != "empty-link")
+    assert "early fixture" not in task["_baked"].values()
+
+
+def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    _write(early, {"target/.other.zip": "early fixture"})
+    _write(late, {"app.zip": "later fixture"})
+    (early / ".scratch").symlink_to("target", target_is_directory=True)
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+    assert Runtime._baked_source_key(task, ".scratch/../.scratch/.other.zip") == "\0live"
+    assert task["_baked_role_live_archive"]
+    assert "early fixture" not in task["_baked"].values()
+
+
+def test_compile_dynamic_archive_revalidates_parent_of_omitted_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    _write(early, {"target/app.zip": "early fixture"})
+    _write(late, {"app.zip": "later fixture"})
+    (early / "target/nested").mkdir()
+    (early / ".scratch").symlink_to("target/nested", target_is_directory=True)
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+    assert Runtime._baked_source_key(task, ".scratch/../app.zip") == "\0live"
+    assert task["_baked_role_live_archive"]
+    assert "early fixture" not in task["_baked"].values()
+
+
+@pytest.mark.parametrize("suffix_dir", [None, "unrelated/fixed", "reachable"])
+@pytest.mark.parametrize("omitted", [False, True])
+def test_compile_dynamic_archive_ignores_live_placeholder_without_required_suffix(
+        tmp_path, monkeypatch, suffix_dir, omitted):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    parent = ".scratch/" if omitted else ""
+    _write(early, {parent + "app.zip": "early fixture"})
+    _write(late, {parent + "app.zip": "later fixture"})
+    for root in (early, late):
+        (root / "prefix-branch").mkdir()
+    (late / parent / "fixed").mkdir()
+    if suffix_dir is not None:
+        directory = parent + "fixed" if suffix_dir == "reachable" else suffix_dir
+        (early / directory).mkdir(parents=True)
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files",
+                                    "prefix-{{ name }}/fixed/../app.zip")
+
+    key = Runtime._baked_source_key(task, "prefix-branch/../" + parent + "fixed/../app.zip")
+    if suffix_dir == "reachable":
+        assert key == "\0live"
+        assert task["_baked_role_live_archive"]
+    else:
+        assert task["_baked"][key] == "later fixture"
+        assert not task["_baked_role_live_archive"]
 
 
 def test_compile_dynamic_role_source_retains_earlier_duplicate_after_later_blocker(tmp_path, monkeypatch):
@@ -1832,6 +2296,92 @@ def test_selected_vault_source_honors_decrypt_option(tmp_path, action, decrypt, 
     assert installed.read_bytes() == (payload if decrypt else ciphertext)
     if action == "copy":
         assert S_IMODE(installed.stat().st_mode) == (0o600 if decrypt else 0o644)
+
+
+@pytest.mark.parametrize("source_kind", [
+    "vault-with-seed", "vault-without-seed", "vault-block", "vault-literal-loop",
+    "vault-custom-loop", "vault-loop-block", "vault-numeric-loop-block", "vault-complete-block", "vault-index-loop",
+    "plaintext", "remote", "templated-remote",
+])
+def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path, source_kind):
+    from ansible.parsing.vault import VaultLib, VaultSecret
+    from tests import ansible_playbook_command
+
+    secret = VaultSecret(b"synthetic-test-password")
+    password_file = tmp_path / "vault-password"
+    password_file.write_bytes(secret.bytes)
+    payload = b"runtime archive payload\x00"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("content.txt", payload)
+    data = buffer.getvalue()
+    files = tmp_path / "files"
+    files.mkdir()
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    if source_kind == "vault-with-seed":
+        (files / "seed.zip").write_bytes(data)
+    remote = source_kind in ("remote", "templated-remote")
+    vault_source = source_kind.startswith("vault-")
+    live = files / ("live-0.zip" if source_kind == "vault-index-loop" else "live.zip")
+    if not vault_source:
+        live.write_bytes(data)
+    ciphertext = VaultLib([("default", secret)]).encrypt(data, secret=secret)
+    playbook = tmp_path / "pb.yml"
+    write_archive = """    - copy:
+        content: "{{ ciphertext }}"
+        dest: "{{ playbook_dir }}/files/%s"
+        decrypt: false
+      no_log: true
+""" % live.name
+    selector = ("{% if source_name == 'live' %}live{% else %}seed{% endif %}" if source_kind == "vault-block"
+                else "{{ source_name }}")
+    source = "{{ playbook_dir }}/files/" + selector + ".zip"
+    loop = ""
+    if source_kind in ("vault-literal-loop", "vault-custom-loop"):
+        source = "{{ archive_path }}" if source_kind == "vault-custom-loop" else "{{ item }}"
+        loop = "\n      loop: " + json.dumps([str(live)])
+        if source_kind == "vault-custom-loop":
+            loop += "\n      loop_control: {loop_var: archive_path}"
+    elif source_kind == "vault-loop-block":
+        source = "{{ playbook_dir }}/files/{% if item == 'live' %}{{ item }}{% else %}seed{% endif %}.zip"
+        loop = "\n      loop: [live]"
+    elif source_kind == "vault-numeric-loop-block":
+        source = "{% if item == 7 %}files/live.zip{% else %}files/seed.zip{% endif %}"
+        loop = "\n      loop: [7]"
+    elif source_kind == "vault-complete-block":
+        source = "{% if source_name == 'live' %}files/live.zip{% else %}files/seed.zip{% endif %}"
+    elif source_kind == "vault-index-loop":
+        source = "files/live-{{ archive_index }}.zip"
+        loop = "\n      loop: [selected]\n      loop_control: {index_var: archive_index}"
+    remote_option = '"{{ use_remote }}"' if source_kind == "templated-remote" else str(remote).lower()
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+%s    - set_fact: {source_name: live, use_remote: %s}
+    - unarchive:
+        src: "%s"
+        dest: "{{ playbook_dir }}/extracted"
+        remote_src: %s%s
+""" % (write_archive if vault_source else "", str(remote).lower(), source, remote_option, loop))
+    cmd = ansible_playbook_command() + [
+        "-i", "localhost,", "-c", "local", "--vault-password-file", str(password_file),
+        "-e", json.dumps({"ciphertext": ciphertext.decode("ascii"), "ansible_python_interpreter": sys.executable}),
+        str(playbook),
+    ]
+    installed = destination / "content.txt"
+    env = {**_env(), "ANSIBLE_COLLECTIONS_PATH": os.path.join(ROOT, "collections")}
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        if vault_source and live.exists():
+            live.unlink()
+        run = subprocess.run(cmd, cwd=tmp_path, env={**env, "ANSIBLE_STRATEGY": strategy,
+                             "ANSIROLL_NATIVE_ONLY": "0" if vault_source else "1"},
+                             capture_output=True, text=True, timeout=90)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert installed.read_bytes() == payload
+        if vault_source:
+            assert live.read_bytes() == ciphertext
+        installed.unlink()
 
 
 def test_vault_strategy_keeps_literal_source_controller_side(tmp_path):
@@ -3107,6 +3657,71 @@ def test_role_source_controller_fetch_distinguishes_rejections_from_misses():
     assert calls == [("fresh.j2", "role-task"), ("branch/../fresh.j2", "role-task")]
 
 
+def test_direct_role_directory_source_can_be_revalidated(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    earlier, later = tmp_path / "earlier", tmp_path / "later"
+    _write(later, {"app.j2": "later"})
+    (earlier / "app.j2").mkdir(parents=True)
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(later), True)])
+    task = SimpleNamespace(_role=object(), _loader=object())
+    monkeypatch.setattr(loader, "_find_role_source_path",
+                        lambda task, subdir, relative: str(earlier / relative))
+    node = {"action": "template", "runtime_id": "role-task"}
+    assert loader._bake_search_tree(node, task, str(tmp_path), "templates", "{{ name }}.j2")
+    assert Runtime._baked_source_key(node, "app.j2") == "\0live"
+
+
+def test_unarchive_fetches_live_role_source_with_task_scope():
+    from ansiroll.runtime import Runtime
+
+    calls = []
+    payload = b"archive fixture\x00\xff"
+
+    def controller_source(src, task_id):
+        calls.append((src, task_id))
+        return {"data": payload}
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.controller_source_fn = controller_source
+    runtime.native_only = False
+    task = {
+        "action": "unarchive",
+        "runtime_id": "role-task",
+        "_baked_tree": "files",
+        "_baked_direct_sources": {"app.tar": "\0live", "excluded.tar": None},
+    }
+    assert runtime._baked_module_source(task, {"src": "app.tar"}) == payload
+    assert runtime._baked_module_source(task, {"src": "app.tar", "remote_src": True}) is None
+    with pytest.raises(RuntimeError, match="was not baked"):
+        runtime._baked_module_source(task, {"src": "excluded.tar"})
+    assert calls == [("app.tar", "role-task")]
+
+
+@pytest.mark.parametrize("role_lookup", [False, True])
+def test_unarchive_native_only_rejects_controller_archive_reads(role_lookup):
+    from ansiroll.runtime import Runtime
+
+    def controller_source(*args, **kwargs):
+        pytest.fail("native-only mode must reject the read before contacting the controller")
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.controller_source_fn = controller_source
+    runtime.native_only = True
+    task = {"action": "unarchive", "_baked_tree": "files", "runtime_id": "archive-task",
+            "_baked": {"baked.tar": b"baked fixture"}, "_live_archive_source": True}
+    if role_lookup:
+        task["_baked_direct_sources"] = {"live.tar": "\0live"}
+
+    with pytest.raises(RuntimeError, match="native-only mode rejected live controller archive"):
+        runtime._baked_module_source(task, {"src": "live.tar"})
+    assert runtime._baked_module_source(task, {"src": "live.tar", "remote_src": True}) is None
+    assert runtime._baked_module_source(task, {"src": "baked.tar"}) == b"baked fixture"
+
+
 def test_dynamic_role_template_preserves_dot_prefixed_tilde(tmp_path):
     _write(tmp_path, {"pb.yml": """
 - hosts: localhost
@@ -3306,6 +3921,7 @@ def test_dynamic_role_template_keeps_literal_pattern_boundaries(tmp_path, monkey
     direct = template["_baked_direct_sources"]
     assert "sites/" + matched in direct
     assert "sites/" + excluded not in direct
+    assert "excluded\n" not in template["_baked"].values()
     assert len(reads) == 1
 
 
@@ -3361,6 +3977,71 @@ def test_dynamic_role_template_bounds_expansion_of_assigned_path_parts():
     path = "sites/{{ prefix }}-{{ name }}.j2"
     assert _linked_role_source_patterns(setup + doubling * 4 + path) is not None
     assert _linked_role_source_patterns(setup + doubling * 14 + path) is None
+
+
+def test_complete_statement_source_patterns_keep_existing_role_restriction():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "{% if selected %}files/selected.zip{% else %}files/alternate.zip{% endif %}"
+    assert _linked_role_source_patterns(src) is None
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True)
+    assert [prefix for prefix, _ in patterns] == ["files/selected.zip", "files/alternate.zip"]
+
+
+def test_literal_loop_archive_patterns_require_exact_output():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns("files/{{ archive_name | lower }}.zip", allow_absolute=True,
+                                        literal_loop=("archive_name", ["selected"])) is None
+    assert _linked_role_source_patterns("{{ item }}", allow_absolute=True,
+                                        literal_loop=("archive_name", ["files/selected.zip"])) is None
+
+
+def test_literal_loop_archive_patterns_follow_known_conditions():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = "files/{% if archive_name == 'first' %}{{ archive_name }}-a{% else %}{{ archive_name }}-b{% endif %}.zip"
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("archive_name", ["first", "second"]))
+    assert [prefix for prefix, _ in patterns] == ["files/first-a.zip", "files/second-b.zip"]
+
+
+def test_literal_numeric_loop_archive_patterns_keep_scalar_types():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    src = ("{% set archive_id = item %}files/"
+           "{% if archive_id == 7 %}number{% else %}text{% endif %}-{{ archive_id }}.zip")
+    _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("item", [7, "7"]))
+    assert [pattern for _, pattern in patterns] == ["files/number-7.zip", "files/text-7.zip"]
+
+
+def test_live_archive_wildcard_retains_literal_path_spelling():
+    from ansiroll.loader import _linked_role_source_matches, _linked_role_source_patterns
+
+    _, ((_, pattern),) = _linked_role_source_patterns("./archives//{{ name }}.zip", allow_absolute=True)
+    assert _linked_role_source_matches(pattern, "./archives//fixture.zip")
+    assert not _linked_role_source_matches(pattern, "archives/fixture.zip")
+
+
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ name | basename }}",
+    "archives/{{ name | lower }}.zip",
+    "archives/{{ paths.current }}.zip",
+    "{% set path = name | lower %}archives/{{ path }}.zip",
+])
+def test_live_archive_rejects_output_without_known_shape(source):
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns(source, allow_absolute=True) is None
+
+
+def test_literal_archive_loop_preserves_original_indices():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    source = "archives/{% if archive_index == 0 %}first{% else %}next{% endif %}-{{ archive_index }}.zip"
+    _, patterns = _linked_role_source_patterns(
+        source, allow_absolute=True, literal_loop=("item", [{"label": "first"}, "second"]), index_var="archive_index")
+    assert [pattern for _, pattern in patterns] == ["archives/first-0.zip", "archives/next-1.zip"]
 
 
 @pytest.mark.parametrize(("literal_directory", "prefix"), [("", "alias/"), ("alias", "/")])

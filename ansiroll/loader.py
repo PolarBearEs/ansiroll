@@ -814,8 +814,18 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     ordered_vars_files = [] if gather_facts is None and (replay_order or early_setup or include_replay) else None
     order_deferred = {}
     hash_scope = {} if ordered_vars_files is not None and C.DEFAULT_HASH_BEHAVIOUR == "merge" else None
+    controller_vars_files = gather_facts is not None and _has_templated_vars_files(play)
+    tag_vars = all_vars
+    if controller_vars_files:
+        # A hostless compile can select a different file than any given host.
+        # Compile the common task graph without those file contents.
+        scope = play.copy()
+        scope.vars_files = []
+        all_vars = scope.get_variable_manager().get_vars(play=scope)
+    else:
+        scope = play
     play_vars = _resolved_play_vars(
-        play, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
+        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
     deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
@@ -840,8 +850,9 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         for host_vars in getattr(manager, cache_name, {}).values():
             known_writes.update(host_vars)
     includes = _IncludeVariables(play_vars, all_vars, known_writes, controller_execution=gather_facts is not None)
-    includes.incomplete = any(index not in order_deferred or entry.get("unmodeled")
-                              for index, entry in enumerate(deferred))
+    includes.tag_vars = tag_vars
+    includes.incomplete = controller_vars_files or any(
+        index not in order_deferred or entry.get("unmodeled") for index, entry in enumerate(deferred))
     includes.unresolved_vars_file = include_replay and any(
         not selected and not checked for selected, checked, _ in order_deferred.values())
     includes.vars_file_writes = ordered_writes if ordered_writes is not None else {
@@ -903,13 +914,15 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         "become_user": getattr(play, "become_user", None),
         "force_handlers": bool(getattr(play, "force_handlers", False)),
         "ignore_errors": getattr(play, "ignore_errors", None),
-        "vars": _tag_untrusted(play_vars),
+        "vars": {} if controller_vars_files else _tag_untrusted(play_vars),
         "playbook_dir": basedir,
         "tasks": tasks,
         "handlers": handlers,
     }
     if deferred:
         result["deferred_vars_files"] = deferred
+    if controller_vars_files:
+        result["controller_vars_files"] = True
     if gather:
         setup_options = {
             name: value
@@ -960,6 +973,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     config_names = _controller_config_names(lookup_sources)
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
+    if core_version < (2, 19):
+        config_names.add("STRING_TYPE_FILTERS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
@@ -1605,8 +1620,8 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False):
-    """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
+def _tag_untrusted(value, template_syntax_only=False, preserve_vault=False, *, tag_values=True, native_text_type=None):
+    """Mark untrusted values and preserve authored template keys in mappings."""
     from .runtime import _FactKeyTemplate
 
     try:
@@ -1618,12 +1633,44 @@ def _tag_untrusted(value, template_syntax_only=False):
         def untrusted(v):
             return not TrustedAsTemplate.is_tagged_on(v)
 
+    encrypted = unavailable = ()
+    legacy_vault = False
+    if preserve_vault:
+        try:
+            from ansible._internal._templating._jinja_common import VaultExceptionMarker
+            from ansible.parsing.vault import EncryptedString
+        except ImportError:
+            from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode
+
+            encrypted = (AnsibleVaultEncryptedUnicode,)
+            legacy_vault = True
+        else:
+            encrypted = (EncryptedString,)
+            unavailable = (VaultExceptionMarker,)
+
     def walk(v):
-        if isinstance(v, str) and untrusted(v):
-            if not template_syntax_only or "{{" in v or "{%" in v:
+        if native_text_type is not None and isinstance(v, native_text_type):
+            return v
+        if isinstance(v, unavailable):
+            return {"__ansiroll_vault__": None}
+        if isinstance(v, encrypted):
+            if legacy_vault and v.vault is None:
+                return {"__ansiroll_vault__": None}
+            try:
+                plaintext = str(v)
+            except Exception:
+                # Only an error marker needs to cross to the execution host.
+                return {"__ansiroll_vault__": None}
+            if legacy_vault and tag_values and untrusted(v):
+                if not template_syntax_only or any(token in plaintext for token in ("{{", "{%", "{#")):
+                    return {"__ansiroll_unsafe__": plaintext}
+            return walk(plaintext)
+        if tag_values and isinstance(v, str) and untrusted(v):
+            if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
             return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+                    and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
@@ -1760,7 +1807,7 @@ def _convert_handlers(blocks, actions, basedir, includes):
                 seen.add(node.get("uuid"))
                 node["handler_block"] = block_index
                 if node.get("type") == "include":
-                    node.update(_handler_match(handler))
+                    node.update(_handler_match(handler, controller_execution=includes.controller_execution))
                 handlers.append(node)
     return handlers
 
@@ -1802,7 +1849,7 @@ def _convert_node(node, actions, basedir,
         return block_node
 
     if isinstance(node, Task):
-        if not _matches_tags(node, only_tags, skip_tags, includes.all_vars):
+        if not _matches_tags(node, only_tags, skip_tags, includes.tag_vars):
             return None
         if node.action in ("include_tasks", "ansible.builtin.include_tasks"):
             inc = _convert_include_tasks(node, actions, basedir, only_tags,
@@ -1814,7 +1861,8 @@ def _convert_node(node, actions, basedir,
                                         skip_tags, includes)
             if inc is not None:
                 return inc
-        return _convert_task(node, actions, basedir, controller_execution=includes.controller_execution)
+        return _convert_task(node, actions, basedir, controller_execution=includes.controller_execution,
+                             source_walk_cache=includes.source_walk_cache)
     return None
 
 
@@ -1836,8 +1884,16 @@ def _is_templated(value):
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _has_templated_vars_files(play):
+    return any(_is_templated(filename)
+               for entry in _as_list(getattr(play, "vars_files", None))
+               for filename in _as_list(entry))
+
+
 def _loop_binding_names(loop_var, index_var, extended):
     names = {loop_var or "item", "ansible_loop_var"}
+    if isinstance(index_var, dict):
+        index_var = index_var.get("__ansiroll_unsafe__")
     if index_var:
         names.update((index_var, "ansible_index_var"))
     if extended:
@@ -1892,12 +1948,19 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True,
+                     defer_unknown_lookups=False):
     """Follow Jinja variable references through known values."""
-    from jinja2 import Environment, TemplateSyntaxError, nodes
+    from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
-    env = Environment()
+    env = Environment(optimized=False)
+    env.globals.clear()
+    env.filters.clear()
+    env.tests.clear()
     seen = set()
+
+    def placeholder(*args, **kwargs):
+        return None
 
     def walk(value):
         if isinstance(value, dict):
@@ -1912,13 +1975,31 @@ def _depends_on_vars(value, variables, matches):
             parsed = env.parse(value)
         except TemplateSyntaxError:
             return False
-        for call in parsed.find_all(nodes.Call):
+        if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:
+            return True
+        # Jinja uses its compiler to discover external names. Let it analyze
+        # custom filters and tests without running any template code.
+        for node in parsed.find_all(nodes.Filter):
+            env.filters[node.name] = placeholder
+        for node in parsed.find_all(nodes.Test):
+            env.tests[node.name] = placeholder
+        try:
+            names = meta.find_undeclared_variables(parsed)
+        except TemplateSyntaxError:
+            return True
+        calls = tuple(parsed.find_all(nodes.Call))
+        for call in calls:
             if (not isinstance(call.node, nodes.Name)
+                    or call.node.name not in names
                     or call.node.name not in ("lookup", "query", "q")):
                 continue
             if not call.args or not isinstance(call.args[0], nodes.Const):
                 return True
             if call.args[0].value not in ("vars", "ansible.builtin.vars", "ansible.legacy.vars"):
+                # Plugins can inspect their entire variable context. An
+                # opaque lookup cannot prove a controller include is stable.
+                if defer_unknown_lookups:
+                    return True
                 continue
             if call.dyn_args is not None:
                 return True
@@ -1927,8 +2008,14 @@ def _depends_on_vars(value, variables, matches):
                     return True
                 if depends_on_name(arg.value):
                     return True
-        return any(depends_on_name(node.name) for node in parsed.find_all(nodes.Name)
-                   if node.ctx == "load")
+        globals_called = (names - variables.keys()).intersection(callable_globals)
+        if globals_called:
+            # The compiler may validate a bounded result of a direct call.
+            # Reading the same global independently remains a dependency.
+            callees = {id(call.node) for call in calls if isinstance(call.node, nodes.Name)}
+            globals_called.difference_update(node.name for node in parsed.find_all(nodes.Name)
+                                             if node.ctx == "load" and id(node) not in callees)
+        return any(depends_on_name(name) for name in names - globals_called)
 
     def depends_on_name(name):
         if name in seen:
@@ -1944,8 +2031,10 @@ class _IncludeVariables:
         self.play_vars = play_vars
         self.compile_selected_vars = play_vars
         self.all_vars = all_vars
+        self.tag_vars = all_vars
         self.runtime_writes = runtime_writes
         self.controller_execution = controller_execution
+        self.source_walk_cache = {}
         self.variant_writes = set()
         self.resolved_template = False
         # Replay of a known vars file can only redefine keys found in its candidates.
@@ -1991,6 +2080,10 @@ class _AppliedExecutionFlag(str):
     """An inherited flag whose value is resolved by the include invocation."""
 
 
+def _is_execution_flag_template(value, keyword):
+    return _is_templated(value) or (keyword == "check_mode" and isinstance(value, str) and "{#" in value)
+
+
 def _include_apply_flags(task, keywords, *, role=False):
     # Looped include_tasks keeps the original apply mapping; include_role
     # finalizes it separately for each item before expanding the role.
@@ -1999,14 +2092,16 @@ def _include_apply_flags(task, keywords, *, role=False):
     applied = (task.args or {}).get("apply")
     if not isinstance(applied, dict):
         return {}
-    flags = {key: _tag_untrusted(applied[key]) for key in keywords if _is_templated(applied.get(key))}
+    flags = {key: _tag_untrusted(applied[key]) for key in keywords
+             if _is_execution_flag_template(applied.get(key), key)}
     if not flags:
         return {}
     fallbacks = {}
     for key in flags:
         inherited = task._get_parent_attribute(key, omit=True)
         fallback = _execution_omit_fallback(inherited, keyword=key)
-        if key == "check_mode" and _is_templated(inherited) and not isinstance(inherited, _AppliedExecutionFlag):
+        if (key == "check_mode" and _is_execution_flag_template(inherited, key)
+                and not isinstance(inherited, _AppliedExecutionFlag)):
             fallback = {"__ansiroll_raw_apply_check_mode__": fallback}
         fallbacks[key] = fallback
     return {"apply_flags": flags, "apply_omit_fallback": fallbacks}
@@ -2201,6 +2296,7 @@ def _include_variant_branch(includes, base_scope, candidates):
     branch = _IncludeVariables(
         _native_include_values(base_scope), includes.all_vars, includes.runtime_writes | includes.variant_writes,
         controller_execution=includes.controller_execution)
+    branch.source_walk_cache = includes.source_walk_cache
     branch.vars_file_scopes = candidates
     branch.vars_file_writes = {
         key for scope in candidates for key in scope.keys() | base_scope.keys()
@@ -2256,7 +2352,10 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
             return _expand_include_variants(
                 task, sources, variants, inputs, actions, basedir, only_tags, skip_tags, includes)
     path = _include_tasks_path(task, fname, includes)
-    return _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_tags, skip_tags, includes)
+    expanded = _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_tags, skip_tags, includes)
+    if expanded is None and includes.controller_execution and _has_templated_vars_files(_play_of(task)):
+        return _expand_include_variants(task, (raw_fname,), {}, None, actions, basedir, only_tags, skip_tags, includes)
+    return expanded
 
 
 def _expand_include_variants(task, sources, variants, inputs, actions, basedir, only_tags, skip_tags, includes):
@@ -2273,6 +2372,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
         default = _IncludeVariables(
             includes.compile_selected_vars, includes.all_vars, includes.runtime_writes | includes.variant_writes,
             controller_execution=includes.controller_execution)
+        default.source_walk_cache = includes.source_walk_cache
         default_key = _include_variant_key(task, sources, default)
         if default_key is not None and (default_key not in variants or
                                         _include_variant_key(task, sources, default, portable=True) != default_key):
@@ -2470,7 +2570,9 @@ def _include_import_scope(task, includes):
     from ansible import constants as C
     from ansible.playbook.task_include import TaskInclude
 
-    native_scope = includes.vars_file_scopes is None and includes.compile_selected_vars is not None
+    controller_scope = includes.controller_execution and _has_templated_vars_files(_play_of(task))
+    native_scope = (not controller_scope and includes.vars_file_scopes is None
+                    and includes.compile_selected_vars is not None)
     if native_scope and not includes.build_only_selector_names:
         yield
         return
@@ -2481,16 +2583,14 @@ def _include_import_scope(task, includes):
 
     def scoped_get_vars(*args, **kwargs):
         current = kwargs.get("task")
-        if current is None:
-            return get_vars(*args, **kwargs)
         play = kwargs.get("play")
-        if play is not None and not native_scope:
+        if play is not None and not native_scope and (current is not None or controller_scope):
             candidate_play = play.copy()
             candidate_play.vars = includes.play_vars
             candidate_play.vars_files = []
             kwargs["play"] = candidate_play
         variables = get_vars(*args, **kwargs)
-        if current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
+        if current is not None and current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
             # The native parser templates the operand and its ancestry before
             # opening a file. Validate both before it can run controller lookups.
             sources = [current.args]
@@ -2504,6 +2604,8 @@ def _include_import_scope(task, includes):
             from .runtime import _selector_template_sources
 
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
+            if controller_scope and any(not _is_literal_include_template(source) for source in templates):
+                raise ValueError("templated imports with dynamic vars files require core linear")
             selector_reads = set()
             for source in templates:
                 reads, unknown_lookup = set(), set()
@@ -2951,6 +3053,7 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     # Higher mappings can inherit keys from vars_files when hashes are merged.
     higher_names = set().union(*higher_layers)
     incomplete_scope = includes.incomplete or includes.unresolved_vars_file
+    controller_vars_files = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     replayed_names = higher_names if incomplete_scope else higher_names & includes.vars_file_writes
     vars_file_inputs = dict.fromkeys(replayed_names, frozenset())
     for layer in higher_layers:
@@ -3001,8 +3104,11 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     def is_runtime(name):
         if name in loop_names or variables.get(name) is _UNRESOLVED_INCLUDE_VALUE:
             return True
+        if ((name == "vars" and includes.controller_execution and incomplete_scope)
+                or (name in ("vars", "hostvars") and controller_vars_files)):
+            return True
         if ((incomplete_scope or name in includes.vars_file_writes)
-                and name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)
+                and (controller_vars_files or (name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)))
                 and vars_file_can_change(name)):
             return True
         if not (_can_write_var(includes.runtime_writes, name) or _can_write_var(includes.variant_writes, name)):
@@ -3013,7 +3119,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
             DEFAULT_HASH_BEHAVIOUR == "merge" and isinstance(extra_vars[name], dict)
         )
 
-    if _depends_on_vars(value, variables, is_runtime):
+    if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
+                        defer_unknown_lookups=controller_vars_files):
         return _UNRESOLVED_INCLUDE_VALUE
     if runtime_portable or includes.compile_selected_vars is None or portable:
         from .runtime import _selector_template_sources
@@ -3223,7 +3330,7 @@ def _matches_tags(task, only_tags=None, skip_tags=None, all_vars=None):
         return True
 
 
-def _convert_task(task, actions, basedir, *, controller_execution=False):
+def _convert_task(task, actions, basedir, *, controller_execution=False, source_walk_cache=None):
     action = task.action
 
     if action in ("meta", "ansible.builtin.meta"):
@@ -3261,9 +3368,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         "when": _conditions(task.when),
         "loop": _loop_of(task, basedir),
         "loop_var": _loop_var(task),
-        "index_var": _index_var(task),
+        "index_var": _tag_untrusted(_index_var(task, preserve_empty=True)),
         **_loop_control(task),
-        "loop_label": _loop_label(task),
+        "loop_label": _tag_untrusted(_loop_label(task)),
         "register": _register_of(task),
         "changed_when": _conditions(task.changed_when) or None,
         "failed_when": _conditions(task.failed_when) or None,
@@ -3298,7 +3405,7 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         "special": _special_of(action),
     }
     if _is_handler(task):
-        node.update(_handler_match(task))
+        node.update(_handler_match(task, controller_execution=controller_execution))
     if unarchive:
         node["_builtin_unarchive"] = builtin_unarchive
     if node["async_val"] or action in ("async_status", "ansible.builtin.async_status",
@@ -3349,17 +3456,18 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
                 node["fallback"] = True
                 node["fallback_reason"] = "templated file source arguments require controller selection"
         _bake_sources(node, task, basedir, controller_execution=controller_execution,
-                      unknown_defaults=unknown_defaults or bool(argument_layers))
+                      unknown_defaults=unknown_defaults or bool(argument_layers), source_walk_cache=source_walk_cache)
         decrypt = node["args"].get("decrypt", True)
         # With Vault secrets available, a live dynamic source may need decryption.
         # Let Core select the source on the controller in that case.
-        live_copy = (controller_execution and source_action == "copy" and task._loader._vault.secrets
-                     and (node.get("_baked_tree") or node.get("_baked_absolute_tree")))
+        live_copy = source_action == "copy" and (node.get("_baked_tree") or node.get("_baked_absolute_tree"))
+        live_archive = node.pop("_baked_role_live_archive", False)
+        live_source = controller_execution and (live_copy or live_archive) and task._loader._vault.secrets
         if (source_action in ("copy", "unarchive") and not node.get("_vault_plaintext")
                 and (unknown_defaults or argument_layers or _contains_dynamic_value(decrypt)
                      or (_source_flag(decrypt) if source_action == "copy" else bool(decrypt)))
-                and (live_copy or any(isinstance(value, str) and value.startswith("$ANSIBLE_VAULT;")
-                                      for value in (node.get("_baked") or {}).values()))):
+                and (live_source or any(isinstance(value, str) and value.startswith("$ANSIBLE_VAULT;")
+                                        for value in (node.get("_baked") or {}).values()))):
             node["_deferred_vault_source"] = True
             node["_vault_source_inputs"] = [
                 key for key in ("src", "remote_src", "copy", "decrypt", "content")
@@ -3420,7 +3528,7 @@ def _role_names(task):
     return names
 
 
-def _handler_match(task):
+def _handler_match(task, *, controller_execution=False):
     """Names and ``listen`` topics a notification can match a handler by.
 
     Mirrors StrategyBase.search_handlers_by_notification: a handler matches
@@ -3439,9 +3547,17 @@ def _handler_match(task):
         if isinstance(_tag_untrusted(task.name, template_syntax_only=True), dict):
             match["handler_name_trusted"] = False
             return match
+        play = _play_of(task)
+        if controller_execution and _has_templated_vars_files(play):
+            if _is_literal_include_template(names[0]):
+                return match
+            # Core resolves handler names in a hostless scope. That scope can
+            # select a vars file whose values must stay on the controller.
+            match["controller_handler_name"] = True
+            return match
         # StrategyBase resolves handler names with play/task vars and no host.
         variables = task.get_variable_manager().get_vars(
-            play=_play_of(task), task=task, include_hostvars=False)
+            play=play, task=task, include_hostvars=False)
         variables.pop("vars", None)  # rebuilt after applying invocation vars
         variables.pop("omit", None)  # use the stable runtime omit token
         match["handler_name_vars"] = _tag_untrusted(variables)
@@ -3641,7 +3757,7 @@ def _apply_file_source_defaults(task, action, node):
             entries.append(defaults[resolved])
     source_keys = {"decrypt", "remote_src", "src"}
     if action == "unarchive":
-        source_keys.add("copy")
+        source_keys.update(("copy", "creates"))
     else:
         source_keys.update(("content", "mode"))
     missing = source_keys - args.keys()
@@ -3655,7 +3771,8 @@ def _apply_file_source_defaults(task, action, node):
     return False
 
 
-def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_defaults=False):
+def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_defaults=False,
+                  source_walk_cache=None):
     """Bake controller-side src file(s) for template/copy/unarchive.
 
     Stores node['_baked'] = {rendered_src: text}. Resolves src using Ansible's
@@ -3701,23 +3818,52 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         and not _contains_dynamic_value(decrypt) and args.get("content") is None
         and (_source_flag(decrypt) if name == "copy" else bool(decrypt))
     )
+    loop = node.get("loop")
+    item_sources = ([_ITEM_RE.sub(lambda _match: str(item), src) for item in loop]
+                    if _JINJA_RE.search(src) and isinstance(loop, list) and _only_item(src) else None)
+    live_archive = (controller_execution and name == "unarchive" and _contains_dynamic_value(src)
+                    and "\0" not in src and task._loader._vault.secrets
+                    and (unknown_defaults or _contains_dynamic_value(decrypt) or bool(decrypt)))
+    archive_patterns = []
+    if live_archive:
+        loop_var = node.get("loop_var", "item")
+        index_var = node.get("index_var") if loop is not None else None
+        if isinstance(index_var, dict):
+            index_var = index_var.get("__ansiroll_unsafe__", index_var)
+        if index_var == "":
+            index_var = None
+        loop_names = (loop_var,) if index_var is None else (loop_var, index_var)
+        # Unknown binding names could shadow variables in the source.
+        if loop is None or all(isinstance(name, str) and name.isidentifier()
+                               and name not in ("ansible_loop", "ansible_loop_var", "ansible_index_var")
+                               for name in loop_names):
+            literal_loop = (loop_var, loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
+            parsed = _linked_role_source_patterns(
+                src, allow_absolute=True, literal_loop=literal_loop, index_var=index_var)
+            archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
+    live_archive = bool(archive_patterns)
+    if live_archive:
+        # A prior task can create an archive after baking has finished.
+        node["_live_archive_source"] = True
+        node["_live_archive_source_patterns"] = archive_patterns
+        if not _JINJA_RE.search(src) or (item_sources is not None and "{%" in src):
+            return  # A Jinja statement must select the complete path at runtime.
+
     candidates = []
     if _JINJA_RE.search(src):
-        loop = node.get("loop")
-        if isinstance(loop, list) and _only_item(src):
-            for it in loop:
-                candidates.append(_ITEM_RE.sub(str(it), src))
+        if item_sources is not None:
+            candidates = item_sources
         elif _bake_absolute_tree(node, src, basedir, with_meta, newline=newline):
             return
         # Baked search trees are keyed relative to a search dir, so they can never match a src that renders to an
         # absolute path, which a leading Jinja dir (e.g. "{{ some_dir }}/x") may well do.
         elif (not (os.path.isabs(src) or _USES_PLAYBOOK_DIR_RE.search(src) or _starts_with_jinja_dir(src))
-              and _bake_search_tree(node, task, basedir, subdir, src)):
+              and _bake_search_tree(node, task, basedir, subdir, src, source_walk_cache=source_walk_cache)):
             # src is dynamic (e.g. "services/{{ item.name }}.service.j2") and the loop is a runtime var; bake every
             # file it could resolve to.
             return
-        elif remote is None:
-            return  # remote_src decided at runtime; src may be a target path
+        elif remote is None or live_archive:
+            return  # The source location will be resolved when the task runs.
         else:
             node["fallback"] = True
             node["fallback_reason"] = "dynamic baked src not resolvable at compile time: %s" % src
@@ -3730,10 +3876,13 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     for rel in candidates:
         path = _find_needle(task, subdir, rel)
         if path is None:
-            if remote is None:
-                continue  # may be a target path if remote_src renders true
+            if remote is None or live_archive:
+                continue  # The path may be on the target or created later on the controller.
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
+            if controller_execution and name == "unarchive" and not _is_templated(src):
+                # Core checks the target's creates guard before finding the archive.
+                node["_missing_literal_unarchive_source"] = True
             return
         source_is_plaintext = True
         try:
@@ -3836,12 +3985,18 @@ def _source_flag(value):
 def _find_needle(task, subdir, rel):
     """ActionBase._find_needle: the controller-side file a copy/template src
     names, or None when it is missing or not a regular file."""
+    path = _find_role_source_path(task, subdir, rel)
+    return path if path and os.path.isfile(path) else None
+
+
+def _find_role_source_path(task, subdir, rel):
+    """Keep Ansible's first lookup result even when it is currently nonregular."""
     try:
         path = task._loader.path_dwim_relative_stack(
             task.get_search_path(), subdir, rel)
     except Exception:
         return None
-    return path if os.path.isfile(path) else None
+    return path
 
 
 class _RoleSourceLeaseError(ValueError):
@@ -4038,31 +4193,99 @@ def _role_source_mode(path):
         return None
 
 
-def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walked):
+def _visible_role_directory(path, cache, *, include_hidden_files=False):
+    key = ("linked-directory", path, include_hidden_files)
+    if key in cache:
+        return cache[key]
+    directories, links, files, hidden_dirs = [], set(), [], {}
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    is_directory = False
+                if entry.name.startswith("."):
+                    if is_directory:
+                        hidden_dirs[entry.name] = entry.is_symlink()
+                    elif include_hidden_files:
+                        files.append(entry.name)
+                    continue
+                if is_directory:
+                    directories.append(entry.name)
+                    if entry.is_symlink():
+                        links.add(entry.name)
+                else:
+                    files.append(entry.name)
+    except OSError:
+        return None
+    result = sorted(directories), links, files, hidden_dirs
+    cache[key] = result
+    return result
+
+
+def _role_linked_traversal_walk(base, directories, aliases, visible_roots, walked, cache, *, omitted_dirs=None):
     """Add physical directories reached by visible links under declared roots."""
     real_base = os.path.realpath(base)
+    boundaries = set()
 
     def targets(entries):
-        return {target for path, target in entries.items()
-                if any(_visible_below(os.path.join(real_base, path), root) for root in visible_roots)}
+        for path, target in entries.items():
+            if not any(_visible_below(os.path.join(real_base, path), root) for root in visible_roots):
+                continue
+            # A raw lookup can walk above a link target and down a sibling
+            # directory. Stop at the search base or an outer declared root.
+            start = os.path.normpath(os.path.join(real_base, target))
+            if not any(_visible_below(start, root) for root in visible_roots):
+                continue
+            while start != real_base:
+                parent = os.path.dirname(start)
+                if parent == real_base or parent in visible_roots:
+                    # Parent traversal can enter any visible sibling of the
+                    # link target, including a name supplied by a variable.
+                    if parent not in boundaries:
+                        boundaries.add(parent)
+                        listing = _visible_role_directory(parent, cache)
+                        if omitted_dirs is not None and listing:
+                            omitted_dirs.update((os.path.relpath(os.path.join(parent, name), real_base), linked)
+                                                for name, linked in listing[3].items())
+                        for name in listing[0] if listing else ():
+                            yield os.path.relpath(os.path.join(parent, name), real_base)
+                    break
+                if not any(_visible_below(parent, root) for root in visible_roots):
+                    break
+                start = parent
+            yield os.path.relpath(start, real_base)
 
     visited = set(walked)
-    pending = sorted(targets(aliases) - visited)
+    scheduled = set(targets(aliases)) - visited
+    pending = sorted(scheduled)
     for target in pending:
         if target in visited:
             continue
         start = os.path.join(base, target)
-        real_start = os.path.realpath(start)
-        if not any(_visible_below(real_start, root) for root in visible_roots):
+        if not any(_visible_below(os.path.realpath(start), root) for root in visible_roots):
             continue
-        walk = []
-        for root, names, files in os.walk(start):
-            names[:] = sorted(name for name in names if not name.startswith("."))
-            walk.append((root, names, [name for name in files if not name.startswith(".")]))
+        walk, pending_dirs = [], [start]
+        while pending_dirs:
+            root = pending_dirs.pop()
+            relative = os.path.relpath(root, base)
+            if relative in visited:
+                continue
+            visited.add(relative)
+            listing = _visible_role_directory(os.path.normpath(root), cache)
+            if listing is None:
+                continue
+            names, links, files, hidden_dirs = listing
+            if omitted_dirs is not None:
+                omitted_dirs.update((os.path.normpath(os.path.join(relative, name)), linked)
+                                    for name, linked in hidden_dirs.items())
+            walk.append((root, names, files))
+            pending_dirs.extend(os.path.join(root, name) for name in reversed(names) if name not in links)
         found_dirs, found_aliases = _role_source_layout(base, walk)
-        visited.update(os.path.relpath(directory, base) for directory, _, _ in walk)
-        visited.add(target)
-        pending.extend(sorted(targets(found_aliases) - visited))
+        new_targets = set(targets(found_aliases)) - visited - scheduled
+        pending.extend(sorted(new_targets))
+        scheduled.update(new_targets)
         directories.update(found_dirs)
         aliases.update(found_aliases)
         yield from walk
@@ -4081,6 +4304,95 @@ def _collect_role_traversal_entries(base, directory, names, blocked, files):
             blocked[rel] = stat.S_ISDIR(mode)
 
 
+def _skipped_role_source_layout(base, visible_roots, cache):
+    """Index a skipped search root once per play without opening source files."""
+    key = (base, visible_roots)
+    if key in cache:
+        return cache[key]
+    if base not in cache:
+        entries = []
+        omitted_hidden_dirs = {}
+        for directory, names, filenames in os.walk(base):
+            for name in names:
+                if name.startswith("."):
+                    path = os.path.join(directory, name)
+                    omitted_hidden_dirs[os.path.relpath(path, base)] = os.path.islink(path)
+            names[:] = sorted(name for name in names if not name.startswith("."))
+            entries.append((directory, names, filenames))
+        cache[base] = entries, _role_source_layout(base, entries), omitted_hidden_dirs
+    entries, (ordinary_dirs, ordinary_aliases), omitted_hidden_dirs = cache[base]
+    omitted_hidden_dirs = omitted_hidden_dirs.copy()
+    directories, aliases = ordinary_dirs.copy(), ordinary_aliases.copy()
+    walk = list(entries)
+    walked = {os.path.relpath(directory, base) for directory, _, _ in walk}
+    walk.extend(_role_linked_traversal_walk(
+        base, directories, aliases, visible_roots, walked, cache, omitted_dirs=omitted_hidden_dirs))
+    by_name = {}
+    if aliases:
+        for directory, names, files in walk:
+            for name in names + files:
+                by_name.setdefault(name, set()).add(directory)
+    result = directories, aliases, by_name, omitted_hidden_dirs
+    cache[key] = result
+    return result
+
+
+def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache, matches_source):
+    """Record directory and endpoint existence without saving omitted names or payloads."""
+    from .runtime import Runtime
+
+    real_base = os.path.realpath(base)
+    pending = [(relative, os.path.normpath(os.path.join(real_base, relative)), linked, ())
+               for relative, linked in sorted(omitted_dirs.items(), reverse=True)]
+    markers = set()
+    route_directories, endpoints = set(), set()
+    dot_endpoints = {name for name in wanted if name.startswith(".")}
+    remaining = 4096
+    while pending:
+        relative, path, linked, link_targets = pending.pop()
+        marker = Runtime._omitted_role_directory(relative)
+        if not remaining:
+            markers.add(marker + ":link")
+            continue
+        target = os.path.realpath(path)
+        if linked:
+            allowed = target not in link_targets and any(_visible_below(target, root) for root in visible_roots)
+        else:
+            allowed = target == path and any(os.path.commonpath((path, root)) == root for root in visible_roots)
+        if not allowed:
+            markers.add(marker + ":link")
+            continue
+        remaining -= 1
+        listing = _visible_role_directory(target, cache, include_hidden_files=bool(linked or link_targets))
+        if listing is None:
+            markers.add(marker + ":link")
+            continue
+        if linked:
+            if os.path.dirname(target) != os.path.dirname(path):
+                # A parent component can leave the inspected subtree.
+                markers.add(marker + ":parent")
+            link_targets += (target,)
+        directories, links, files, hidden_dirs = listing
+        markers.add(marker)
+        route_directories.add(relative)
+        children = {name: name in links for name in directories}
+        children.update(hidden_dirs)
+        pending.extend((os.path.join(relative, name), os.path.join(target, name), children[name], link_targets)
+                       for name in sorted(children, reverse=True))
+        available_names = set(files).union(children)
+        names = wanted.intersection(available_names) | dot_endpoints
+        if link_targets:
+            # A live-only endpoint might have no matching baked filename.
+            names.update(name for name in available_names
+                         if matches_source(os.path.join(relative, name), name, ()))
+        for name in names:
+            if _role_source_mode(os.path.join(target, name)) is not None:
+                endpoint = os.path.join(relative, name)
+                endpoints.add(endpoint)
+                markers.add(Runtime._omitted_role_directory(endpoint) + ":entry")
+    return markers, route_directories, endpoints
+
+
 def _role_traversal_template_metadata(base, names, blocked, files):
     metadata = {}
     for rel in sorted(blocked.keys() | files.keys()):
@@ -4094,20 +4406,26 @@ def _role_traversal_template_metadata(base, names, blocked, files):
     return metadata
 
 
-def _role_traversal_duplicates(claimed, special_paths, directories, aliases, literal_tail):
-    """Find normalized files whose spelling can traverse a special file."""
-    if not special_paths:
-        return set()
+def _role_source_children(directories, aliases):
+    children = {}
+    for path in (directories | aliases.keys()) - {"."}:
+        parent, name = os.path.split(path)
+        if name != "..":
+            children.setdefault(parent or ".", {})[name] = aliases.get(path, path)
+    return children
+
+
+def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal_tail):
+    """Yield normalized and raw paths that can come from the same lookup."""
+    if not raw_paths:
+        return
 
     from collections import deque
 
-    children, parents = {}, {}
-    for path in (directories | aliases.keys()) - {"."}:
-        parent, name = os.path.split(path)
-        parent = parent or "."
-        target = aliases.get(path, path)
-        children.setdefault(parent, {})[name] = target
-        parents.setdefault(target, set()).add(parent)
+    children, parents = _role_source_children(directories, aliases), {}
+    for parent, entries in children.items():
+        for target in entries.values():
+            parents.setdefault(target, set()).add(parent)
 
     def parent_of(path):
         return (os.path.dirname(path) or ".") if path != "." else None
@@ -4174,22 +4492,21 @@ def _role_traversal_duplicates(claimed, special_paths, directories, aliases, lit
     while pops < len(normalized_tail) and normalized_tail[pops] == "..":
         pops += 1
     ending = normalized_tail[pops:]
-    special_names = {os.path.basename(path) for path in special_paths}
+    raw_names = {os.path.basename(path) for path in raw_paths}
 
-    def reaches_special(parent, tail):
+    def endpoint(parent, tail):
         for part in tail[:-1]:
             if part == "..":
                 parent = parent_of(parent)
             elif part not in ("", "."):
                 parent = children.get(parent, {}).get(part)
             if parent is None:
-                return False
-        return os.path.normpath(os.path.join(parent, tail[-1])) in special_paths
+                return None
+        return os.path.normpath(os.path.join(parent, tail[-1]))
 
-    duplicates = set()
-    for path in claimed:
+    for path in candidates:
         parts = path.split(os.sep)
-        if parts[-1] not in special_names or (ending and parts[-len(ending):] != ending):
+        if parts[-1] not in raw_names or (ending and parts[-len(ending):] != ending):
             continue
         prefix = parts[:-(len(ending) or 1)]
         current = {"."}
@@ -4201,9 +4518,9 @@ def _role_traversal_duplicates(claimed, special_paths, directories, aliases, lit
             current = {child for start in current for parent in destinations(start)
                        for child in children.get(parent, {}).values()}
         tail = literal_tail or parts[-1:]
-        if any(reaches_special(parent, tail) for start in current for parent in destinations(start)):
-            duplicates.add(path)
-    return duplicates
+        endpoints = {endpoint(parent, tail) for start in current for parent in destinations(start)}
+        for match in endpoints & raw_paths:
+            yield path, match
 
 
 def _role_directory_parents(path):
@@ -4212,14 +4529,73 @@ def _role_directory_parents(path):
         yield path
 
 
-def _bake_search_tree(node, task, basedir, subdir, src):
+def _linked_parent_payloads(base, visible_roots, source_head, literal_tail, patterns, entries, layout, action):
+    """Yield linked payloads for concrete spellings of a literal-parent source."""
+    from collections import deque
+
+    from .runtime import Runtime
+
+    if not entries or not patterns:
+        return
+    directories, aliases, blocked, files = layout
+    resolve = Runtime._baked_role_path
+    prefix_parts = source_head.split(os.sep)
+    if any(part.startswith(".") and part not in (".", "..") for part in (*prefix_parts, *literal_tail)):
+        return
+    start = resolve([*prefix_parts, "."], directories, aliases)
+    if start is None:
+        return
+    start = os.path.normpath(start)
+    children = _role_source_children(directories, aliases)
+    parent_in_tail = ".." in literal_tail
+    names_by_dir = {}
+    if not parent_in_tail:
+        for rel in files.keys() | blocked.keys():
+            directory, name = os.path.split(rel)
+            names_by_dir.setdefault(directory or ".", []).append(name)
+    pending = deque([(source_head, start, 0)])
+    remaining_aliases = 4096
+    while pending:
+        spelling, directory, hops = pending.popleft()
+        endings = [literal_tail] if parent_in_tail else [(name,) for name in sorted(names_by_dir.get(directory, ()))]
+        for ending in endings:
+            raw = os.path.join(spelling, *ending)
+            parts = raw.split(os.sep)
+            candidate = os.sep.join(part for part in parts if part not in ("", "."))
+            if not any(_linked_role_source_matches(pattern, candidate) for _, pattern in patterns):
+                continue
+            traversed = resolve(parts, directories, aliases)
+            if (traversed in files or traversed in blocked) and not (action == "copy" and blocked.get(traversed)):
+                normalized = os.path.normpath(raw)
+                selected = resolve(normalized.split(os.sep), directories, aliases)
+                # A listed endpoint may itself be a symlink. Apply the same
+                # visibility check as the linked payload walk before reading.
+                if selected in entries and all(
+                        any(_visible_below(os.path.realpath(os.path.join(base, rel)), root) for root in visible_roots)
+                        for rel in (traversed, selected)):
+                    yield normalized, selected
+        for name, target in sorted(children.get(directory, {}).items()):
+            if name.startswith("."):
+                continue
+            child_hops = hops
+            if os.path.normpath(os.path.join(directory, name)) != target:
+                if not remaining_aliases or hops >= 40:
+                    continue
+                remaining_aliases -= 1
+                child_hops += 1
+            pending.append((os.path.join(spelling, name), target, child_hops))
+
+
+def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=None):
     """Bake every file a dynamic role src could resolve to under the action's search dirs, keyed by path relative to
     its search dir; the first dir wins, as in _find_needle. Without a literal subdir in the src, only the templates/
     or files/ dirs are walked, since a whole role, task or playbook dir would bundle the entire playbook tree. A file
-    that an unwalked, earlier dir would shadow is left out so the runtime fails loudly. Returns True if anything was
-    baked."""
+    that an unwalked, earlier dir would shadow is the controller's responsibility. Returns True if a source map was
+    produced."""
     if getattr(task, "_role", None) is None:
         return False
+    if source_walk_cache is None:
+        source_walk_cache = {}
     prefix = _literal_head(src).rpartition("/")[0]
     if ".." in prefix.split("/"):
         if os.path.normpath(prefix).split("/")[0] == "..":
@@ -4252,7 +4628,14 @@ def _bake_search_tree(node, task, basedir, subdir, src):
     search_dirs = _search_dirs(task, basedir, subdir, tagged=True, explicit_subdir=explicit_subdir,
                                track_conditional=True)
     visible_roots = tuple(os.path.realpath(root) for root in _role_source_roots(task, basedir))
-    linked_walk_dirs = set()
+    literal_directories = set(literal_tail[:-1]) - {"", ".", ".."}
+    source_head = head_dir or prefix_dir
+    has_literal_parent = ".." in literal_tail or ".." in source_head.split(os.sep)
+    parsed_parent_patterns = _linked_role_source_patterns(src, keep_parent=True) if has_literal_parent else None
+    parent_patterns = parsed_parent_patterns[1] if parsed_parent_patterns else ()
+    action = (node.get("action") or "").rsplit(".", 1)[-1]
+    checked_dirs = set()
+    linked_walks = []
     for base, is_subdir, *conditional in dict.fromkeys(search_dirs):
         walk = []
         walked = set()
@@ -4269,16 +4652,14 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                     files = [basename] if basename in files else []
                 walk.append((root, dirs, files))
                 walked.add(os.path.relpath(root, base))
-            parent_walk = list(_role_prefix_parent_walk(base, prefix, literal_tail))
-            linked_walk_dirs.update((base, entry[0]) for entry in parent_walk)
+            parent_walk = list(_role_prefix_parent_walk(base, prefix, literal_tail)) if walk else []
+            checked_dirs.update((base, entry[0]) for entry in parent_walk)
             walk.extend(parent_walk)
         root_dirs, root_aliases = _role_source_layout(base, walk)
         # A directory link can leave the scanned prefix while remaining under
         # the same search root. Keep its physical route for parent traversal.
-        if walk:
-            linked_walk = list(_role_linked_traversal_walk(base, root_dirs, root_aliases, visible_roots, walked))
-            linked_walk_dirs.update((base, entry[0]) for entry in linked_walk)
-            walk.extend(linked_walk)
+        linked_walks.append(list(_role_linked_traversal_walk(
+            base, root_dirs, root_aliases, visible_roots, walked, source_walk_cache)))
         trees.append((base, is_subdir, walk, root_dirs, root_aliases, requires_basename_head,
                       bool(conditional and conditional[0] and skip_repeated_subdir)))
     suffix = fixed_path[1:].split(os.sep) if os.sep in fixed_path[1:] else ()
@@ -4288,12 +4669,18 @@ def _bake_search_tree(node, task, basedir, subdir, src):
             return False
         return os.sep in tail or filename.endswith(tail)
 
+    def matches_basename_head(relative):
+        directory, name = os.path.split(relative)
+        return os.path.normpath(directory) == prefix_dir and name.startswith(basename_head)
+
     baked, meta = {}, {}
     alternate_meta = {}
     claimed = set()
-    skipped = []
+    skipped = {}
+    omitted_routes = {}
     deferred_duplicates = {}
     blockers, shadowed, source_roots = {}, {}, []
+    contents = {}
 
     def bake_source(full, rel, root_index, alternate):
         _, _, root_blocks, root_files = source_roots[root_index]
@@ -4305,13 +4692,16 @@ def _bake_search_tree(node, task, basedir, subdir, src):
             shadowed.setdefault(rel, set()).add(root_index)
         try:
             path, opener = full, None
-            if (base, os.path.dirname(full)) in linked_walk_dirs:
+            if (base, os.path.dirname(full)) in checked_dirs:
                 path = os.path.realpath(full)
                 if not any(_visible_below(path, root) for root in visible_roots):
                     raise OSError("linked role source is excluded")
                 opener = _open_linked_role_source
             with _checked_role_source(path, opener=opener) as (fh, st):
-                baked[key] = fh.read().decode("utf-8", "surrogateescape")
+                identity = _role_source_identity(st)
+                if identity not in contents:
+                    contents[identity] = fh.read().decode("utf-8", "surrogateescape")
+                baked[key] = contents[identity]
         except _NonregularRoleSource as ex:
             if not alternate:
                 claimed.remove(rel)
@@ -4350,7 +4740,7 @@ def _bake_search_tree(node, task, basedir, subdir, src):
         root_blocks, root_files = {}, {}
         source_roots.append((root_dirs, root_aliases, root_blocks, root_files))
         if not prefix and not is_subdir:
-            skipped.append((base, root_index))
+            skipped[root_index] = base
             continue
         alias_candidates = set()
         if suffix and root_aliases:
@@ -4379,7 +4769,8 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                         mode = _role_source_mode(path)
                         if mode is not None and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                             special_paths.add(relative)
-        traversal_duplicates = _role_traversal_duplicates(claimed, special_paths, root_dirs, root_aliases, literal_tail)
+        traversal_duplicates = {relative for relative, _ in _role_traversal_matches(
+            claimed, special_paths, root_dirs, root_aliases, literal_tail)}
         for root, dirs, files in walk:
             for dirname in dirs:
                 path = os.path.join(root, dirname)
@@ -4400,8 +4791,7 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                 mode = _role_source_mode(full)
                 if mode is None:
                     continue
-                if requires_basename_head and (os.path.normpath(os.path.dirname(rel)) != prefix_dir
-                                               or not fn.startswith(basename_head)):
+                if requires_basename_head and not matches_basename_head(rel):
                     # A different root can still select this normalized name
                     # via traversal. Retain blockers without opening any payload.
                     if stat.S_ISREG(mode):
@@ -4415,45 +4805,96 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                     blockers.setdefault(rel, set()).add(root_index)
                     continue
                 alternate = rel in claimed
-                if alternate and rel not in shadowed and rel not in traversal_duplicates:
-                    # Traversal can select this root via a different path than
-                    # the normalized path whose payload Ansible reads.
+                follows_skipped_source = any(
+                    stat.S_ISREG(_role_source_mode(os.path.join(earlier_base, rel)) or 0)
+                    for earlier_base in skipped.values()
+                )
+                if follows_skipped_source or (alternate and rel not in shadowed and rel not in traversal_duplicates):
+                    # A traversal route can reach a later root even when the
+                    # normalized name resolves in an earlier root.
+                    claimed.add(rel)
                     root_files[rel] = None
-                    deferred_duplicates.setdefault(rel, []).append((root_index, full))
+                    deferred_duplicates.setdefault(rel, []).append((root_index, full, follows_skipped_source))
                     continue
                 bake_source(full, rel, root_index, alternate)
-    wanted = {os.path.basename(rel) for _, _, _, files in source_roots for rel in files}
-    for (base, _, walk, *_), (root_dirs, root_aliases, root_blocks, root_files) in zip(trees, source_roots):
-        if not root_aliases:
-            continue
-        walked = {os.path.relpath(directory, base) for directory, _, _ in walk}
-        # A linked path may use ".." to reach a file beside the alias target.
-        # The target's ancestors are already in the route but weren't walked.
-        for relative in sorted(root_dirs - walked):
-            _collect_role_traversal_entries(base, os.path.join(base, relative), wanted, root_blocks, root_files)
-    for base, root_index in skipped:
+    assets, metadata, direct, linked_payloads = _bake_linked_role_sources(task, basedir, subdir, src, meta, contents)
+    wanted_paths = {rel for _, _, _, files in source_roots for rel in files}
+    wanted_paths.update(os.path.normpath(spelling) for spelling, key in direct.items() if key in assets or key in baked)
+    wanted = {os.path.basename(rel) for rel in wanted_paths}
+    ancestor_names = wanted | ({basename} if fixed_path else set())
+    linked_entries = []
+    for root_index, ((base, _, walk, *_), linked_walk, (root_dirs, root_aliases, root_blocks, root_files)) in enumerate(
+            zip(trees, linked_walks, source_roots)):
+        before = set(root_files)
+        for directory, names, filenames in linked_walk:
+            matching = [name for name in names + filenames
+                        if name in wanted or (name == basename if fixed_path else name.endswith(tail))]
+            _collect_role_traversal_entries(base, directory, matching, root_blocks, root_files)
+        if root_aliases:
+            walked = {os.path.relpath(directory, base) for directory, _, _ in (*walk, *linked_walk)}
+            # Probe ancestor entries before checking which linked payloads a
+            # literal-parent pathname can actually reach.
+            for relative in sorted(root_dirs - walked):
+                _collect_role_traversal_entries(base, os.path.join(base, relative), ancestor_names,
+                                                root_blocks, root_files)
+        entries = root_files.keys() - before
+        linked_entries.append(entries)
+        linked_routes = list(_linked_parent_payloads(
+            base, visible_roots, source_head, literal_tail, parent_patterns, entries,
+            (root_dirs, root_aliases, root_blocks, root_files), action))
+        wanted_paths.update(normalized for normalized, _ in linked_routes)
+        for rel in sorted({selected for _, selected in linked_routes}):
+            path = os.path.normpath(os.path.join(base, rel))
+            checked_dirs.add((base, os.path.dirname(path)))
+            bake_source(path, rel, root_index, alternate=True)
+    wanted = {os.path.basename(rel) for rel in wanted_paths}
+    for root_index, base in skipped.items():
         if not wanted:
             break
         root_dirs, root_aliases, root_blocks, root_files = source_roots[root_index]
-        # Keep metadata for possible traversal targets without reading payloads
-        # from a search root the payload scan excluded.
-        walked = set()
-        for directory, names, filenames in os.walk(base):
-            names.sort()
-            walked.add(os.path.relpath(directory, base))
-            _collect_role_traversal_entries(base, directory, wanted.intersection(names + filenames),
-                                            root_blocks, root_files)
-            found_dirs, found_aliases = _role_source_layout(base, [(directory, names, filenames)])
-            root_dirs.update(found_dirs)
-            root_aliases.update(found_aliases)
-        for directory, names, filenames in _role_linked_traversal_walk(
-                base, root_dirs, root_aliases, visible_roots, walked):
-            walked.add(os.path.relpath(directory, base))
-            _collect_role_traversal_entries(base, directory, wanted.intersection(names + filenames),
-                                            root_blocks, root_files)
-        if root_aliases:
-            for relative in sorted(root_dirs - walked):
-                _collect_role_traversal_entries(base, os.path.join(base, relative), wanted, root_blocks, root_files)
+        directories, aliases, by_name, omitted_hidden_dirs = _skipped_role_source_layout(
+            base, visible_roots, source_walk_cache)
+        matching_start = not basename_head or any(
+            relative.startswith(basename_head) and os.sep not in relative
+            for relative in directories | aliases.keys() | omitted_hidden_dirs.keys()
+        )
+        if not matching_start:
+            # A fixed basename head with no matching initial directory can
+            # only select an immediate file. No parent route can start here.
+            relative_paths = {relative for relative in wanted_paths
+                              if relative.startswith(basename_head) and os.sep not in relative}
+        elif aliases:
+            raw_paths = {os.path.relpath(os.path.join(directory, name), base) for name in wanted & by_name.keys()
+                         for directory in by_name[name]}
+            relative_paths = {raw for _, raw in _role_traversal_matches(
+                wanted_paths, raw_paths, directories, aliases, literal_tail)}
+        else:
+            relative_paths = wanted_paths
+        for relative in sorted(relative_paths):
+            directory, name = os.path.split(relative)
+            if (directory or ".") in directories:
+                _collect_role_traversal_entries(base, os.path.join(base, directory), (name,), root_blocks, root_files)
+        if matching_start and (root_blocks or root_files):
+            root_dirs.update(directories)
+            root_aliases.update(aliases)
+        if matching_start and omitted_hidden_dirs:
+            # Mark omitted directories without putting their names or
+            # contents in the bundle. Keep the visible routes to them.
+            markers, hidden_directories, endpoints = _omitted_role_route_markers(
+                base, omitted_hidden_dirs, wanted, visible_roots, source_walk_cache, matches_source)
+            if endpoints or any(marker.endswith((":link", ":parent")) for marker in markers):
+                # A visible directory can be canceled before entering an omitted route.
+                root_dirs.update(directories)
+                root_aliases.update(aliases)
+            else:
+                hidden_parents = {parent for path in omitted_hidden_dirs for parent in _role_directory_parents(path)}
+                root_dirs.update(hidden_parents - {"."})
+                for path, target in aliases.items():
+                    if target in hidden_parents:
+                        root_aliases[path] = target
+                        root_dirs.update(_role_directory_parents(path))
+            root_dirs.update(markers)
+            omitted_routes[root_index] = (markers, hidden_directories, endpoints)
         for rel in (root_blocks.keys() | root_files.keys()) & claimed:
             later_roots = {index for index in range(root_index + 1, len(source_roots))
                            if rel in source_roots[index][3]}
@@ -4462,40 +4903,81 @@ def _bake_search_tree(node, task, basedir, subdir, src):
                 shadowed.setdefault(rel, set()).update(later_roots)
     # A duplicate is needed when this root can satisfy a route unavailable
     # in earlier roots. Read those payloads only after the layout is known.
-    literal_directories = set(literal_tail[:-1]) - {".", ".."}
-    directory_names = [{os.path.basename(path) for path in dirs | aliases.keys()}
-                       for dirs, aliases, _, _ in source_roots] if literal_directories else []
+    directory_names = []
+    if literal_directories:
+        for index, (dirs, aliases, _, _) in enumerate(source_roots):
+            _, hidden_directories, _ = omitted_routes.get(index, ((), (), ()))
+            directory_names.append({os.path.basename(path) for path in dirs.union(aliases, hidden_directories)})
+
+    def earlier_covers_role_route(relative, root_index, *, require_file):
+        directories_here, aliases_here, blocks_here, files_here = source_roots[root_index]
+        name = os.path.basename(relative)
+        return any(
+            (relative in files_before or (not require_file and relative in blocks_before))
+            and (not trees[earlier_index][-1] or trees[root_index][-1])
+            and directories_here <= directories_before
+            and aliases_here == aliases_before
+            and (not aliases_here or all(
+                path in blocks_before or path in files_before
+                for path in (*blocks_here, *files_here) if os.path.basename(path) == name
+            ))
+            for earlier_index, (directories_before, aliases_before, blocks_before, files_before)
+            in enumerate(source_roots[:root_index])
+        )
+
+    pruned_duplicates = []
     for rel, candidates in deferred_duplicates.items():
-        for root_index, full in candidates:
-            directories_here, aliases_here, blocks_here, files_here = source_roots[root_index]
+        for root_index, full, follows_skipped_source in candidates:
+            files_here = source_roots[root_index][3]
             if literal_directories and not literal_directories <= directory_names[root_index]:
                 continue
-            earlier_covers_route = any(
-                (rel in blocks_before or rel in files_before)
-                and (not trees[earlier_index][-1] or trees[root_index][-1])
-                and directories_here <= directories_before
-                and aliases_here == aliases_before
-                and (not aliases_here or all(
-                    path in blocks_before or path in files_before
-                    for path in (*blocks_here, *files_here) if os.path.basename(path) == os.path.basename(rel)
-                ))
-                for earlier_index, (directories_before, aliases_before, blocks_before, files_before)
-                in enumerate(source_roots[:root_index])
-            )
-            if rel in shadowed or not earlier_covers_route:
+            earlier_covers_route = earlier_covers_role_route(rel, root_index, require_file=follows_skipped_source)
+            if not earlier_covers_route or (rel in shadowed and not follows_skipped_source):
                 bake_source(full, rel, root_index, alternate=True)
-    assets, metadata, direct = _bake_linked_role_sources(task, basedir, subdir, src, meta)
+            elif files_here.get(rel) is None:
+                pruned_duplicates.append((files_here, rel))
+    # An unreachable duplicate must not be treated as a live controller source.
+    for files, rel in pruned_duplicates:
+        files.pop(rel, None)
     baked.update(assets)
     meta.update(metadata)
-    if not baked and not direct:
+    if not baked and not direct and not shadowed:
         return False
     node["_baked"] = baked
     meta.update(alternate_meta)
     by_path = {details["fullpath"]: key for key, details in meta.items()}
-    for base, root_index in skipped:
+    for root_index, base in skipped.items():
         root_files = source_roots[root_index][3]
         for rel in root_files:
             root_files[rel] = by_path.get(os.path.abspath(os.path.join(base, rel)))
+    for (base, *_), entries, (_, _, _, root_files) in zip(trees, linked_entries, source_roots):
+        for rel in entries:
+            if rel in root_files and root_files[rel] is None:
+                root_files[rel] = linked_payloads.get(os.path.realpath(os.path.join(base, rel)))
+    if action == "unarchive":
+        # A placeholder can describe a raw lookup without being a possible
+        # live payload. Keep it for lookup and account for reachability here.
+        def needs_live_archive(index, directories, aliases, files):
+            markers, hidden_directories, endpoints = omitted_routes.get(index, ((), (), ()))
+            if any(marker.endswith((":link", ":parent")) for marker in markers):
+                # An unchecked route must still let the controller decide.
+                return True
+            raw_paths = set(endpoints)
+            raw_paths.update(
+                rel for rel, key in files.items()
+                if key is None and (not trees[index][-2] or matches_basename_head(rel))
+                and not earlier_covers_role_route(rel, index, require_file=True)
+            )
+            if not literal_tail or not raw_paths:
+                return bool(raw_paths)
+            layout = directories.difference(markers).union(hidden_directories)
+            return any(_role_traversal_matches(wanted_paths | raw_paths, raw_paths,
+                                               layout, aliases, literal_tail))
+
+        node["_baked_role_live_archive"] = "\0live" in direct.values() or any(
+            needs_live_archive(index, directories, aliases, files)
+            for index, (directories, aliases, _, files) in enumerate(source_roots)
+        )
     node["_baked_meta"] = meta
     node["_baked_tree"] = subdir
     if direct:
@@ -4572,7 +5054,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False, tra
     return [(path, tagged_subdir) for path, tagged_subdir, _ in dirs]
 
 
-def _linked_role_source_patterns(src):
+def _linked_role_source_patterns(src, *, keep_parent=False, allow_absolute=False, literal_loop=None, index_var=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4591,10 +5073,24 @@ def _linked_role_source_patterns(src):
         return ""
 
     head = literal(output_nodes[0], 0)
-    if (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
-            and not literal(output_nodes[-1], -1)):
+    complete_statement = (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
+                          and not literal(output_nodes[-1], -1))
+    if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
+    index_names = {index_var, "ansible_index_var"} if index_var is not None else set()
+    if literal_loop is not None and not isinstance(literal_loop[0], str):
+        return None
+    if literal_loop is None and index_names & referenced:
+        return None
+    bound_loop = literal_loop is not None and bool(
+        ({literal_loop[0], "ansible_loop_var", "ansible_loop"} | index_names) & referenced)
+    exact_only = complete_statement or bound_loop or (
+        literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
+    scalar_types = (str, int, float)
+
+    def has_unknown(value):
+        return isinstance(value, str) and "\0" in value
 
     def expand(sequence, bindings):
         paths = [("", bindings)]
@@ -4614,21 +5110,63 @@ def _linked_role_source_patterns(src):
     def expand_assignment(node, bindings):
         target = node.target
         if not isinstance(target, nodes.Name):
+            if allow_absolute:
+                raise ValueError("unsupported archive source assignment")
             unknown = {name.name: "\0" for name in target.find_all(nodes.Name)}
             return [("", {**bindings, **unknown})]
         if target.name not in referenced:
             return [("", bindings)]
         if isinstance(node, nodes.Assign):
-            values = expand_node(node.node, bindings)
+            if exact_only and isinstance(node.node, nodes.Name):
+                values = [(bindings.get(node.node.name, "\0"), bindings)]
+            elif exact_only and isinstance(node.node, nodes.Const) and isinstance(node.node.value, scalar_types):
+                value = node.node.value
+                if has_unknown(value):
+                    raise ValueError("NUL in linked source literal")
+                values = [(value, bindings)]
+            else:
+                values = expand_node(node.node, bindings)
         else:
             values = [("\0", bindings)]
             if node.filter is None:
                 try:
                     values = expand(node.body, bindings)
                 except ValueError:
+                    if allow_absolute:
+                        raise
                     # Captured output does not otherwise affect the path.
                     pass
+            elif allow_absolute:
+                raise ValueError("unsupported archive source capture filter")
         return [("", {**bindings, target.name: value}) for value, _ in values]
+
+    def test_truth(test, bindings):
+        if isinstance(test, nodes.Const):
+            return bool(test.value)
+        if not exact_only or not bindings:
+            return None
+        if isinstance(test, nodes.Name):
+            if test.name not in bindings:
+                return None
+            value = bindings[test.name]
+            if not has_unknown(value):
+                return bool(value)
+            raise ValueError("unsupported exact source condition")
+        if isinstance(test, nodes.Not):
+            truth = test_truth(test.node, bindings)
+            return None if truth is None else not truth
+        if isinstance(test, nodes.Compare) and len(test.ops) == 1:
+            left, right = test.expr, test.ops[0].expr
+            if isinstance(left, nodes.Const):
+                left, right = right, left
+            op = test.ops[0].op
+            if (isinstance(left, nodes.Name) and left.name in bindings and not has_unknown(bindings[left.name])
+                    and isinstance(right, nodes.Const) and op in ("eq", "ne")):
+                equal = bindings[left.name] == right.value
+                return equal if op == "eq" else not equal
+        if any(node.name in bindings for node in test.find_all(nodes.Name)):
+            raise ValueError("unsupported exact source condition")
+        return None
 
     def expand_node(node, bindings):
         if node is None:
@@ -4636,12 +5174,20 @@ def _linked_role_source_patterns(src):
             # when combined with the rest of a path.
             return [("", bindings)]
         if isinstance(node, nodes.TemplateData):
+            if allow_absolute and has_unknown(node.data):
+                raise ValueError("NUL in linked source literal")
             return [(node.data, bindings)]
         if isinstance(node, nodes.Const) and isinstance(node.value, str):
+            if allow_absolute and "\0" in node.value:
+                raise ValueError("NUL in linked source literal")
             return [(node.value, bindings)]
         if isinstance(node, nodes.Name):
-            return [(bindings.get(node.name, "\0"), bindings)]
+            return [(str(bindings.get(node.name, "\0")), bindings)]
         if isinstance(node, nodes.Add):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
+            if exact_only:
+                return [("\0", bindings)]
             # When an operand is a string, a successful addition preserves its
             # literal text even if the other operand is dynamic.
             return expand((node.left, node.right), bindings)
@@ -4652,37 +5198,68 @@ def _linked_role_source_patterns(src):
         if isinstance(node, nodes.If):
             choices = []
             for branch in (node, *node.elif_):
-                if not isinstance(branch.test, nodes.Const) or branch.test.value:
+                truth = test_truth(branch.test, bindings)
+                if truth is not False:
                     choices.extend(expand(branch.body, bindings))
-                if isinstance(branch.test, nodes.Const) and branch.test.value:
+                if truth is True:
                     return choices
             return choices + expand(node.else_, bindings)
         if isinstance(node, nodes.CondExpr):
-            branches = (node.expr1, node.expr2)
-            if isinstance(node.test, nodes.Const):
-                branches = (node.expr1 if node.test.value else node.expr2,)
+            truth = test_truth(node.test, bindings)
+            branches = (node.expr1, node.expr2) if truth is None else (node.expr1 if truth else node.expr2,)
             return [path for branch in branches for path in expand_node(branch, bindings)]
         if isinstance(node, nodes.Expr):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
             return [("\0", bindings)]
         raise ValueError("unsupported linked source statement")
 
+    bindings = ({},)
+    if bound_loop:
+        name, values = literal_loop
+        bindings = []
+        for index, value in enumerate(values):
+            item = value if isinstance(value, scalar_types) and not has_unknown(value) else "\0"
+            current = {name: item, "ansible_loop_var": name}
+            if index_var is not None:
+                current.update({index_var: index, "ansible_index_var": index_var})
+            bindings.append(current)
     try:
-        candidates = expand(body, {})
+        candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
         return None
     patterns = []
-    for candidate in dict.fromkeys(path for path, _ in candidates):
-        if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
+    for candidate in candidates:
+        if (not candidate or (not allow_absolute and os.path.isabs(candidate))
+                or (not keep_parent and ".." in candidate.split(os.sep))):
+            continue
+        # Complete statement paths and finite loop selections must resolve to
+        # exact names. Unsupported output expressions cannot authorize a wildcard.
+        if exact_only and "\0" in candidate:
             continue
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate)))
+        if allow_absolute and "\0" not in candidate:
+            pattern = candidate
+        elif allow_absolute:
+            # Preserve every literal character so matching and Ansible lookup use the same spelling.
+            if not candidate.strip("\0"):
+                continue
+            tokens = tuple(part for part in re.split("(\0)", candidate) if part)
+            pattern = [(tokens, False)]
+        else:
+            pattern = _linked_role_source_pattern(candidate, keep_parent=keep_parent)
+        patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 
 
-def _linked_role_source_pattern(candidate):
-    segments = os.path.normpath(re.sub("\0+", "\0", candidate)).split(os.sep)
+def _linked_role_source_pattern(candidate, *, keep_parent=False):
+    collapsed = re.sub("\0+", "\0", candidate)
+    if keep_parent:
+        segments = [part for part in collapsed.split(os.sep) if part not in ("", ".")]
+    else:
+        segments = os.path.normpath(collapsed).split(os.sep)
     pattern = []
     for index, segment in enumerate(segments):
         directory = index < len(segments) - 1
@@ -4768,17 +5345,21 @@ def _role_source_path_allowed(absolute, target, roots):
           and any(_visible_below(target, root) for root in roots.values()))
 
 
-def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
+def _role_source_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _bake_linked_role_sources(task, basedir, subdir, src, ordinary, contents):
     """Bake direct lookup candidates separately from the legacy parent-path map."""
     from collections import deque
     from pathlib import Path
 
     # A direct override requires Ansible to resolve the task's search path.
     if getattr(task, "_loader", None) is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     parsed = _linked_role_source_patterns(src)
     if parsed is None:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     head, patterns = parsed
     possible_prefixes = {_linked_role_source_prefix(pattern) for _, pattern in patterns}
     prefix = os.path.normpath(head.rpartition(os.sep)[0])
@@ -4795,7 +5376,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
 
     def source_for(relative):
         if relative not in winners:
-            winners[relative] = _find_needle(task, subdir, relative)
+            winners[relative] = _find_role_source_path(task, subdir, relative)
         winner = winners[relative]
         return os.path.abspath(winner) if winner else None
 
@@ -4844,7 +5425,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                 return True
         return False
 
-    assets, metadata, contents = {}, {}, {}
+    assets, metadata, payloads = {}, {}, {}
     newline = ""
     remaining_linked_visits = 4096
     # Finish paths with the current number of symlinks before expanding paths
@@ -4920,7 +5501,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                     info = os.fstat(fd)
                     if not stat.S_ISREG(info.st_mode):
                         continue
-                    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    identity = _role_source_identity(info)
                     if identity not in contents:
                         with os.fdopen(fd, "r", encoding="utf-8", errors="surrogateescape", newline=newline,
                                        closefd=False) as file:
@@ -4932,6 +5513,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
                 continue
             metadata[key] = {"fullpath": os.path.abspath(path), "mtime": info.st_mtime, "uid": info.st_uid,
                              "mode": stat.S_IMODE(info.st_mode)}
+            payloads.setdefault(resolved_path, key)
             direct.update(dict.fromkeys(paths_to_bake, key))
     for spelling, key in direct.items():
         winner = winners[spelling]
@@ -4942,7 +5524,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary):
             if key not in (None, "\0live") and winners[spelling].endswith(os.sep + spelling):
                 meta = metadata[key] if key in metadata else ordinary[key]
                 meta.setdefault("lookup_roots", {})[spelling] = winners[spelling][:-len(spelling)]
-    return assets, metadata, direct
+    return assets, metadata, direct, payloads
 
 
 def _only_item(src):
@@ -5094,11 +5676,10 @@ def _loop_control(task):
     return out
 
 
-def _index_var(task):
+def _index_var(task, *, preserve_empty=False):
     lc = getattr(task, "loop_control", None)
-    if lc is not None and getattr(lc, "index_var", None):
-        return lc.index_var
-    return None
+    name = getattr(lc, "index_var", None)
+    return name if preserve_empty else name or None
 
 
 def _loop_var(task):
@@ -5146,6 +5727,11 @@ def _execution_keyword(task, keyword, *, node_key=None):
     value = getattr(task, keyword, None)
     if isinstance(value, _AppliedExecutionFlag):
         return {key: {"__ansiroll_apply_flag__": value.keyword}}
+    if keyword == "check_mode" and value is None and _core_version() >= (2, 14):
+        # The public value is None for both an unset keyword and an explicit
+        # null. Core 2.14+ dispatches modules using the task's flag directly.
+        if task._get_parent_attribute(keyword) is None:
+            return {key: None, "check_mode_null": True}
     value = _tag_untrusted(value)
     result = {key: value}
     if keyword == "check_mode" and isinstance(value, str):
@@ -5169,8 +5755,8 @@ def _execution_keyword(task, keyword, *, node_key=None):
                 result[key + "_on_omit"] = "invalid"
     elif _is_templated(value) and _core_version() >= (2, 19):
         inherited = task._get_parent_attribute(keyword, omit=True)
-        if inherited is not Sentinel:
-            result[key + "_on_omit"] = _execution_omit_fallback(inherited)
+        if inherited is not Sentinel or keyword == "become":
+            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword)
     return result
 
 
@@ -5181,8 +5767,14 @@ def _execution_omit_fallback(value, *, keyword=None):
     if isinstance(value, _AppliedExecutionFlag):
         return {"__ansiroll_apply_flag__": value.keyword}
     if value is Sentinel:
-        return {"__ansiroll_invocation_check_mode__": True} if keyword == "check_mode" else None
-    if _is_templated(value):
+        if keyword == "check_mode":
+            return {"__ansiroll_invocation_check_mode__": True}
+        if keyword == "become":
+            from ansible import constants as C, context
+
+            return bool(context.CLIARGS.get("become", C.DEFAULT_BECOME))
+        return None
+    if _is_execution_flag_template(value, keyword):
         return _tag_untrusted(value)
     try:
         return boolean(value) if value is not None else False
