@@ -2007,16 +2007,20 @@ _ANSIBLE_TESTS = {
 }
 
 
+def _first_found_uses_options(terms):
+    return _core_at_least(2, 12) and (
+        not _core_at_least(2, 16) or _core_at_least(2, 17) or not terms
+    )
+
+
 def _first_found_embedded_templates(call):
     nodes = jinja2.nodes
     args = call.args[1:]
     # Modern Core treats filenames and paths passed as plugin options as literal text.
-    legacy_options = (
-        _core_at_least(2, 12) and not _core_at_least(2, 19)
-        and (not _core_at_least(2, 16) or _core_at_least(2, 17) or not args)
-    )
+    use_options = _first_found_uses_options(args)
+    legacy_options = not _core_at_least(2, 19)
     options = (keyword.value for keyword in call.kwargs
-               if keyword.key not in ("files", "paths") or legacy_options)
+               if use_options and (keyword.key not in ("files", "paths") or legacy_options))
     for arg in [*args, *options]:
         literals = (arg,) if isinstance(arg, nodes.Const) else arg.find_all(nodes.Const)
         for literal in literals:
@@ -2048,11 +2052,15 @@ def _first_found_vars_file(args, kwargs, selector):
                 raise ValueError("first_found filenames and paths must be strings")
 
     modern = _core_at_least(2, 16)
-    if not _core_at_least(2, 12) or (modern and not _core_at_least(2, 17) and args):
+    if not _first_found_uses_options(args):
         kwargs = {}
     _fail_on_undef((args, dict(kwargs)))
-    skip = _boolean(kwargs.get("skip", False), strict=True)
-    paths = tuple(split_terms((_first_found_list_option(kwargs.get("paths", ())),), "[,:;]"))
+    skip = kwargs.get("skip", False)
+    lazy_skip = _core_at_least(2, 19)
+    if not lazy_skip:
+        skip = _boolean(skip, strict=True)
+    path_option = kwargs.get("paths")
+    paths = tuple(split_terms((_first_found_list_option(() if path_option is None else path_option),), "[,:;]"))
     files = _first_found_list_option(kwargs.get("files", ()))
     if not modern and args and (paths or files):
         filenames = [tuple(split_terms((files,), "[,;]"))]
@@ -2116,6 +2124,9 @@ def _first_found_vars_file(args, kwargs, selector):
                     if not covered:
                         # We cannot rule this root out before trying a later one.
                         raise ValueError("first_found selected a path outside the vars_files bundle: %r" % candidate)
+    if lazy_skip:
+        # Core reads the config boolean only after searching the candidates.
+        skip = _boolean(skip)
     if skip and (modern or args):
         return []
     raise ValueError("No file was found when using first_found.")
@@ -4720,6 +4731,8 @@ class _Templater:
             selector = (ctx or {}).get("__ansiroll_first_found")
             modeled_first_found = selector and name == selector["plugin"]
             legacy_first_found = modeled_first_found and not _core_at_least(2, 19)
+            if modeled_first_found and not _first_found_uses_options(a):
+                k = {key: value for key, value in k.items() if key not in ("files", "paths", "skip")}
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: value if modeled_first_found and key in ("files", "paths") else self._template_lookup_arg(value)
                  for key, value in k.items()}

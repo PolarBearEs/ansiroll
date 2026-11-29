@@ -832,9 +832,11 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         all_vars = scope.get_variable_manager().get_vars(play=scope)
     else:
         scope = play
+    first_found_scopes = []
     play_vars = _resolved_play_vars(
-        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
-    deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
+        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope,
+        first_found_scopes=first_found_scopes)
+    deferred = _deferred_vars_files(play, basedir, unresolved_vars_files, first_found_scopes)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
         deferred[index].setdefault("checked_paths", {}).update(checked_paths)
@@ -1207,11 +1209,13 @@ def _fact_schema():
     return "2.10"
 
 
-def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, order_deferred=None, hash_scope=None):
+def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, order_deferred=None, hash_scope=None,
+                        *, first_found_scopes=None):
     """Merge static vars_files at their play-var precedence.
 
     Templated names are rendered like Ansible does, with play vars and extra vars. Names that stay unknown are
-    appended to ``unresolved``.
+    appended to ``unresolved``. Their preceding search paths are recorded in the
+    same order for first_found discovery.
     """
     from ansible import constants as C
     from ansible.errors import AnsibleFileNotFound
@@ -1233,7 +1237,18 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
         hash_scope.update(combine_vars(role_defaults, out))
     bundled_inputs = set()
     scanned = 0
+
+    def defer(entry, search_scope):
+        if ordered is not None:
+            ordered.append(len(unresolved))
+        unresolved.append(entry)
+        if first_found_scopes is not None:
+            first_found_scopes.append(search_scope)
+
     for entry in _as_list(getattr(play, "vars_files", None)):
+        search_scope = {}
+        if first_found_scopes is not None and "ansible_search_path" in out:
+            search_scope["ansible_search_path"] = out["ansible_search_path"]
         defer_for_order = False
         selected = {}
         checked_paths = {}
@@ -1273,7 +1288,8 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                             if required_plugins:
                                 controller_inputs["jinja_plugins"] = required_plugins
                     if unresolved and dependencies is not None:
-                        earlier = _deferred_vars_files(play, basedir, unresolved[scanned:])
+                        preceding = first_found_scopes[scanned:] if first_found_scopes is not None else None
+                        earlier = _deferred_vars_files(play, basedir, unresolved[scanned:], preceding)
                         for index, previous in enumerate(earlier, start=scanned):
                             if order_deferred and index in order_deferred:
                                 previous["files"].update(order_deferred[index][0])
@@ -1301,9 +1317,7 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 filename = _template_vars_file_name(play, raw, selector_vars, all_vars, selector_magic)
                 if filename is None:
                     if unresolved is not None and not defer_for_order:
-                        if ordered is not None:
-                            ordered.append(len(unresolved))
-                        unresolved.append(entry)
+                        defer(entry, search_scope)
                     break
             if ordered is not None:
                 checked_paths[filename] = None
@@ -1334,8 +1348,7 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
         if defer_for_order:
             if order_deferred is not None:
                 order_deferred[len(unresolved)] = (selected, checked_paths, controller_candidates)
-            ordered.append(len(unresolved))
-            unresolved.append(entry)
+            defer(entry, search_scope)
     # The variable manager has already applied extra vars and any parser-level
     # transformations. Restrict it to actual play/vars-file keys so magic vars
     # and unrelated inventory state are not baked into every play.
@@ -1415,7 +1428,7 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
     import glob
 
     from jinja2 import Environment, TemplateSyntaxError, nodes
-    from .runtime import _first_found_list_option
+    from .runtime import _first_found_list_option, _first_found_uses_options
 
     environment = Environment(keep_trailing_newline=True)
     named_homes = {}
@@ -1438,7 +1451,7 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
             return all(option_can_be_empty(item) for item in term.nodes)
         return not isinstance(term, nodes.Const) or term.value == ""
 
-    def term_patterns(term, separators="[;,]", *, keyword=False):
+    def term_patterns(term, separators="[;,]", *, keyword=False, scalar=False):
         if isinstance(term, nodes.Const) and isinstance(term.value, str):
             value = term.value
             if keyword or not _is_templated(value):
@@ -1459,13 +1472,18 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
             return patterns
         if isinstance(term, nodes.Name):
             return [glob.escape(basedir) if term.name == "playbook_dir" else "*"]
-        if isinstance(term, (nodes.List, nodes.Tuple)):
+        if isinstance(term, (nodes.List, nodes.Tuple)) and not scalar:
             return [pattern for item in term.items for pattern in term_patterns(item, separators, keyword=keyword)]
         if isinstance(term, (nodes.Add, nodes.Concat)):
             terms = (term.left, term.right) if isinstance(term, nodes.Add) else term.nodes
-            segments = [term_patterns(segment, separators, keyword=keyword) for segment in terms]
-            if all(len(part) == 1 for part in segments):
-                return ["".join(part[0] for part in segments)]
+            # Join the edges of adjacent terms. Interior pieces are already
+            # separated by authored filename delimiters.
+            patterns = [""]
+            for segment in terms:
+                first, *others = term_patterns(segment, separators, keyword=keyword, scalar=True)
+                patterns[-1] += first
+                patterns.extend(others)
+            return patterns
         raise ValueError("unmodeled first_found filename")
 
     def option_patterns(term, separators):
@@ -1495,7 +1513,7 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
         modern = core >= (2, 16)
         # Before 2.12, keyword options are ignored. 2.16 reads them only without positional terms.
         options = ({keyword.key: keyword.value for keyword in call.kwargs}
-                   if core >= (2, 12) and (core != (2, 16) or not terms) else {})
+                   if _first_found_uses_options(terms) else {})
         files = options.get("files")
         has_files = files is not None and not (isinstance(files, (nodes.List, nodes.Tuple)) and not files.items)
         use_file_option = has_files and ((modern and not terms) or (not modern and terms))
@@ -1505,6 +1523,8 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
             separator = "[;,]" if modern else None
             filenames = [pattern for term in terms for pattern in term_patterns(term, separator)]
         paths = options.get("paths")
+        if isinstance(paths, nodes.Const) and paths.value is None:
+            paths = None
         directories = option_patterns(paths, "[,:;]") if paths is not None else []
         plugin = call.args[0].value
         if not modern and not use_file_option:
@@ -1558,7 +1578,7 @@ def _finite_vars_file_names(source):
         return None
 
 
-def _deferred_vars_files(play, basedir, entries):
+def _deferred_vars_files(play, basedir, entries, first_found_scopes=None):
     """Bundle every file a vars_files entry left to the runtime could select, keyed by path.
 
     A templated name matches files by turning each template into a glob ``*``, so it cannot select a file
@@ -1575,9 +1595,9 @@ def _deferred_vars_files(play, basedir, entries):
     else:
         dirs, subdir = [basedir], None
     dirs = [os.path.normpath(d) for d in dirs]
-    first_found_search = None
     deferred = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        first_found_search = None
         names = [re.sub(r"{{\s*playbook_dir\s*}}", basedir, name) for name in _as_list(entry) if isinstance(name, str)]
         files = {}
         first_found = {}
@@ -1596,7 +1616,8 @@ def _deferred_vars_files(play, basedir, entries):
                                and os.path.realpath(resolved) == os.path.realpath(builtin_first_found.__file__)))
                 if modeled is not None:
                     if first_found_search is None:
-                        first_found_search = _vars_first_found_search(play, basedir)
+                        preceding = first_found_scopes[index] if first_found_scopes is not None else {}
+                        first_found_search = _vars_first_found_search(play, basedir, preceding)
                     first_found_roots, search_path, known_search_path = first_found_search
                     plugin, patterns, named_homes = modeled
                     candidates = set()
@@ -1687,13 +1708,13 @@ def _deferred_vars_files(play, basedir, entries):
     return deferred
 
 
-def _vars_first_found_search(play, basedir):
+def _vars_first_found_search(play, basedir, preceding):
     """Capture literal lookup search paths that can be inspected at compile time."""
     from ansible.utils.path import unfrackpath
 
     manager = play.get_variable_manager()
     supplied = {**_gather_role_defaults(_gather_public_roles(play)), **(play.vars or {}),
-                **(manager.extra_vars if manager else {})}
+                **preceding, **(manager.extra_vars if manager else {})}
     search_path = supplied.get("ansible_search_path", [])
     paths = []
     known = isinstance(search_path, (list, tuple)) and all(isinstance(path, str) for path in search_path)

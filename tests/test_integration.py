@@ -270,16 +270,16 @@ def test_first_found_vars_files_uses_authored_search_path_order(tmp_path, nested
     for directory, value in zip([*roots, tmp_path], ["preferred", "later", "fallback"]):
         directory.mkdir(exist_ok=True)
         (directory / "prod.yml").write_text(f"selected: {value}\n")
+    (tmp_path / "roots.yml").write_text(json.dumps({"ansible_search_path": [str(root) for root in roots]}))
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
-  vars:
-    ansible_search_path: ROOTS
   vars_files:
+    - roots.yml
     - "{{ lookup('first_found', [profile ~ '.yml']) }}"
   tasks:
     - assert: {that: selected == 'EXPECTED'}
-""".replace("ROOTS", json.dumps([str(root) for root in roots])).replace("EXPECTED", expected))
+""".replace("EXPECTED", expected))
     args = ["-i", "localhost,", "-c", "local", "-e", "profile=prod", str(playbook)]
     native = subprocess.run(ansible_playbook_command() + args, cwd=tmp_path, capture_output=True,
                             text=True, timeout=30)
@@ -397,6 +397,67 @@ def test_first_found_vars_files_normalizes_string_options(tmp_path):
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert runtime.vars["selected"] == "production"
+
+
+@pytest.mark.parametrize("case", ["ignored-options", "invalid-skip", "filename-separators", "null-paths", "null-path-alias"])
+def test_first_found_vars_files_replays_plugin_option_semantics(tmp_path, case):
+    from ansiroll.loader import _core_version, _gather_timeout_dependencies
+    from ansiroll.runtime import VarsFilesError
+    from tests import ansible_playbook_command
+
+    core = _core_version()
+    if case == "ignored-options" and core != (2, 16):
+        pytest.skip("only Core 2.16 ignores options when given positional terms")
+    if case != "ignored-options" and core < (2, 19):
+        pytest.skip("test covers modern first_found plugin options")
+    arguments = {
+        "ignored-options": "[profile ~ '.yml'], skip='{{ ignored / 0 }}', paths='{{ 1 / 0 }}'",
+        "invalid-skip": "[profile ~ '.yml'], skip='invalid'",
+        "filename-separators": "files=[profile ~ ',missing.yml;prod.yml']",
+        "null-paths": "files=[profile ~ '.yml'], paths=none",
+        "null-path-alias": "files=[profile ~ '.yml'], paths=search_dirs",
+    }
+    (tmp_path / "prod.yml").write_text("selected: production\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    search_dirs: null
+  vars_files:
+    - >-
+      {{ lookup('first_found', ARGUMENTS) }}
+  tasks:
+    - assert: {that: selected == 'production'}
+""".replace("ARGUMENTS", arguments[case]))
+    extra = {"profile": "missing" if case == "filename-separators" else "prod"}
+    if case == "ignored-options":
+        extra["ignored"] = 1
+        expression = "{{ lookup('first_found', %s) }}" % arguments[case]
+        scope, names = _gather_timeout_dependencies(expression, extra, selector=True, allow_controller=True)
+        assert scope == {"profile": "prod"}
+        assert names == {"profile"}
+
+    def native(inputs):
+        return subprocess.run(
+            ansible_playbook_command() + ["-i", "localhost,", "-c", "local", "-e", json.dumps(inputs), str(playbook)],
+            cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        )
+
+    control = native(extra)
+    assert control.returncode == 0, control.stdout + control.stderr
+    if case == "invalid-skip":
+        miss = native({"profile": "missing"})
+        assert miss.returncode != 0 and "No file was found" in miss.stdout + miss.stderr
+
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    (tmp_path / "prod.yml").unlink()
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars=extra)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    if case == "invalid-skip":
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"profile": "missing"})
+        with pytest.raises(VarsFilesError, match="No file was found"):
+            runtime.run_play(plan)
 
 
 @pytest.mark.parametrize(("arguments", "minimum", "matches"), [
