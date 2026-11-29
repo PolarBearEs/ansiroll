@@ -1772,6 +1772,29 @@ def test_modern_file_update_preserves_native_dict_subclass_reads(monkeypatch):
         {"source": source}, file_newline="\n") == "stored"
 
 
+def test_modern_file_update_snapshots_keywords_before_reading_positional_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Source:
+        def __init__(self, destination):
+            self.destination = destination
+
+        def keys(self):
+            self.destination["touched"] = True
+            return ["mode"]
+
+        def __getitem__(self, key):
+            return "ready"
+
+    templater.env.globals["make_source"] = Source
+    text = ("{% set data = {} %}{% set _ = data.update(make_source(data), before=data) %}"
+            "{{ [data.before, data.mode, data.touched] }}")
+    assert templater.render_string(text, {}, file_newline="\n") == [{}, "ready", True]
+
+
 def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
     from ansiroll import runtime
 

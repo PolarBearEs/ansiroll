@@ -4476,11 +4476,11 @@ class _FileContext(_AnsirollContext):
             if isinstance(__obj, BuiltinMethodType) and type(__obj.__self__) is dict:
                 mapping = __obj.__self__
                 if __obj.__name__ == "update" and len(args) <= 1:
-                    if args and args[0] is not mapping:
-                        args = (_file_update_source(mapping, args[0]),)
                     if any(value is mapping for value in kwargs.values()):
                         snapshot = mapping.copy()
                         kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}
+                    if args and args[0] is not mapping:
+                        args = (_file_update_source(mapping, args[0]),)
                 elif (__obj.__name__ == "setdefault" and len(args) == 2 and not kwargs
                       and args[1] is mapping):
                     args = (args[0], mapping.copy())
