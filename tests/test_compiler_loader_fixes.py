@@ -2667,7 +2667,7 @@ def test_unarchive_source_options_are_mutually_exclusive_before_lookup(tmp_path,
 
 @pytest.mark.parametrize("kind", [
     "default", "inline", "absolute", "nested", "vars-file", "explicit", "remote", "remote-override", "remote-omit",
-    "role-params", "include-params",
+    "role-params", "include-params", "vars-file-replaces-dynamic", "public-role-default", "public-role-vars", "stem",
 ])
 def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeypatch, kind):
     role = tmp_path / "roles" / "extract"
@@ -2685,6 +2685,7 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
     default_src = {
         "absolute": "'{{ playbook_dir }}/files/default.zip'",
         "remote": str(default),
+        "stem": "'{{ archive_stem }}.zip'",
     }.get(kind, default.name)
     source_flag = ", remote_src: true" if kind in ("remote", "remote-override") else ""
     task_options = {
@@ -2698,8 +2699,11 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
         "nested": "{{ settings.archive }}",
     }.get(kind, "{{ archive_options }}")
     vars_file = ""
-    if kind == "vars-file":
+    if kind in ("vars-file", "vars-file-replaces-dynamic"):
         vars_file = "  vars_files: [archive-vars.yml]\n"
+        if kind == "vars-file-replaces-dynamic":
+            vars_file = '  vars_files: ["{{ cloned_vars_file }}", archive-vars.yml]\n'
+            (tmp_path / "first-vars.yml").write_text("archive_options: {src: wrong.zip}\n")
         (tmp_path / "archive-vars.yml").write_text(f"archive_options: {options}\n")
         options = "{}"
     action = f"- ansible.builtin.unarchive: {{dest: {destination}{task_options}}}\n"
@@ -2716,13 +2720,22 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
         options = "{}"
     else:
         body = "  tasks:\n    " + action
+        if kind in ("public-role-default", "public-role-vars"):
+            var_directory = "defaults" if kind == "public-role-default" else "vars"
+            _write(role, {
+                "tasks/main.yml": "[]\n",
+                f"{var_directory}/main.yml": f"archive_options: {options}\n",
+            })
+            body = "  roles: [extract]\n" + body
+    authored_options = "" if kind.startswith("public-role-") else f"    archive_options: {options}\n"
     play.write_text(f"""- hosts: localhost
   gather_facts: false
   vars:
     archive_name: default.zip
     archive_remote: false
-    archive_options: {options}
-    settings: {{archive: {options}}}
+    archive_stem: default
+    cloned_vars_file: first-vars.yml
+{authored_options}    settings: {{archive: {options}}}
 {vars_file}  module_defaults:
     ansible.builtin.unarchive: "{entry}"
 {body}""")
@@ -2749,6 +2762,137 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
     result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert installed.read_text() == expected
+
+
+def test_unarchive_inferred_vault_source_does_not_block_runtime_remote_archive(tmp_path, monkeypatch):
+    files = tmp_path / "files"
+    files.mkdir()
+    (files / "unselected.zip").write_bytes(b"$ANSIBLE_VAULT;1.1;AES256\ninert fixture\n")
+    with zipfile.ZipFile(tmp_path / "target.zip", "w") as archive:
+        archive.writestr("selected.txt", "remote archive")
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    archive_options: {src: unselected.zip}
+  tasks:
+    - set_fact:
+        archive_options: {src: "{{ playbook_dir }}/target.zip", remote_src: true}
+    - ansible.builtin.unarchive:
+        dest: "{{ playbook_dir }}/extracted"
+      module_defaults:
+        ansible.builtin.unarchive: "{{ archive_options }}"
+""")
+    installed = destination / "selected.txt"
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+        _ansible(play, strategy=strategy, returncode=0)
+        assert installed.read_text() == "remote archive"
+        installed.unlink()
+
+
+def test_unarchive_inferred_vault_source_uses_only_its_selected_controller_path():
+    from ansiroll.runtime import Runtime
+
+    requests = []
+    payload = b"inert archive bytes"
+
+    def mocked_source(path, task_id, *, archive_decrypt):
+        requests.append((path, task_id, archive_decrypt))
+        return {"data": payload}
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.controller_source_fn = mocked_source
+    runtime.native_only = False
+    task = {"action": "unarchive", "runtime_id": "archive-task", "_live_archive_source": "selected.zip"}
+    assert runtime._baked_module_source(task, {"src": "selected.zip", "remote_src": True}) is None
+    with pytest.raises(RuntimeError, match="was not baked"):
+        runtime._baked_module_source(task, {"src": "unrelated.zip"})
+    assert runtime._baked_module_source(task, {"src": "selected.zip"}) == payload
+    assert requests == [("selected.zip", "archive-task", True)]
+
+
+def test_unarchive_authored_defaults_reach_build_selected_include(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 12):
+        pytest.skip("Core's path_join filter selects the build-only include")
+    _write(tmp_path, {
+        "play.yml": """- hosts: localhost
+  gather_facts: false
+  vars: {profile: sample}
+  vars_files: ['profile-{{ profile }}.yml', archives.yml]
+  tasks:
+    - include_tasks: '{{ [task_file] | path_join }}'
+""",
+        "profile-sample.yml": "task_file: selected.yml\n",
+        "archives.yml": "archive_options: {src: selected.zip}\n",
+        "selected.yml": """- ansible.builtin.unarchive:
+    dest: "{{ playbook_dir }}/extracted"
+  module_defaults:
+    ansible.builtin.unarchive: "{{ archive_options }}"
+""",
+    })
+    files = tmp_path / "files"
+    files.mkdir()
+    archive_path = files / "selected.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("payload.txt", "inert archive")
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    compiled, _ = compile_playbook(str(tmp_path / "play.yml"))
+    assert any(node.get("include_build_only") for node in _task_nodes(_bundle_json(compiled)[0]["tasks"]))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compiled)
+    archive_path.unlink()
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (destination / "payload.txt").read_text() == "inert archive"
+
+
+def test_unarchive_authored_defaults_can_bake_a_parent_role_source(tmp_path, monkeypatch):
+    from ansible import constants as C
+
+    directory = tmp_path / "play"
+    roles = tmp_path / "separate-roles"
+    monkeypatch.setenv("ANSIBLE_ROLES_PATH", str(roles))
+    monkeypatch.setattr(C, "DEFAULT_ROLES_PATH", [str(roles)])
+    _write(directory, {"play.yml": """- hosts: localhost
+  gather_facts: false
+  roles: [outer_fixture]
+"""})
+    _write(roles, {
+        "outer_fixture/meta/main.yml": "dependencies: [inner_fixture]\n",
+        "inner_fixture/tasks/main.yml": """- ansible.builtin.unarchive:
+    dest: "{{ playbook_dir }}/extracted"
+  vars:
+    archive_options: {src: parent.zip}
+  module_defaults:
+    ansible.builtin.unarchive: "{{ archive_options }}"
+""",
+    })
+    files = roles / "outer_fixture" / "files"
+    files.mkdir()
+    archive_path = files / "parent.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("payload.txt", "inert parent archive")
+    destination = directory / "extracted"
+    destination.mkdir()
+    play = directory / "play.yml"
+    _ansible(play, returncode=0)
+    installed = destination / "payload.txt"
+    assert installed.read_text() == "inert parent archive"
+    installed.unlink()
+    compiled, _ = compile_playbook(str(play))
+    artifact = directory / "compiled.py"
+    artifact.write_text(compiled)
+    archive_path.unlink()
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=directory, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert installed.read_text() == "inert parent archive"
 
 
 def test_unarchive_default_source_skips_unavailable_candidates(tmp_path, monkeypatch):

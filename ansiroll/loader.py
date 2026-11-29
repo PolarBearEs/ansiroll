@@ -829,6 +829,16 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     play_vars = _resolved_play_vars(
         scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope,
         authored_source_vars=authored_source_vars)
+    if controller_vars_files:
+        # Authored literal files may supply archive candidates, but their
+        # variables still enter the strategy through Core's per-host replay.
+        source_scope = scope.copy()
+        source_scope.vars_files = [
+            entry for entry in _as_list(play.vars_files)
+            if not any(_is_templated(filename) for filename in _as_list(entry))
+        ]
+        if source_scope.vars_files:
+            _resolved_play_vars(source_scope, {}, basedir, authored_source_vars=authored_source_vars)
     deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
@@ -1318,9 +1328,14 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 continue
             mappings = [item for item in _as_list(loaded) if isinstance(item, dict)]
             for item in mappings:
+                if authored_source_vars is not None:
+                    if not authored_filename:
+                        dynamic_source_keys.update(item)
+                    else:
+                        dynamic_source_keys.difference_update(
+                            key for key in item if C.DEFAULT_HASH_BEHAVIOUR != "merge"
+                            or not (isinstance(out.get(key), dict) and isinstance(item[key], dict)))
                 out = combine_vars(out, item)
-                if authored_source_vars is not None and not authored_filename:
-                    dynamic_source_keys.update(item)
                 if hash_scope is not None:
                     hash_scope.update(combine_vars(hash_scope, item))
             if defer_for_order:
@@ -2395,6 +2410,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
             includes.compile_selected_vars, includes.all_vars, includes.runtime_writes | includes.variant_writes,
             controller_execution=includes.controller_execution)
         default.source_walk_cache = includes.source_walk_cache
+        default.authored_source_vars = includes.authored_source_vars
         default_key = _include_variant_key(task, sources, default)
         if default_key is not None and (default_key not in variants or
                                         _include_variant_key(task, sources, default, portable=True) != default_key):
@@ -3816,7 +3832,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 and not node.get("_file_source_argument_layers"))
     if inferred:
         try:
-            args = _unarchive_default_source_args(task, node, args, source_vars)
+            args = _unarchive_default_source_args(
+                task, node, args, source_vars, basedir, controller_execution=controller_execution)
         except RecursionError:
             return
     src = args.get("src")
@@ -3939,9 +3956,10 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                     continue
                 source_path = resolved
                 opener = partial(_open_role_source, opener=_open_linked_role_source)
-            if read_path != path:
-                # A non-strict realpath alone does not prove that the spelling resolves.
+            if inferred or read_path != path:
+                # Check that the selected spelling still names the opened file.
                 normalized_stat = os.stat(read_path)
+            if read_path != path:
                 resolved = os.path.realpath(read_path)
                 different_target = resolved != os.path.realpath(path)
                 if different_target:
@@ -3968,6 +3986,12 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             if inferred:
                 continue
             baked[rel] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (rel, ex)}
+            continue
+        if inferred and controller_execution and raw.startswith(b"$ANSIBLE_VAULT;"):
+            # The candidate is advisory. Only request this exact file if the
+            # runtime actually chooses it as a controller-side archive.
+            node["_live_archive_source"] = rel
+            node["_live_archive_source_patterns"] = [rel]
             continue
         if decrypt_selected and raw.startswith(b"$ANSIBLE_VAULT;"):
             if controller_execution:
@@ -3997,21 +4021,33 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         node["_baked_meta"] = meta
 
 
-def _unarchive_default_source_args(task, node, explicit, source_vars):
+def _unarchive_default_source_args(task, node, explicit, source_vars, basedir, *, controller_execution=False):
     """Find a candidate in authored defaults without evaluating controller templates."""
     from ansible.utils.vars import combine_vars
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
+    play = _play_of(task)
     if source_vars is None:
-        source_vars = getattr(_play_of(task), "vars", None) or {}
+        source_vars = getattr(play, "vars", None) or {}
+    roles = list(_gather_public_roles(play)) if play is not None else ()
+    public_defaults = _gather_role_defaults(roles)
+    public_exports = {}
+    for export in _gather_role_exports(roles):
+        public_exports = combine_vars(public_exports, export)
     role_defaults, role_vars = _role_vars(task)
     variables = {}
-    for layer in (role_defaults, source_vars, role_vars, task.get_vars(), _role_params(task), task.get_include_params()):
+    for layer in (public_defaults, role_defaults, source_vars, public_exports, role_vars,
+                  task.get_vars(), _role_params(task), task.get_include_params()):
         variables = combine_vars(variables, layer)
+    variables["playbook_dir"] = basedir
+    role_path = getattr(getattr(task, "_role", None), "_role_path", None)
+    if role_path:
+        variables["role_path"] = role_path
     keys = {"src", "copy", "remote_src"} - explicit.keys()
-    env = Environment()
+    env = Environment(keep_trailing_newline=True, trim_blocks=True)
     unresolved = object()
     omitted = object()
+    reads = set()
 
     def project(value, seen, *, mapping=False):
         templates = set()
@@ -4022,9 +4058,17 @@ def _unarchive_default_source_args(task, node, explicit, source_vars):
                 templates.add(value)
                 try:
                     output, = env.parse(value).body
-                    value, = output.nodes if isinstance(output, nodes.Output) else ()
                 except (TemplateSyntaxError, ValueError):
-                    return value
+                    return unresolved
+                if not isinstance(output, nodes.Output):
+                    return unresolved
+                if len(output.nodes) != 1:
+                    parts = [part.data if isinstance(part, nodes.TemplateData) else project(part, seen)
+                             for part in output.nodes]
+                    if all(isinstance(part, (str, int, float)) for part in parts):
+                        return "".join(str(part) for part in parts)
+                    return unresolved
+                value = output.nodes[0]
             if isinstance(value, (nodes.Getattr, nodes.Getitem)):
                 base = project(value.node, seen)
                 if not isinstance(base, dict):
@@ -4045,6 +4089,7 @@ def _unarchive_default_source_args(task, node, explicit, source_vars):
                 return omitted
             if value.name in seen or value.name not in variables:
                 return unresolved
+            reads.add(value.name)
             seen = seen | {value.name}
             value = variables[value.name]
         if isinstance(value, nodes.Const):
@@ -4065,6 +4110,14 @@ def _unarchive_default_source_args(task, node, explicit, source_vars):
     selected = {key: project(value, set()) for key, value in selected.items()}
     if any(value is unresolved for value in selected.values()) or not isinstance(selected.get("src"), str):
         return {}
+    if not controller_execution:
+        # The strategy gets public role values from Core. Standalone needs
+        # only the bindings consulted by this source projection.
+        for name, public, local in (("role_defaults", public_defaults, role_defaults),
+                                    ("role_vars", public_exports, role_vars)):
+            relevant = {key: public[key] for key in reads & public.keys()}
+            if relevant:
+                node[name] = _tag_untrusted(combine_vars(relevant, local))
     return {key: value for key, value in {**explicit, **selected}.items() if value is not omitted}
 
 
