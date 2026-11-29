@@ -1752,6 +1752,56 @@ def test_delegated_template_does_not_write_omit_alias(tmp_path):
     assert output.read_text() == "existing\n"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern delegated aliases defer undefined members")
+@pytest.mark.parametrize("expression", ["alias | list | string", "alias[:] ~ ''"])
+def test_delegated_template_validates_explicit_list_stringification(tmp_path, expression):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload: [ready, "{{ absent_value }}"]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "existing\n"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file rendering can default undefined mapping views")
+@pytest.mark.parametrize("method", ["items", "values"])
+def test_delegated_template_can_default_an_agent_mapping_view(tmp_path, method):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload.METHOD() }}"
+    payload:
+      available: ready
+      missing: "{{ absent_value }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""".replace("METHOD", method), {"sample.j2": "{{ alias | default('fixture') }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert output.read_text() == "fixture"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "fixture"
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
 @pytest.mark.parametrize(("source", "expected"), [
     ("{{ alias }}", "{'available': 'ready'}"),

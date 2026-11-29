@@ -2273,12 +2273,12 @@ class _LazyTplDict(dict):
         return KeysView(self)
 
     def items(self):
-        if self._check_materialized_members:
+        if self._check_materialized_members or self._rt.templater._resolving_delegated_file_value:
             return self._delegated_entries(self, include_keys=True)
         return [(k, self[k]) for k in self]
 
     def values(self):
-        if self._check_materialized_members:
+        if self._check_materialized_members or self._rt.templater._resolving_delegated_file_value:
             return self._delegated_entries(dict.keys(self), include_keys=False)
         return [self[k] for k in dict.keys(self)]
 
@@ -3831,6 +3831,13 @@ class _FileCodeGenerator(_AnsirollCodeGenerator):
         if finalize.src is not None:
             self.write(")")
 
+    def visit_Concat(self, node, frame):
+        self.write("environment._ansiroll_concat_expression(" + self.get_context_ref() + ".eval_ctx, (")
+        for operand in node.nodes:
+            self.visit(operand, frame)
+            self.write(", ")
+        self.write("))")
+
 
 class _ConditionalFileCodeGenerator(_ConditionalCodeGenerator, _FileCodeGenerator):
     pass
@@ -3849,6 +3856,15 @@ def _native_file_text(value):
     if value is None:
         return ""
     return str(_finalize_file_value(_mark_unsafe(value)))
+
+
+def _file_string_filter(value):
+    return _string_filter(_finalize_file_value(value, preserve_omit=True))
+
+
+def _concat_file_expression(eval_ctx, values):
+    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
+    return join(_finalize_file_value(value, preserve_omit=True) for value in values)
 
 
 def _finalize_file_value(value, *, preserve_omit=False):
@@ -4029,6 +4045,7 @@ class _Templater:
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
+        self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
@@ -4611,6 +4628,10 @@ class _Templater:
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
+                    file_filters = {name: _file_string_filter for name in ("string", "ansible.builtin.string")
+                                    if env.filters.get(name) is _string_filter}
+                    file_env.filters = ChainMap(file_filters, env.filters)
+                    file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None
@@ -9875,6 +9896,8 @@ def _public_loop_payload(value):
 def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
                                 preserve_scalars=False, native_text_type=None):
     """Materialize an agent-only alias after the controller asks for it."""
+    previous = templater._resolving_delegated_file_value
+    templater._resolving_delegated_file_value = members is not None and _core_at_least(2, 19)
     try:
         if member is not None:
             container, key = members[member]
@@ -9914,6 +9937,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
     except Exception as error:
         # Finish the channel exchange even when a plugin or expression fails.
         return {"error": "%s: %s" % (type(error).__name__, error)}
+    finally:
+        templater._resolving_delegated_file_value = previous
 
 
 def _is_inline_template_data(value):
