@@ -6704,6 +6704,8 @@ def test_omit_from_role_apply_restores_each_dependency_task_keyword(
     ("role-apply-native-omit", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-context", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-search-path", "", [False]),
+    ("role-apply-null-comment", "", [False]),
+    ("role-apply-null-expression", "", [False]),
 ])
 def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypatch, scope, child_override, expected):
     from ansiroll.loader import _core_version
@@ -6717,7 +6719,11 @@ def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypat
         role_tasks = tmp_path / "roles" / "child" / "tasks"
         role_tasks.mkdir(parents=True)
         (role_tasks / "main.yml").write_text(child)
-        apply_value = "{{ omit }}false" if scope == "role-apply-native-omit" else "{{ mode }}"
+        apply_value = {
+            "role-apply-native-omit": "{{ omit }}false",
+            "role-apply-null-comment": "{# disable become #}",
+            "role-apply-null-expression": "{{ none }}",
+        }.get(scope, "{{ mode }}")
         tasks = "- include_role:\n    name: child\n    apply: {become: '%s'}\n" % apply_value
         if scope == "role-apply-context":
             caller = tmp_path / "roles" / "caller"

@@ -7401,6 +7401,7 @@ class Runtime:
     def _execution_flag(self, task, key, ctx, default):
         authored = task.get(key)
         check_mode = key == "check_mode"
+        become = key == "become_override"
         omit_token = ctx.get("omit")
         applied = self._bound_apply_flag(authored, ctx)
         applied_omit = isinstance(applied, _OmittedApplyBecome)
@@ -7413,7 +7414,7 @@ class Runtime:
                 task.get(key + "_on_omit", default), ctx)
             if isinstance(fallback, _OmittedApplyBecome):
                 fallback = fallback.fallback
-            if key == "become_override":
+            if become:
                 # Core validates the restored keyword before applying inventory
                 # settings. When the apply keyword itself was omitted, an
                 # ordinary child still renders its inherited keyword.
@@ -7423,17 +7424,22 @@ class Runtime:
                     value = fallback is not None and _boolean(fallback, strict=True)
                 except TypeError as ex:
                     raise ValueError("invalid inherited become value") from ex
-                if not (self.delegate_fn and task.get("delegate_to")):
-                    inventory_become = ctx.get("ansible_become")
-                    if inventory_become is not None:
-                        value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
-                        return _boolean(value, strict=True), omitted
             elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
             elif check_mode and fallback == "invalid":
                 raise ValueError("invalid inherited check_mode value")
             else:
                 value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
+        # A rendered null from an apply binding disables the inherited
+        # execution flag, but inventory remains authoritative as with omit.
+        applied_null = value is None and isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
+        if become and (omitted or applied_null):
+            if not (self.delegate_fn and task.get("delegate_to")):
+                inventory_become = ctx.get("ansible_become")
+                if inventory_become is not None:
+                    value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
+                    return _boolean(value, strict=True), True
+            return value is not None and _boolean(value, strict=True), True
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
