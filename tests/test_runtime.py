@@ -1537,6 +1537,43 @@ def test_template_does_not_repeat_lookup_after_a_render_error(text):
     assert calls == ["source"]
 
 
+def test_modern_file_templates_use_current_marker_aware_plugins(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    def register(label):
+        templater.register_plugins([
+            {"kind": "filter", "name": "choose", "source": """
+def choose(value, unused=None):
+    return value + %r
+
+choose.accept_args_markers = True
+
+class FilterModule:
+    def filters(self):
+        return {"choose": choose}
+""" % label},
+            {"kind": "test", "name": "matches", "source": """
+class TestModule:
+    def tests(self):
+        return {"matches": lambda value: value == %r}
+""" % label},
+        ])
+
+    register("first")
+    bare = "{{ '' | choose(missing) }}"
+    block = "{% if 'first' is matches %}{{ '' | choose }}{% endif %}"
+    assert templater.render_string(bare, {}, file_newline="\n") == "first"
+    assert templater.render_string(block, {}, file_newline="\n") == "first"
+
+    register("second")
+    assert templater.render_string(bare, {}, file_newline="\n") == "second"
+    assert templater.render_string(block, {}, file_newline="\n") is None
+    assert templater.render_string("now {{ '' | choose }}", {}, file_newline="\n") == "now second"
+
+
 @pytest.mark.parametrize("plugin,expression", [
     ("filter", "'x' | broken"),
     ("test", "'x' is broken"),

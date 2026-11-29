@@ -3731,13 +3731,14 @@ def _resume_scoped_generator(generator, templater, converted):
     return (yield from _ScopedGenerator(generator, templater, converted))
 
 
-def _wrap_filter(fn):
+def _wrap_filter(fn, *, accept_args_markers=False):
     """Filter errors are captured, not raised (they surface when used)."""
     def wrapped(*a, **k):
         try:
             return fn(*a, **k)
         except Exception as e:
             return _captured_jinja_error(e)
+    wrapped.accept_args_markers = accept_args_markers
     return wrapped
 
 
@@ -3801,6 +3802,9 @@ def _deferred_file_error(error):
 
 
 def _propagate_file_error(function):
+    if getattr(function, "accept_args_markers", False):
+        return function
+
     @wraps(function)
     def checked(*args, **kwargs):
         for value in (*args, *kwargs.values()):
@@ -4123,7 +4127,8 @@ class _Templater:
             self.env.tests[name] = _preserve_captured_errors(self.env.tests[name])
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
-            self.env.filters.setdefault(fname, _wrap_filter(func))
+            self.env.filters.setdefault(
+                fname, _wrap_filter(func, accept_args_markers=func in (_f_ternary, _f_mandatory)))
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4246,6 +4251,7 @@ class _Templater:
 
     def register_plugins(self, plugins):
         """Load baked role/playbook-adjacent Jinja plugin sources."""
+        registered = False
         for p in (plugins or []):
             kind, name, source = p.get("kind"), p.get("name"), p.get("source")
             if kind == "lookup":
@@ -4266,12 +4272,24 @@ class _Templater:
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
-                    getattr(fn, "accept_args_markers", None)
+                    accept_args_markers = bool(getattr(fn, "accept_args_markers", False))
                 except Exception as e:
                     self._plugin_errors[kind][pname] = str(e)
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
-                target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if kind == "filter":
+                    wrapped = _wrap_filter(wrapped, accept_args_markers=accept_args_markers)
+                target[pname] = wrapped
+                registered = True
+        if registered:
+            # A later play can replace plugins in the same agent. Recompile
+            # native file templates that captured the earlier registration.
+            stale = {env for key, env in self._file_environments.items() if key[-1]}
+            if stale:
+                self._file_environments = {k: v for k, v in self._file_environments.items() if v not in stale}
+                self._template_cache = {k: v for k, v in self._template_cache.items() if v.environment not in stale}
+                self._expr_cache = {k: v for k, v in self._expr_cache.items() if k[1] not in stale}
+                self._condition_list_cache = {k: v for k, v in self._condition_list_cache.items() if k[1] not in stale}
 
     def _plugin_lookup(self, name, args, kwargs):
         """Run a baked lookup plugin; errors come back captured."""

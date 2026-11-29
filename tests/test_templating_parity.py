@@ -1939,6 +1939,7 @@ def test_modern_template_file_mapping_views(tmp_path):
     successful = {
         "keys": ("{{ data.keys() }}", b"['mode']"),
         "marker_type": ("{{ dict(mode=missing_member).items() | type_debug }}", b"UndefinedMarker"),
+        "unused_filter_branch": ("{{ true | ternary('ready', missing_member) }}", b"ready"),
         "items": ("{{ dict(mode='ready').items() }}", b"[['mode', 'ready']]"),
         "mixed_values": ("prefix {{ dict(mode='ready').values() }}\n", b"prefix ['ready']\n"),
         "nested_items": ("{{ [dict(mode='ready').items()] }}", b"[[['mode', 'ready']]]"),
@@ -1963,6 +1964,7 @@ def test_modern_template_file_mapping_views(tmp_path):
     }
     rejected = {
         "undefined_call": "{{ dict(mode=missing_member).keys() }}",
+        "used_filter_branch": "{{ false | ternary('ready', missing_member) }}",
         "undefined_copy": "{{ {'mode': missing_member}.values().copy() | string }}",
         "undefined_dict_items": "{{ dict(mode=missing_member).items() }}",
         "hard_error": "{{ dict(mode=undef(123)).keys() | default('ready') }}",
