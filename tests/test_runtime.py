@@ -1604,6 +1604,42 @@ def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, f
     assert templater.render_string(unused, {"nested_alias": alias}, file_newline="\n") == 1
 
 
+def test_modern_file_view_preserves_mutable_member_with_undefined(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    text = (
+        "{% set saved = {'mode': nested_alias}.values() | list %}"
+        "{% set _ = nested_alias.append('later') %}"
+        "{{ saved[0][-1] | default('safe') }}"
+    )
+    assert templater.render_string(text, {"nested_alias": "{{ [missing] }}"}, file_newline="\n") == "later"
+
+
+def test_modern_file_view_does_not_visit_shared_nested_values(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    seen = []
+    original = runtime._file_undefined
+
+    def file_undefined(value):
+        if type(value) is int:
+            seen.append(value)
+        return original(value)
+
+    monkeypatch.setattr(runtime, "_file_undefined", file_undefined)
+    text = (
+        "{% set ns = namespace(x=[0]) %}"
+        "{% for _ in range(5) %}{% set ns.x = [ns.x, ns.x] %}{% endfor %}"
+        "{{ {'x': ns.x}.values() | length }}"
+    )
+    assert templater.render_string(text, {}, file_newline="\n") == 1
+    assert not seen
+
+
 def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
     from ansiroll import runtime
 

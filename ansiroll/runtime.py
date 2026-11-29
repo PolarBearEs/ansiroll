@@ -34,6 +34,7 @@ from collections.abc import Generator, ItemsView, KeysView, MappingView, Mutable
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
+from threading import local
 from numbers import Number
 from types import BuiltinMethodType
 
@@ -4070,6 +4071,9 @@ def _undefined_hint(hint, obj, name):
     return hint
 
 
+_file_marker_context = local()
+
+
 class _AnsirollUndefined(jinja2.ChainableUndefined):
     """Ansible's undefined: attribute/item access chains (keeping the first
     failure), but using the value -- str(), iteration, truth, comparison,
@@ -4090,6 +4094,8 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
         self._fail_with_undefined_error()
 
     def __repr__(self):
+        if getattr(_file_marker_context, "active", False):
+            self._fail_with_undefined_error()
         if _core_at_least(2, 10) and not _core_at_least(2, 13):
             return "AnsibleUndefined"
         return jinja2.Undefined.__repr__(self)
@@ -4309,29 +4315,6 @@ def _file_undefined(value):
     return value
 
 
-def _file_view_member(value, active=None):
-    # Alias expressions can return ordinary containers holding markers from
-    # their own environment. Inspect only concrete members so lazy containers
-    # still resolve their bindings on demand.
-    kind = type(value)
-    if kind not in (dict, list, tuple):
-        return _file_undefined(value)
-    if active is None:
-        active = set()
-    marker = id(value)
-    if marker in active:
-        return value
-    active.add(marker)
-    try:
-        original = value.values() if kind is dict else value
-        members = [_file_view_member(member, active) for member in original]
-        if all(previous is current for previous, current in zip(original, members)):
-            return value
-        return dict(zip(value, members)) if kind is dict else kind(members)
-    finally:
-        active.remove(marker)
-
-
 def _file_update_pairs(mapping, source):
     # Dict update consumes positional entries one at a time. A self-reference
     # sees the entries already applied, unlike keyword arguments.
@@ -4378,8 +4361,9 @@ class _FileContext(_AnsirollContext):
             return _deferred_file_error(error)
         if isinstance(result, MappingView):
             try:
-                # A captured view may never be read by the template.
-                return [_file_view_member(member) for member in result]
+                # Snapshot the entries without copying the members. A
+                # captured view can outlive a mutation of one of its values.
+                return [_file_undefined(member) for member in result]
             except Exception as error:
                 return _deferred_file_error(error)
         return _file_undefined(result)
@@ -4863,6 +4847,10 @@ class _Templater:
         alias = previous_interpolation is not None and isinstance(text, (_TaskVarTemplate, _PlayVarTemplate))
         if alias:
             self._untrusted_task_interpolation = False
+        native_file = file_newline is not None and not _legacy_templating()
+        if native_file:
+            previous_file_marker = getattr(_file_marker_context, "active", False)
+            _file_marker_context.active = True
         try:
             # A Python plugin can read an alias that starts a nested template.
             # Its Jinja expressions still need lazy hostvars entries.
@@ -4880,6 +4868,8 @@ class _Templater:
                 else:
                     self._observe_untrusted(result)
         finally:
+            if native_file:
+                _file_marker_context.active = previous_file_marker
             if alias:
                 self._untrusted_task_interpolation |= previous_interpolation
             # A nested render (a lazily templated variable, a lookup term)
