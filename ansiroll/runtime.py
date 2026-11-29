@@ -7364,7 +7364,10 @@ class Runtime:
                 fallback = fallback.fallback
             if key == "become_override":
                 # Core validates the restored keyword before applying inventory
-                # settings. An apply binding can supply an include-time value.
+                # settings. When the apply keyword itself was omitted, an
+                # ordinary child still renders its inherited keyword.
+                if applied_omit:
+                    fallback = self._execution_flag_value(fallback, ctx)
                 try:
                     value = fallback is not None and _boolean(fallback, strict=True)
                 except TypeError as ex:

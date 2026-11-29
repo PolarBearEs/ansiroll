@@ -6625,6 +6625,8 @@ def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch)
     ("block-inventory", "  become: '{{ omit }}'\n", []),
     ("apply", "  become: '{{ omit }}'\n", [False]),
     ("apply-null", "  become: '{{ omit }}'\n", [False]),
+    ("apply-omit-in-block", "", [False]),
+    ("apply-omit-in-block", "  become: '{{ omit }}'\n", []),
     ("role-apply", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-native-omit", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-context", "  become: '{{ omit }}'\n", [False]),
@@ -6657,7 +6659,11 @@ def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypat
     else:
         (tmp_path / "child.yml").write_text(child)
         apply_value = "none" if scope == "apply-null" else "mode"
+        if scope == "apply-omit-in-block":
+            apply_value = "omit"
         tasks = "- include_tasks:\n    file: child.yml\n    apply: {become: '{{ %s }}'}\n" % apply_value
+        if scope == "apply-omit-in-block":
+            tasks = "- block:\n" + textwrap.indent(tasks, "    ") + "  become: '{{ mode }}'\n"
     playbook = tmp_path / "play.yml"
     playbook.write_text("- hosts: localhost\n  gather_facts: false\n  vars: {mode: false}\n  tasks:\n"
                         + textwrap.indent(tasks, "    "))
