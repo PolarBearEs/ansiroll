@@ -6280,6 +6280,8 @@ class Runtime:
             return no_log, {}, {}, failure
         try:
             apply_ctx = self._check_mode_template_context(ctx)
+            if "become" in authored_flags and node.get("action") == "include_role" and node.get("search_path"):
+                apply_ctx["ansible_search_path"] = node["search_path"]
             flags = {
                 key: self._execution_flag_value(
                     value, apply_ctx if key == "become" and node.get("action") == "include_role" else ctx,
@@ -7416,7 +7418,7 @@ class Runtime:
                 # settings. When the apply keyword itself was omitted, an
                 # ordinary child still renders its inherited keyword.
                 if applied_omit:
-                    fallback = self._execution_flag_value(fallback, ctx)
+                    fallback = self._execution_flag_value(fallback, self._check_mode_template_context(ctx))
                 try:
                     value = fallback is not None and _boolean(fallback, strict=True)
                 except TypeError as ex:
