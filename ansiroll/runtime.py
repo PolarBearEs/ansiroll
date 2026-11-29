@@ -1421,6 +1421,10 @@ class _UnsupportedLookup(Exception):
     """No built-in implementation for this lookup plugin name."""
 
 
+class _FileLookupOptionError(TypeError):
+    """The file plugin rejected a strip option."""
+
+
 def _ansible_boolean(value):
     """ansible.module_utils.parsing.convert_bool.boolean(value, strict=False)."""
     if isinstance(value, bool):
@@ -1455,7 +1459,7 @@ _BOOLEANS_TRUE = frozenset(("y", "yes", "on", "1", "true", "t", 1))
 _BOOLEANS_FALSE = frozenset(("n", "no", "off", "0", "false", "f", 0))
 
 
-def _boolean(value, strict=False):
+def _boolean(value, strict=False, *, reject_unhashable=False):
     """Keyword/action-arg coercion: ansible.module_utils.parsing.convert_bool
     .boolean, which (unlike the `bool` filter) also accepts y/t and n/f."""
     if isinstance(value, bool):
@@ -1470,6 +1474,8 @@ def _boolean(value, strict=False):
         if not strict or value in _BOOLEANS_FALSE:
             return False
     except TypeError:
+        if reject_unhashable:
+            raise
         if not strict:
             return False
     raise TypeError("Invalid boolean value")
@@ -2037,9 +2043,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
     if name == "file":
+        # Core 2.14+ falls back to the option default for explicit null.
+        if kwargs.get("rstrip", True) is None and _core_at_least(2, 14):
+            kwargs = dict(kwargs, rstrip=True)
         vals = []
         lstrip = kwargs.get("lstrip", False)
         rstrip = kwargs.get("rstrip", True)
+        # Core 2.12 began treating these as typed lookup options.
+        if _core_at_least(2, 12):
+            # Core 2.19's non-strict conversion accepts unhashable values.
+            reject_unhashable = not _core_at_least(2, 19)
+            try:
+                lstrip = _boolean(lstrip, reject_unhashable=reject_unhashable)
+                rstrip = _boolean(rstrip, reject_unhashable=reject_unhashable)
+            except TypeError as error:
+                raise _FileLookupOptionError(str(error)) from error
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             for term in map(str, args):
@@ -2059,12 +2077,12 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     if os.path.exists(cand):
                         path = cand
                         break
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
                 text = f.read()
             if lstrip:
                 text = text.lstrip()
             if rstrip:
-                text = text.rstrip("\r\n")
+                text = text.rstrip()
             vals.append(text)
         return vals
     if name == "pipe":
@@ -4480,6 +4498,8 @@ class _Templater:
             # Lookup output is data and is never templated again.
             return _mark_unsafe(
                 _lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), k.get("wantlist", False))
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4499,6 +4519,8 @@ class _Templater:
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             return _mark_unsafe(
                 _query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), True)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
@@ -4506,6 +4528,17 @@ class _Templater:
             return _captured_jinja_error(e)
         except Exception as e:
             return _captured(str(e))
+
+    def _file_lookup_option_failure(self, name, error, mode, wantlist):
+        if mode not in ("warn", "ignore"):
+            return _captured(str(error))
+        if mode == "warn":
+            message = "An unhandled exception occurred while running the lookup plugin '%s': %s" % (name, error)
+            if self._runtime is None:
+                sys.stderr.write("[WARNING]: %s\n" % message)
+            else:
+                self._runtime.on_warning(message)
+        return [] if wantlist else None
 
     def _template_lookup_term(self, value):
         rendered = self._template_lookup_arg(value)
@@ -6070,6 +6103,8 @@ class Runtime:
         elif items is not None:
             result = {"changed": False, "skipped": True, "results": [],
                       "msg": "No items in the list"}
+            if _core_at_least(2, 21):
+                result["failed"] = False
         if result is None and items is None:
             result, ignore = self._task_gate(node, base_ctx)
             if result is None:
@@ -6098,6 +6133,7 @@ class Runtime:
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
+        unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
                 result = {"changed": False, "include": filename}
@@ -6128,10 +6164,12 @@ class Runtime:
                 legacy_failure = (result, ignored)
                 break
             # Older executors added loop metadata directly to the result before
-            # aggregating item status. Newer executors keep status separately.
-            if not _core_at_least(2, 21):
+            # aggregating item status and omitted failed on non-failing items.
+            # Unified results keep status separate and report failed explicitly.
+            if unified_results:
+                result.setdefault("failed", False)
+            else:
                 result.update(loop_vars)
-            result.setdefault("failed", False)
             stop = False
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
@@ -6140,13 +6178,13 @@ class Runtime:
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
-                    if not _core_at_least(2, 21):
+                    if not unified_results:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored)
                         break
                     result.update(failed=True, break_when_result=str(ex))
                     stop = True
                 else:
-                    if _core_at_least(2, 21):
+                    if unified_results:
                         result["break_when_result"] = stop
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
@@ -6166,25 +6204,32 @@ class Runtime:
                 aggregate, ignored = legacy_failure
                 aggregate_no_log = aggregate_no_log or include_no_log
                 selected.clear()
+                status = _status_of(aggregate)
             else:
                 failed = any(_result_failed(outcome) for _, outcome, _, _ in results)
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
-                aggregate = {"changed": False, "failed": failed,
+                aggregate = {"changed": False,
                              "results": [reported for _, _, reported, _ in results]}
+                reports_skipped = _core_at_least(2, 11)
+                if failed or unified_results:
+                    aggregate["failed"] = failed
                 if failed:
                     aggregate["msg"] = "One or more items failed"
-                elif skipped:
+                elif skipped and reports_skipped:
                     aggregate.update(skipped=True, msg="All items skipped")
                 else:
                     aggregate["msg"] = "All items completed"
-                ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+                # Core 2.10 counts an all-skipped loop even without a register flag.
+                status = "skipped" if skipped and not failed else _status_of(aggregate)
+                ignored = ignore_loop if unified_results else failed_items_ignored
+                if not skipped and reports_skipped and not unified_results:
+                    aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
-                    status = _status_of(outcome)
-                    if status != "ok":
-                        self.emit(node, status, reported, item=item, ignored=ignored, is_item=True,
+                    item_status = _status_of(outcome)
+                    if item_status != "ok":
+                        self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
-            status = _status_of(aggregate)
             if status != "ok":
                 self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
             if status == "failed":
