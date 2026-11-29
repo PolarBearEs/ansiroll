@@ -756,6 +756,68 @@ def test_standalone_delegated_facts_keep_authored_loopback_hosts_distinct(tmp_pa
     assert state["vars"]["hostvars"]["127.0.0.1"]["saved"] == "target"
 
 
+@pytest.mark.parametrize("hostvars", ['"{{ authored_hosts }}"', '{localhost: {kept: authored}}'])
+@pytest.mark.parametrize("looped", [False, True], ids=["single", "loop"])
+def test_standalone_first_delegated_loopback_uses_the_authored_host(tmp_path, hostvars, looped):
+    from ansiroll import compile_playbook
+
+    loop = "      loop: [first]\n" if looped else ""
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: HOSTVARS
+    authored_hosts:
+      localhost: {kept: authored}
+      unrelated: "{{ undefined_fixture }}"
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: 127.0.0.1
+      delegate_facts: true
+LOOP    - assert:
+        that:
+          - hostvars.localhost.saved == 'fixture'
+          - hostvars.localhost.kept == 'authored'
+          - hostvars['127.0.0.1'].kept == 'authored'
+""".replace("HOSTVARS", hostvars).replace("LOOP", loop))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)], env=dict(os.environ, ANSIROLL_HOST="fixture-runner"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_mixed_delegated_loop_preserves_explicit_cached_namespace(tmp_path):
+    from ansiroll import compile_playbook
+
+    playbook = tmp_path / "play.yml"
+    check = """    - assert:
+        that:
+          - ansible_facts.initial == 'kept'
+          - ansible_facts.fixture_value == 'fixture-local'
+          - hostvars.localhost.ansible_facts.fixture_value == 'localhost'
+"""
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {ansible_facts: {initial: kept}}
+    - set_fact:
+        fixture_value: "{{ item }}"
+        cacheable: true
+      delegate_to: "{{ item }}"
+      delegate_facts: "{{ item != 'fixture-local' }}"
+      loop: [fixture-local, localhost]
+""" + check + """- hosts: all
+  gather_facts: false
+  tasks:
+""" + check)
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)], env=dict(os.environ, ANSIROLL_HOST="fixture-runner"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("looped", [False, True], ids=["single", "loop"])
 @pytest.mark.parametrize("broken", [False, True], ids=["mapping", "error"])
 def test_standalone_resolves_templated_hosts_before_first_delegated_write(tmp_path, looped, broken):
@@ -832,14 +894,40 @@ def test_standalone_keeps_delegated_loop_facts_private_if_alias_validation_fails
     stats = json.loads(frames[STATS_MARKER])["stats"]
     state = json.loads(frames[STATE_MARKER])["vars"]
     assert stats["ignored"] == 1
-    assert state["attempt"]["failed"]
-    assert "division by zero" in state["attempt"]["msg"]
+    attempt = state["attempt"]
+    assert attempt["failed"]
+    assert any("division by zero" in item.get("msg", "") for item in [attempt, *attempt.get("results", [])])
     assert state["hostvars"] == "before {{ 1 / 0 }}"
     if include_local:
         assert state["fixture_value"] == "fixture-local"
         assert state["ansible_facts"]["fixture_value"] == "fixture-local"
     else:
         assert "fixture_value" not in state
+
+
+def test_standalone_loop_commit_discards_writes_if_staged_alias_resolution_fails(monkeypatch):
+    from ansiroll.runtime import Runtime
+
+    runtime = Runtime({}, "", {"inventory_hostname": "fixture-runner"}, standalone_delegated_facts={})
+    task = {"action": "set_fact"}
+    resolve = runtime._delegated_fact_host
+
+    def fail_after_first_write(target):
+        if target == "127.0.0.1" and runtime._standalone_delegated_facts:
+            raise ValueError("synthetic staged alias failure")
+        return resolve(target)
+
+    monkeypatch.setattr(runtime, "_delegated_fact_host", fail_after_first_write)
+    pending = [
+        (None, {"ansible_facts": {"local_fixture": True}}, False, None),
+        ("localhost", {"ansible_facts": {"remote_fixture": 1}}, False, None),
+        ("127.0.0.1", {"ansible_facts": {"remote_fixture": 2}}, False, None),
+    ]
+    with pytest.raises(ValueError, match="synthetic staged alias failure"):
+        runtime._commit_loop_facts(task, pending, True, None)
+    assert runtime._standalone_delegated_facts == {}
+    assert "hostvars" not in runtime.vars
+    assert runtime.vars["local_fixture"] is True
 
 
 def test_standalone_raw_state_replays_saved_delegated_facts_when_setup_fails(monkeypatch, capsys):

@@ -7277,6 +7277,7 @@ class Runtime:
         live_namespace_overrides = self._delegated_ansible_facts_overrides
         live_delegated = self._standalone_delegated_facts
         staged_vars = live_vars.copy()
+        staged_overrides = live_overrides.copy()
         namespace = live_vars.get("ansible_facts")
         if isinstance(namespace, dict) and any(
             result.get("_ansible_facts_cacheable") and (
@@ -7287,7 +7288,8 @@ class Runtime:
                 staged_vars["ansible_facts"] = _container_snapshot(namespace, inventory=False)
             else:
                 staged_vars["ansible_facts"] = dict(dict.items(namespace))
-        staged_overrides = live_overrides.copy()
+            if live_overrides.get("ansible_facts") is namespace:
+                staged_overrides["ansible_facts"] = staged_vars["ansible_facts"]
         staged_state = live_state.copy() if live_state is not None else None
         staged_namespace_overrides = live_namespace_overrides.copy()
         staged_rescue = [] if rescue_overrides is not None else None
@@ -7443,19 +7445,23 @@ class Runtime:
                         target = None
                     elif not isinstance(target, str) or not target:
                         raise ValueError("delegate_to must resolve to a nonempty host name")
-                fact_host = self._delegated_fact_host(target) if delegate_facts else None
-                if self.delegate_on_target and fact_host is not None:
+                if self.delegate_on_target and delegate_facts and target is not None:
                     raise ValueError("delegate_facts is incompatible with ansiroll_delegate_on_target")
                 hostvars = self.vars.get("hostvars")
+                first_hosts = None
                 if (self._standalone_delegated_facts is not None and not self._standalone_delegated_facts
-                        and fact_host is not None and fact_host != self.host and fact_host not in _LOCALHOST_NAMES
+                        and delegate_facts and target is not None
+                        and (target != self.host or target in _LOCALHOST_NAMES)
                         and _looks_templated(hostvars) and not isinstance(hostvars, _NO_TEMPLATE)):
                     # The first write has no replay view yet. Validate the
                     # authored mapping while task errors can still be handled.
                     hosts = self.templater.resolve_variable("hostvars", hostvars, ctx, strict=True)
                     if _is_undef(hosts):
                         hosts._fail_with_undefined_error()
-                    fact_host_present = isinstance(hosts, dict) and fact_host in hosts
+                    first_hosts = hosts if isinstance(hosts, dict) else {}
+                fact_host = self._delegated_fact_host(target, hostvars=first_hosts) if delegate_facts else None
+                if first_hosts is not None and fact_host not in _LOCALHOST_NAMES:
+                    fact_host_present = fact_host in first_hosts
                 concrete = dict(concrete, delegate_to=target, delegate_facts=bool(fact_host))
             except Exception as ex:
                 return {"failed": True, "changed": False,
@@ -8911,10 +8917,11 @@ class Runtime:
                 if key not in self._play_var_names and key not in self._include_vars_layer
                 and key not in self._set_fact_overrides and key not in self.extra_vars}
 
-    def _delegated_fact_host(self, target):
+    def _delegated_fact_host(self, target, *, hostvars=None):
         if target not in _LOCALHOST_NAMES:
             return target
-        hostvars = self.vars.get("hostvars") or {}
+        if hostvars is None:
+            hostvars = self.vars.get("hostvars") or {}
         if isinstance(hostvars, _StandaloneHostVarsBinding):
             # A delegated write needs the actual authored host identities.
             hostvars = hostvars.resolve(self, self.ctx())
