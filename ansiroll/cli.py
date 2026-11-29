@@ -578,8 +578,9 @@ def _file_diagnostic_stats(paths):
         except OSError as ex:
             if ex.errno not in (errno.ENAMETOOLONG, errno.ELOOP):
                 raise
-            # Finish checking the other destinations before reporting this error.
-            path_error = path_error or ex
+            # A bad manifest path must fail after the Python output is written.
+            if name == "output path":
+                path_error = ex
             info = None
         destinations.append((name, path, info, None))
     return destinations, path_error

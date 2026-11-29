@@ -293,6 +293,31 @@ def test_file_compile_reports_invalid_destination(monkeypatch, tmp_path, capsys,
     assert capsys.readouterr().err.startswith("ansiroll: ")
 
 
+@pytest.mark.parametrize("path_error", [errno.ENAMETOOLONG, errno.ELOOP])
+@pytest.mark.parametrize("discard_diagnostics", [False, True])
+def test_file_compile_writes_python_before_invalid_manifest(tmp_path, path_error, discard_diagnostics):
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    if path_error == errno.ELOOP:
+        manifest.symlink_to(manifest.name)
+    else:
+        manifest = tmp_path / ("x" * 4096)
+    script = """
+import sys
+from ansiroll import cli
+
+cli.compile_playbook = lambda *a, **k: ('pass\\n', {'modules': [], 'fallback_tasks': []})
+raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1], '-m', sys.argv[2]], _standalone=True))
+"""
+    diagnostics = subprocess.DEVNULL if discard_diagnostics else subprocess.PIPE
+    result = subprocess.run([sys.executable, "-c", script, str(output), str(manifest)],
+                            stdout=diagnostics, stderr=diagnostics, text=True, timeout=10)
+    assert result.returncode == 2, result.stderr
+    assert output.read_text() == "pass\n"
+    if not discard_diagnostics:
+        assert os.strerror(path_error) in result.stderr
+
+
 def test_file_compile_rejects_stdout_alias_without_writable_stderr(tmp_path):
     output = tmp_path / "compiled.py"
     output.write_bytes(b"previous artifact\n")
