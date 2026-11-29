@@ -3874,8 +3874,11 @@ def _raise_captured_template_error(value):
         value._fail_with_undefined_error()
 
 
-def _preserve_captured_errors(function):
+def _preserve_captured_errors(function, *, evaluated=False):
+    @wraps(function)
     def checked(value, *args, **kwargs):
+        if evaluated and isinstance(value, _EvaluatedTemplateUndefined):
+            value._fail_with_undefined_error()
         _raise_captured_template_error(value)
         return function(value, *args, **kwargs)
 
@@ -5215,6 +5218,17 @@ class _Templater:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
+                elif not _core_at_least(2, 14):
+                    # Before Core 2.14, evaluating an undefined alias fails
+                    # before it reaches a Jinja test or default filter.
+                    file_env.filters = ChainMap({
+                        name: _preserve_captured_errors(env.filters[name], evaluated=True)
+                        for name in ("d", "default")
+                    }, env.filters)
+                    file_env.tests = ChainMap({
+                        name: _preserve_captured_errors(env.tests[name], evaluated=True)
+                        for name in ("defined", "undefined")
+                    }, env.tests)
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None

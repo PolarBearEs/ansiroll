@@ -2961,6 +2961,47 @@ class LookupModule(LookupBase):
     assert output.read_bytes() == expected_content
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core resolves variable errors before file defaults")
+@pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
+@pytest.mark.parametrize(("expression", "eager", "lazy"), [
+    ("absent | default('fixture')", "'fixture'", "'fixture'"),
+    ("present[9] | default('fixture')", "'fixture'", "'fixture'"),
+    ("broken[0] | default('fixture')", None, "'fixture'"),
+    ("broken_map.child | d('fixture')", None, "'fixture'"),
+    ("broken_scalar | default('fixture')", None, "'fixture'"),
+    ("broken_scalar is defined", None, "False"),
+    ("broken_scalar is undefined", None, "True"),
+])
+def test_legacy_template_defaults_distinguish_evaluated_errors(tmp_path, delegated, expression, eager, lazy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    present: [ready]
+    broken: ["{{ absent | lower }}"]
+    broken_map: {child: "{{ absent | lower }}"}
+    broken_scalar: "{{ absent | lower }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else ""),
+                  {"sample.j2": "{{ {('north', 2): " + expression + "} }}"})
+    output = tmp_path / "rendered.txt"
+    original = b"existing content\n"
+    output.write_bytes(original)
+    native = _ansible(path, tmp_path)
+    rendered = lazy if Version(__version__) >= Version("2.14") else eager
+    expected = ("{('north', 2): " + rendered + "}").encode() if rendered is not None else original
+    assert native[1][3] == ("0" if rendered is not None else "1")
+    assert output.read_bytes() == expected
+
+    output.write_bytes(original)
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual[1] == native[1]
+    assert output.read_bytes() == expected
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy tuple-key text output")
 @pytest.mark.parametrize("failure", ["sequence-lookup", "undefined-evaluation"])
 @pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
