@@ -3748,10 +3748,20 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                     and (unknown_defaults or _contains_dynamic_value(decrypt) or bool(decrypt)))
     archive_patterns = []
     if live_archive:
-        literal_loop = (node["loop_var"], loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
-        # A runtime-templated loop variable cannot safely bind a finite list.
-        if literal_loop is None or (isinstance(literal_loop[0], str) and literal_loop[0].isidentifier()):
-            parsed = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=literal_loop)
+        loop_var = node.get("loop_var", "item")
+        index_var = node.get("index_var") if loop is not None else None
+        if isinstance(index_var, dict):
+            index_var = index_var.get("__ansiroll_unsafe__", index_var)
+        if index_var == "":
+            index_var = None
+        loop_names = (loop_var,) if index_var is None else (loop_var, index_var)
+        # Unknown binding names could shadow variables in the source.
+        if loop is None or all(isinstance(name, str) and name.isidentifier()
+                               and name not in ("ansible_loop", "ansible_loop_var", "ansible_index_var")
+                               for name in loop_names):
+            literal_loop = (loop_var, loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
+            parsed = _linked_role_source_patterns(
+                src, allow_absolute=True, literal_loop=literal_loop, index_var=index_var)
             archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
     live_archive = bool(archive_patterns)
     if live_archive:
@@ -4456,7 +4466,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False):
     return dirs if tagged else [d for d, _ in dirs]
 
 
-def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None):
+def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None, index_var=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4480,7 +4490,13 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
     if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
-    bound_loop = literal_loop is not None and isinstance(literal_loop[0], str) and literal_loop[0] in referenced
+    index_names = {index_var, "ansible_index_var"} if index_var is not None else set()
+    if literal_loop is not None and not isinstance(literal_loop[0], str):
+        return None
+    if literal_loop is None and index_names & referenced:
+        return None
+    bound_loop = literal_loop is not None and bool(
+        ({literal_loop[0], "ansible_loop_var", "ansible_loop"} | index_names) & referenced)
     exact_only = complete_statement or bound_loop or (
         literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
     scalar_types = (str, int, float)
@@ -4506,6 +4522,8 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
     def expand_assignment(node, bindings):
         target = node.target
         if not isinstance(target, nodes.Name):
+            if allow_absolute:
+                raise ValueError("unsupported archive source assignment")
             unknown = {name.name: "\0" for name in target.find_all(nodes.Name)}
             return [("", {**bindings, **unknown})]
         if target.name not in referenced:
@@ -4526,8 +4544,12 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
                 try:
                     values = expand(node.body, bindings)
                 except ValueError:
+                    if allow_absolute:
+                        raise
                     # Captured output does not otherwise affect the path.
                     pass
+            elif allow_absolute:
+                raise ValueError("unsupported archive source capture filter")
         return [("", {**bindings, target.name: value}) for value, _ in values]
 
     def test_truth(test, bindings):
@@ -4564,6 +4586,8 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
             # when combined with the rest of a path.
             return [("", bindings)]
         if isinstance(node, nodes.TemplateData):
+            if allow_absolute and has_unknown(node.data):
+                raise ValueError("NUL in linked source literal")
             return [(node.data, bindings)]
         if isinstance(node, nodes.Const) and isinstance(node.value, str):
             if allow_absolute and "\0" in node.value:
@@ -4572,6 +4596,8 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
         if isinstance(node, nodes.Name):
             return [(str(bindings.get(node.name, "\0")), bindings)]
         if isinstance(node, nodes.Add):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
             if exact_only:
                 return [("\0", bindings)]
             # When an operand is a string, a successful addition preserves its
@@ -4595,13 +4621,21 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
             branches = (node.expr1, node.expr2) if truth is None else (node.expr1 if truth else node.expr2,)
             return [path for branch in branches for path in expand_node(branch, bindings)]
         if isinstance(node, nodes.Expr):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
             return [("\0", bindings)]
         raise ValueError("unsupported linked source statement")
 
     bindings = ({},)
     if bound_loop:
         name, values = literal_loop
-        bindings = ({name: value} for value in values if isinstance(value, scalar_types) and not has_unknown(value))
+        bindings = []
+        for index, value in enumerate(values):
+            item = value if isinstance(value, scalar_types) and not has_unknown(value) else "\0"
+            current = {name: item, "ansible_loop_var": name}
+            if index_var is not None:
+                current.update({index_var: index, "ansible_index_var": index_var})
+            bindings.append(current)
     try:
         candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
@@ -4617,8 +4651,16 @@ def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        # Ansible's search order can depend on the spelling before normalization.
-        pattern = candidate if allow_absolute and "\0" not in candidate else _linked_role_source_pattern(candidate)
+        if allow_absolute and "\0" not in candidate:
+            pattern = candidate
+        elif allow_absolute:
+            # Preserve every literal character so matching and Ansible lookup use the same spelling.
+            if not candidate.strip("\0"):
+                continue
+            tokens = tuple(part for part in re.split("(\0)", candidate) if part)
+            pattern = [(tokens, False)]
+        else:
+            pattern = _linked_role_source_pattern(candidate)
         patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 

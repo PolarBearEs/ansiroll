@@ -1580,7 +1580,7 @@ def test_selected_vault_source_honors_decrypt_option(tmp_path, action, decrypt, 
 
 @pytest.mark.parametrize("source_kind", [
     "vault-with-seed", "vault-without-seed", "vault-block", "vault-literal-loop",
-    "vault-custom-loop", "vault-loop-block", "vault-numeric-loop-block", "vault-complete-block",
+    "vault-custom-loop", "vault-loop-block", "vault-numeric-loop-block", "vault-complete-block", "vault-index-loop",
     "plaintext", "remote", "templated-remote",
 ])
 def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path, source_kind):
@@ -1603,17 +1603,17 @@ def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path
         (files / "seed.zip").write_bytes(data)
     remote = source_kind in ("remote", "templated-remote")
     vault_source = source_kind.startswith("vault-")
-    live = files / "live.zip"
+    live = files / ("live-0.zip" if source_kind == "vault-index-loop" else "live.zip")
     if not vault_source:
         live.write_bytes(data)
     ciphertext = VaultLib([("default", secret)]).encrypt(data, secret=secret)
     playbook = tmp_path / "pb.yml"
     write_archive = """    - copy:
         content: "{{ ciphertext }}"
-        dest: "{{ playbook_dir }}/files/live.zip"
+        dest: "{{ playbook_dir }}/files/%s"
         decrypt: false
       no_log: true
-"""
+""" % live.name
     selector = ("{% if source_name == 'live' %}live{% else %}seed{% endif %}" if source_kind == "vault-block"
                 else "{{ source_name }}")
     source = "{{ playbook_dir }}/files/" + selector + ".zip"
@@ -1631,6 +1631,9 @@ def test_unarchive_strategy_selects_live_archive_with_vault_credentials(tmp_path
         loop = "\n      loop: [7]"
     elif source_kind == "vault-complete-block":
         source = "{% if source_name == 'live' %}files/live.zip{% else %}files/seed.zip{% endif %}"
+    elif source_kind == "vault-index-loop":
+        source = "files/live-{{ archive_index }}.zip"
+        loop = "\n      loop: [selected]\n      loop_control: {index_var: archive_index}"
     remote_option = '"{{ use_remote }}"' if source_kind == "templated-remote" else str(remote).lower()
     playbook.write_text("""- hosts: localhost
   gather_facts: false
@@ -3199,6 +3202,36 @@ def test_literal_numeric_loop_archive_patterns_keep_scalar_types():
            "{% if archive_id == 7 %}number{% else %}text{% endif %}-{{ archive_id }}.zip")
     _, patterns = _linked_role_source_patterns(src, allow_absolute=True, literal_loop=("item", [7, "7"]))
     assert [pattern for _, pattern in patterns] == ["files/number-7.zip", "files/text-7.zip"]
+
+
+def test_live_archive_wildcard_retains_literal_path_spelling():
+    from ansiroll.loader import _linked_role_source_matches, _linked_role_source_patterns
+
+    _, ((_, pattern),) = _linked_role_source_patterns("./archives//{{ name }}.zip", allow_absolute=True)
+    assert _linked_role_source_matches(pattern, "./archives//fixture.zip")
+    assert not _linked_role_source_matches(pattern, "archives/fixture.zip")
+
+
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ name | basename }}",
+    "archives/{{ name | lower }}.zip",
+    "archives/{{ paths.current }}.zip",
+    "{% set path = name | lower %}archives/{{ path }}.zip",
+])
+def test_live_archive_rejects_output_without_known_shape(source):
+    from ansiroll.loader import _linked_role_source_patterns
+
+    assert _linked_role_source_patterns(source, allow_absolute=True) is None
+
+
+def test_literal_archive_loop_preserves_original_indices():
+    from ansiroll.loader import _linked_role_source_patterns
+
+    source = "archives/{% if archive_index == 0 %}first{% else %}next{% endif %}-{{ archive_index }}.zip"
+    _, patterns = _linked_role_source_patterns(
+        source, allow_absolute=True, literal_loop=("item", [{"label": "first"}, "second"]), index_var="archive_index")
+    assert [pattern for _, pattern in patterns] == ["archives/first-0.zip", "archives/next-1.zip"]
 
 
 @pytest.mark.parametrize(("literal_directory", "prefix"), [("", "alias/"), ("alias", "/")])

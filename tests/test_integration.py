@@ -5932,6 +5932,47 @@ def test_strategy_does_not_schedule_live_archive_for_unresolved_literal_loop_bin
     assert "_live_archive_source_patterns" not in node
 
 
+def test_strategy_checks_wildcard_archive_spelling_before_source_lookup(monkeypatch):
+    from ansible.errors import AnsibleError
+    from ansiroll import loader
+
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "./archives/{{ name }}.zip"}}
+    requested = []
+
+    def lookup_source(search_path, subdir, path):
+        requested.append(path)
+        raise AnsibleError("mock source is absent")
+
+    task = SimpleNamespace(
+        _loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()]), path_dwim_relative_stack=lookup_source),
+        action="unarchive", get_search_path=lambda: [],
+    )
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    read = _load_strategy_module().StrategyModule._read_controller_source
+    for path in ("./archives/fixture.zip", "archives/fixture.zip"):
+        assert "error" in read(path, role_task=task, archive_decrypt=False,
+                               archive_patterns=node["_live_archive_source_patterns"])
+    assert requested == ["./archives/fixture.zip"]
+
+
+@pytest.mark.parametrize(("index_var", "loop", "expected"), [
+    ("archive_index", ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ({"__ansiroll_unsafe__": "archive_index"}, ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ("{{ index_name }}", ["first", "second"], None),
+    ("archive_index", "{{ entries }}", None),
+])
+def test_strategy_live_archive_policy_uses_only_known_loop_indices(monkeypatch, index_var, loop, expected):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "archives/{{ archive_index }}.zip"},
+            "loop": loop, "loop_var": "item", "index_var": index_var}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    assert node.get("_live_archive_source_patterns") == expected
+
+
 @pytest.mark.parametrize("action", ["copy", "template"])
 def test_strategy_preserves_runtime_created_source_mode(tmp_path, action):
     delegation = "      delegate_to: localhost" if action == "template" else ""

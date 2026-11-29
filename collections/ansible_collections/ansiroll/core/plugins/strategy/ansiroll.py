@@ -804,9 +804,9 @@ class StrategyModule(StrategyBase):
         if archive_decrypt is not None:
             from ansiroll.loader import _linked_role_source_matches
 
-            if role_task is None or not isinstance(path, str) or ".." in path.split(os.sep) or not any(
+            if role_task is None or not isinstance(path, str) or "\0" in path or ".." in path.split(os.sep) or not any(
                     (pattern == path if isinstance(pattern, str)
-                     else _linked_role_source_matches(pattern, os.path.normpath(path)))
+                     else _linked_role_source_matches(pattern, path))
                     for pattern in archive_patterns):
                 return {"error": "controller archive %r does not match the task's src" % path}
         try:
