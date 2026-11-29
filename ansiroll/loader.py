@@ -180,6 +180,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                     "config": sorted(set(node["controller_config"]) | set(lookups.get("config", ())) | scoped["config"]),
                     "env_values": {name: os.environ[name] for name in sorted(scoped_env) if name in os.environ},
                     "config_values": _controller_config_values(scoped["config"]),
+                    "plugin_config": lookups.get("plugin_config", {}),
                     "file": files,
                     "file_errors": file_errors,
                 }
@@ -354,8 +355,8 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
     timeout_names = set(runtime["names"]) if runtime is not None else set()
     setup_names = set()
     computed = set()
-    setup_lookups = {"env": set(), "config": set()}
-    unrelated_lookups = {"env": set(), "config": set()}
+    setup_lookups = {"env": set(), "config": set(), "plugin_config": set()}
+    unrelated_lookups = {"env": set(), "config": set(), "plugin_config": set()}
     setup_sources = []
     legacy = _core_version() < (2, 19)
     for option, value in (scoped_options or {}).items():
@@ -456,6 +457,8 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
         "vars_file_magic": _tag_untrusted({key: magic[key] for key in sorted(selector_names & magic.keys())}),
     }
     if scoped_options:
+        setup_lookups["plugin_config"] = _capture_setup_plugin_config(
+            play, setup_lookups["plugin_config"] | unrelated_lookups.pop("plugin_config"), lookup_scope)
         setup_lookups["unrelated_defaults"] = unrelated_lookups
         result["_setup_controller_lookups"] = setup_lookups
         result["gather_setup_scope"] = _tag_untrusted({
@@ -469,6 +472,29 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
                                  else [play._loader.get_basedir()]),
         })
     return result
+
+
+def _capture_setup_plugin_config(play, requests, variables):
+    """Snapshot only the explicitly requested plugin options."""
+    from ansible.errors import AnsibleError
+    from ansible.plugins import loader as plugin_loader
+
+    if not requests or _core_version() < (2, 12):
+        return {}
+    plugin = plugin_loader.lookup_loader.get("ansible.builtin.config", loader=play._loader)
+    if plugin is None:
+        return {}
+    with_origin = _core_version() >= (2, 16)
+    captured = {}
+    for plugin_type, plugin_name, term in sorted(requests):
+        try:
+            values = plugin.run([term], variables=variables, plugin_type=plugin_type, plugin_name=plugin_name,
+                                show_origin=with_origin, on_missing="skip")
+        except AnsibleError:
+            continue
+        entry = (values[0] if with_origin else [values[0], None]) if values else None
+        captured.setdefault(plugin_type, {}).setdefault(plugin_name, {})[term] = entry
+    return captured
 
 
 def _capture_setup_files(play, terms_by_alias):
@@ -564,6 +590,18 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                 alias = call.args[0].value
                 plugin = _setup_builtin_lookup(alias)
                 if plugin in lookups:
+                    if plugin == "config" and any(
+                            option.key in ("plugin_type", "plugin_name") for option in call.kwargs):
+                        options = {option.key: option.value for option in call.kwargs}
+                        plugin_type = options.get("plugin_type")
+                        plugin_name = options.get("plugin_name")
+                        if ("plugin_config" in lookups and isinstance(plugin_type, nodes.Const)
+                                and isinstance(plugin_type.value, str) and isinstance(plugin_name, nodes.Const)
+                                and isinstance(plugin_name.value, str)):
+                            lookups["plugin_config"].update(
+                                (plugin_type.value, plugin_name.value, arg.value) for arg in call.args[1:]
+                                if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                        continue
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))

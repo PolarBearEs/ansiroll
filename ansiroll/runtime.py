@@ -2123,6 +2123,10 @@ class _SetupLookupError(ValueError):
     pass
 
 
+class _SetupLookupUndefined(_SetupLookupError, jinja2.UndefinedError):
+    """An eager lookup failure handled by the enclosing setup template."""
+
+
 def _legacy_setup_supports_lookup(name):
     namespace, _, short = name.rpartition(".")
     local = short in ("vars", "list", "items", "flattened", "together", "dict", "nested", "indexed_items")
@@ -2166,7 +2170,10 @@ def _lookup_values(name, args, kwargs, ctx=None):
         setup_lookups = setup_lookups or {}
     if setup_lookups is not None and name in ("env", "config", "file") and not _setup_builtin_lookup(qualified_name):
         raise _UnsupportedLookup(qualified_name)
-    if setup_lookups is not None and name in ("env", "config") and "default" not in kwargs:
+    plugin_type = kwargs.get("plugin_type")
+    plugin_name = kwargs.get("plugin_name")
+    plugin_config = name == "config" and _core_at_least(2, 12) and (plugin_type or plugin_name)
+    if setup_lookups is not None and name in ("env", "config") and "default" not in kwargs and not plugin_config:
         known = setup_lookups.get(name, ())
         if any(str(term) not in known for term in args):
             raise ValueError("setup requires an uncaptured controller %s value; pass the option's input through "
@@ -2191,6 +2198,9 @@ def _lookup_values(name, args, kwargs, ctx=None):
         controller_env = ctx.get("__ansiroll_controller_env")
         if setup_lookups is not None:
             controller_env = {**(controller_env or {}), **setup_lookups.get("env_values", {})}
+        if (_LEGACY_SETUP_TEMPLATE in ctx and _core_at_least(2, 13) and _is_undef(default)
+                and any(str(term) not in controller_env for term in args)):
+            raise _SetupLookupUndefined(default._undefined_message)
         if isinstance(controller_env, dict):
             return [controller_env.get(str(a), default) for a in args]
         return [os.environ.get(str(a), default) for a in args]
@@ -2200,7 +2210,18 @@ def _lookup_values(name, args, kwargs, ctx=None):
         )
         if setup_lookups is not None:
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
-        if _LEGACY_SETUP_TEMPLATE in ctx:
+        if plugin_config and setup_lookups is not None:
+            if not (isinstance(plugin_type, str) and plugin_type and isinstance(plugin_name, str) and plugin_name):
+                error = ValueError("Both plugin_type and plugin_name are required, cannot use one without the other")
+                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                    return None
+                raise error
+            plugin_options = setup_lookups.get("plugin_config", {}).get(plugin_type, {}).get(plugin_name, {})
+            if any(str(term) not in plugin_options for term in args):
+                raise _SetupLookupError("setup requires an uncaptured controller config option for %s plugin %r"
+                                        % (plugin_type, plugin_name))
+            controller_config = {term: pair for term, pair in plugin_options.items() if pair is not None}
+        if _LEGACY_SETUP_TEMPLATE in ctx or (plugin_config and setup_lookups is not None):
             mode = kwargs.get("on_missing", "error")
             raw_mode = not _core_at_least(2, 12)
             if raw_mode and isinstance(mode, str):
@@ -2215,14 +2236,15 @@ def _lookup_values(name, args, kwargs, ctx=None):
             values = []
             for term in map(str, args):
                 if term in controller_config:
-                    value = controller_config[term]
-                    values.append((value, None) if show_origin else value)
+                    value = tuple(controller_config[term]) if plugin_config else (controller_config[term], None)
+                    values.append(value if show_origin else value[0])
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
                 elif mode == "error":
                     error = ValueError("Unable to find setting %s" % term)
                     if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
                         return None
+                    raise error
             return values
         if isinstance(controller_config, dict):
             return [controller_config.get(str(a)) for a in args]
@@ -4665,8 +4687,11 @@ class _Templater:
             # A Python plugin can read an alias that starts a nested template.
             # Its Jinja expressions still need lazy hostvars entries.
             with self._plugin_arg_scope(None):
-                result = self._render_string(
-                    text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                try:
+                    result = self._render_string(
+                        text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                except _SetupLookupUndefined as error:
+                    result = _captured_jinja_error(error)
             if legacy_setup:
                 config = ctx.get("__ansiroll_controller_config", {})
                 if config.get("DEFAULT_UNDEFINED_VAR_BEHAVIOR") is False:
