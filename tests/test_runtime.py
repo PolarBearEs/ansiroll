@@ -48,6 +48,31 @@ def test_legacy_inline_key_view_does_not_resolve_unused_values(monkeypatch, nati
     assert observed == []
 
 
+def test_legacy_native_provenance_scans_only_for_markable_results(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    templater = Runtime({}, "", {}).templater
+    source = [0] * 250 + [runtime._UntrustedConditionValue("literal")]
+    ctx = {"source": source, "length": "{{ source | length }}",
+           "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True}}
+    scan = runtime._contains_wire_types
+    scanned = []
+
+    def record_scan(value, scalar_types, *, raw_unsafe=False):
+        if raw_unsafe:
+            scanned.append(value)
+        return scan(value, scalar_types, raw_unsafe=raw_unsafe)
+
+    monkeypatch.setattr(runtime, "_contains_wire_types", record_scan)
+    assert templater.render_string("{{ source | length }}", ctx) == len(source)
+    assert scanned == []
+    result = templater.render_string("{{ length | string }}", ctx)
+    assert result == str(len(source))
+    assert isinstance(result, runtime._LegacyNativeUnsafeText)
+    assert len(scanned) == 1
+
+
 def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
     from ansiroll import runtime
 

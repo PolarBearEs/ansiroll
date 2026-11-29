@@ -4810,25 +4810,41 @@ class _Templater:
         return value
 
     def _observe_untrusted(self, value):
+        observed = self._legacy_inline_unsafe
         if isinstance(value, _UntrustedConditionValue):
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
-            if self._legacy_inline_unsafe is not None:
+            if observed is not None:
                 self._legacy_inline_unsafe = True
-        elif self._legacy_inline_unsafe is False and isinstance(value, (dict, list, tuple)):
-            # Native Core observes annotations in a container when resolving its
-            # name. Inspect raw members so unused lazy values stay unresolved.
-            self._legacy_inline_unsafe = _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True)
+        elif observed is not None and observed is not True and isinstance(value, (dict, list, tuple)):
+            if observed is False:
+                # Inspect raw members so unused lazy values stay unresolved.
+                self._legacy_inline_unsafe = _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True)
+            else:
+                observed[id(value)] = value
         return value
 
+    def _legacy_inline_has_unsafe(self):
+        observed = self._legacy_inline_unsafe
+        return observed is True or isinstance(observed, dict) and any(
+            _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True) for value in observed.values())
+
     @contextmanager
-    def _track_legacy_inline_unsafe(self):
+    def _track_legacy_inline_unsafe(self, *, defer=False):
         previous = self._legacy_inline_unsafe
-        self._legacy_inline_unsafe = False
+        self._legacy_inline_unsafe = {} if defer else False
         try:
             yield
         finally:
-            self._legacy_inline_unsafe = None if previous is None else previous or self._legacy_inline_unsafe
+            observed = self._legacy_inline_unsafe
+            if previous is False and self._legacy_inline_has_unsafe():
+                previous = True
+            elif isinstance(previous, dict):
+                if observed is True:
+                    previous = True
+                elif isinstance(observed, dict):
+                    previous.update(observed)
+            self._legacy_inline_unsafe = previous
 
     def render_conditional_template(self, text, ctx, strict=False):
         # A rendered alias can lose its marker when combined with literal text.
@@ -5236,9 +5252,10 @@ class _Templater:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
                     self._expr_cache[expr_key] = compiled
                 if native_bare:
-                    with self._track_legacy_inline_unsafe():
+                    # Numeric and other non-text results cannot carry this marker.
+                    with self._track_legacy_inline_unsafe(defer=True):
                         result = compiled(ctx)
-                        if self._legacy_inline_unsafe and isinstance(result, _LegacyNativeText):
+                        if isinstance(result, _LegacyNativeText) and self._legacy_inline_has_unsafe():
                             result = _LegacyNativeUnsafeText(result)
                 else:
                     result = compiled(ctx)
