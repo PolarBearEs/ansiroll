@@ -4035,8 +4035,12 @@ def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, 
       when: ' {{ mapping.keys() }}'
     - debug: {msg: unexpected}
       when: ' {{ empty.keys() }}'
+    - debug: {msg: 'label={{ label | type_debug }}'}
+      vars:
+        label: ' {{ mapping.keys() }}'
+      when: '{{ label is string }}'
 """)
-    assert messages == ["populated"]
+    assert messages == ["populated", "label=str"]
     assert recap[4] == "1"
 
 

@@ -4272,7 +4272,7 @@ class _Templater:
         previous = self._untrusted_task_interpolation
         self._untrusted_task_interpolation = False
         try:
-            result = self.render_string(text, ctx, strict=strict)
+            result = self.render_string(text, ctx, strict=strict, conditional_output=True)
             # Resolve lazy members while tracking is still active. Computed
             # booleans, including assertion lists, need no expression parsing.
             if isinstance(result, (list, tuple)):
@@ -4293,7 +4293,8 @@ class _Templater:
             return _PlayVarScope(ctx, self, strict)
         return ctx
 
-    def render_string(self, text, ctx, _depth=0, strict=False, *, file_newline=None, file_options=(), file_header=False):
+    def render_string(self, text, ctx, _depth=0, strict=False, *,
+                      file_newline=None, file_options=(), file_header=False, conditional_output=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
@@ -4325,7 +4326,8 @@ class _Templater:
             # Its Jinja expressions still need lazy hostvars entries.
             with self._plugin_arg_scope(None):
                 result = self._render_string(
-                    text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                    text, ctx, strict, file_newline=file_newline, file_options=file_options,
+                    file_header=file_header, conditional_output=conditional_output)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
@@ -4541,7 +4543,8 @@ class _Templater:
                     pending.extend(value)
         return False
 
-    def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
+    def _render_string(self, text, ctx, strict=False, *,
+                       file_newline=None, file_options=(), file_header=False, conditional_output=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         native_keyword = check_mode_template is True
@@ -4666,7 +4669,8 @@ class _Templater:
             # the keys keeps unused mapping values lazy.
             if file_newline is None and isinstance(result, KeysView):
                 result = list(result)
-                if not tracking and _legacy_templating() and expr is not None and not legacy_bare and text != stripped:
+                if (not conditional_output and _legacy_templating() and expr is not None
+                        and not legacy_bare and text != stripped):
                     tokens = list(env.lex(text))
                     prefix = tokens[0][2] if tokens[0][1] == "data" else ""
                     suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
