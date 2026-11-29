@@ -47,6 +47,9 @@ STATS_MARKER = "__ANSIROLL_STATS__"
 _ANSIROLL_CORE_VERSION = None
 _ANSIROLL_INVENTORY_ADDRESS_PATTERNS = ()
 _GATHER_STRING_METHODS = {"split", "rsplit", "strip", "lstrip", "rstrip"}
+_INCLUDE_STRING_METHODS = _GATHER_STRING_METHODS | {
+    "lower", "upper", "casefold", "capitalize", "title", "swapcase", "replace",
+}
 
 
 def _core_at_least(major, minor, patch=0):
@@ -785,7 +788,7 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
         return True
     if isinstance(node, jinja2.nodes.Call) and isinstance(node.node, jinja2.nodes.Getattr):
         method = node.node.attr
-        if method in _GATHER_STRING_METHODS and node.dyn_args is None and node.dyn_kwargs is None:
+        if method in _INCLUDE_STRING_METHODS and node.dyn_args is None and node.dyn_kwargs is None:
             value = resolve(node.node.node)
             args = [resolve(arg) for arg in node.args]
             kwargs = {kw.key: resolve(kw.value) for kw in node.kwargs}
@@ -795,11 +798,25 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                     return getattr(str, method)(value, *args, **kwargs)
                 except (TypeError, ValueError, OverflowError):
                     return unknown
+    if isinstance(node, jinja2.nodes.Getattr):
+        from inspect import getattr_static
+
+        value = resolve(node.node)
+        if isinstance(value, dict) and getattr_static(value, node.attr, missing) is missing:
+            member = dict.get(value, node.attr, missing)
+            if not _looks_templated(member) or isinstance(member, _NO_TEMPLATE):
+                return member
     if isinstance(node, jinja2.nodes.Getitem):
         value = resolve(node.node)
         index = resolve(node.arg)
-        if isinstance(value, (str, list)) and isinstance(index, int) and -len(value) <= index < len(value):
-            return value[index]
+        if isinstance(value, dict) and isinstance(index, (str, int)):
+            member = dict.get(value, index, missing)
+        elif isinstance(value, (str, list, tuple)) and isinstance(index, int) and -len(value) <= index < len(value):
+            member = value[index]
+        else:
+            member = unknown
+        if not _looks_templated(member) or isinstance(member, _NO_TEMPLATE):
+            return member
     if isinstance(node, jinja2.nodes.Filter) and node.name in ("default", "d"):
         arguments = _selector_default_arguments(node)
         if arguments is None:
