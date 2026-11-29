@@ -711,6 +711,14 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
         return (legacy_setup_vars is not None and _is_magic_vars_lookup(node, bindings.get(id(node), {}))
                 and (not definite or unshadowed_builtin(node)))
 
+    def magic_vars_handles_errors(node):
+        for keyword in node.kwargs:
+            if keyword.key == "errors":
+                mode = resolve_key(keyword.value, () if resolve_aliases else None, lexical_only=retain_mutable)
+                return (mode in ("warn", "ignore") or mode is _UNRESOLVED_SELECTOR_KEY
+                        or mode is _MISSING_VARS_FILE_INPUT)
+        return False
+
     def magic_vars_key(node):
         # Keep literal local indexes even when controller values may change.
         key = literal_index(node)
@@ -945,6 +953,9 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
         elif magic_vars_lookup(root):
             for argument in (*root.args[1:], *(kw.value for kw in root.kwargs)):
                 pending.append((argument, ()))
+            if magic_vars_handles_errors(root):
+                # Recovery modes evaluate the whole mapping inside the lookup.
+                yield from ((name, ()) for name in legacy_setup_vars)
             path = tuple(reversed(path)) + suffix
             if path and (path[0] in (0, -1)
                          or root.node.name != "lookup" and path[0] is computed_member):
@@ -1297,13 +1308,13 @@ def _mark_unsafe_key(key, **options):
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
                  preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False,
-                 preserve_native_text=False, *, fail_on_undefined=False):
+                 preserve_native_text=False, *, fail_on_undefined=False, resolve_setup_vars=False):
     """Deep-copy `value`, marking template-looking strings as never-templated."""
     if fail_on_undefined and _is_undef(value):
         value._fail_with_undefined_error()
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
         return value
-    if isinstance(value, _PlayVarView) and value._resolve_setup_vars:
+    if isinstance(value, _PlayVarView) and value._resolve_setup_vars and not resolve_setup_vars:
         return value
     if preserve_included_vars and isinstance(value, _IncludedVars):
         return value
@@ -5209,6 +5220,7 @@ class _Templater:
         ctx = self._current_ctx
         qualified_name = str(name)
         legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
+        mode = _setup_lookup_error_mode(kwargs.get("errors"))
         override = self._setup_lookup_override(name)
         if override is not None:
             if override not in self._lookup_sources and override not in self._lookup_loaded:
@@ -5233,14 +5245,17 @@ class _Templater:
             try:
                 value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
                 if legacy_setup:
+                    resolve_setup_vars = False
                     if key == "vars" and isinstance(value, _PlayVarView):
                         # Direct magic vars reads expose source text. The vars
                         # lookup resolves its selected variable before returning it.
                         value = _PlayVarView(dict.copy(value), value.scope, value._loop_snapshot,
                                              resolve_setup_vars=True)
-                    value = _mark_unsafe(value, fail_on_undefined=True)
+                        # Resolve inside this handler when lookup errors can
+                        # change the result to None or an empty query list.
+                        resolve_setup_vars = mode != "strict"
+                    value = _mark_unsafe(value, fail_on_undefined=True, resolve_setup_vars=resolve_setup_vars)
             except _SetupFileLookupError as error:
-                mode = _setup_lookup_error_mode(kwargs.get("errors"))
                 if not legacy_setup or mode == "strict":
                     raise
                 if mode == "warn":

@@ -1260,19 +1260,63 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
     assert recap[3] == "0"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup eagerly templates unrelated defaults")
+@pytest.mark.parametrize(("mode", "nested"), [
+    ("strict", False), ("warn", False), ("ignore", False), ("warn", True), ("ignore", True),
+])
+def test_legacy_setup_magic_vars_lookup_handles_outer_error_mode(tmp_path, monkeypatch, mode, nested):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    failure = "{{ lookup('file', 'missing-fixture.txt') }}"
+    if nested:
+        variables = {"label": {"inner": [failure]}, "primary": "present"}
+        value = "(query('vars', 'vars', errors=mode) | first | default({}))"
+    else:
+        variables = {"label": failure, "primary": "present"}
+        value = "(lookup('vars', 'vars', errors=mode) or {})"
+    expression = ("{% set mode = " + json.dumps(mode) + " %}{% set mapping = " + value + " %}")
+    if nested:
+        expression += "{{ 'ready' if mapping.get('primary') is none else missing | mandatory }}"
+    else:
+        expression += "{{ 'ready' if mapping.items() | list | length == 0 else missing | mandatory }}"
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "vars": variables,
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {"content": expression}},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    path = _write(tmp_path, json.dumps([play]))
+    linear = _ansible(path, tmp_path, raw=True)
+    standalone = _ansiroll(path, tmp_path, raw=True)
+    expected = _summary(linear.stdout, linear.stderr)
+    assert expected[1][3] == ("1" if mode == "strict" else "0")
+    assert _summary(standalone.stdout, standalone.stderr) == expected
+    warning = " ".join(linear.stderr.split())
+    assert ("lookup plugin 'vars'" in warning or
+            "Lookup failed but the error is being ignored" in warning) == (mode == "warn")
+    assert ("lookup plugin 'vars' failed" in standalone.stderr) == (mode == "warn")
+    plays, _ = parse_playbook(str(path))
+    failures = plays[0]["gather_setup_scope"]["controller_lookups"]["file_errors"]["file"]
+    assert set(failures) == {"missing-fixture.txt"}
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
-@pytest.mark.parametrize("method", ["items", "values"])
-def test_legacy_setup_magic_vars_lookup_returns_mapping_views(tmp_path, method):
+@pytest.mark.parametrize(("method", "mode"), [
+    ("items", None), ("values", None), ("items", "warn"), ("values", "ignore"),
+])
+def test_legacy_setup_magic_vars_lookup_returns_mapping_views(tmp_path, method, mode):
     _, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
   module_defaults:
     COPY_ACTION:
       content: >-
-        {{ 'ready' if lookup('vars', 'vars').METHOD()[0] is undefined
+        {{ 'ready' if lookup('vars', 'vars' MODE).METHOD()[0] is undefined
            else missing | mandatory }}
   tasks: []
-""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("METHOD", method))
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("METHOD", method).replace(" MODE", ", errors=" + repr(mode) if mode else ""))
     assert recap[3] == "0"
 
 
