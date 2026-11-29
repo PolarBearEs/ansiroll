@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 from argparse import Namespace
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -951,8 +952,35 @@ raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
+def test_file_compile_keeps_status_after_ambiguous_diagnostics(tmp_path):
+    log = tmp_path / "diagnostics"
+    log.touch()
+    output = tmp_path / "compiled.py"
+    driver = """
+import os
+import sys
+from ansiroll import cli
+
+cli._shares_open_file_description = lambda *args: None
+
+def compile_playbook(*args, **kwargs):
+    os.write(2, b"first\\n")
+    os.write(1, b"second\\n")
+    return "pass\\n", {"modules": [], "fallback_tasks": []}
+
+cli.compile_playbook = compile_playbook
+raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
+"""
+    with log.open("r+b") as stdout, log.open("r+b") as stderr:
+        subprocess.run([sys.executable, "-c", driver, str(output)], stdout=stdout, stderr=stderr,
+                       check=True, timeout=10)
+    assert output.read_bytes() == b"pass\n"
+    assert log.read_bytes().startswith(b"first\nsecond\nansiroll: compiled play.yml")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
 @pytest.mark.parametrize(("mode", "expected", "cursors"), [
-    ("same", b"erroutend", (9, 0)),
+    ("same", b"erroutend", (9, 9)),
     ("offset", b"eouendal", (4, 6)),
     ("flags", b"outendal", (3, 6)),
 ])
@@ -1049,19 +1077,33 @@ with cli._hold_compile_diagnostics(lambda info: False):
             assert stderr.tell() == 6
 
 
-@pytest.mark.skipif(not hasattr(os, "SEEK_HOLE"), reason="requires sparse file extent queries")
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
+@pytest.mark.parametrize("extents", ["available", "missing", "unsupported"])
 @pytest.mark.parametrize("writes", [
     [(1, "out"), (2, "end")],
     [(2, "pre"), (1, "out")],
     [(2, "pre"), (1, "out"), (2, "end"), (1, "overwrite")],
 ])
-def test_compile_diagnostic_capture_preserves_sparse_diagnostic_file(tmp_path, writes):
+def test_compile_diagnostic_capture_preserves_sparse_diagnostic_file(tmp_path, writes, extents):
     offset = 1024 * 1024
     driver = """
 import json
 import os
 import sys
 from ansiroll import cli
+
+if sys.argv[2] == "missing" and hasattr(os, "SEEK_HOLE"):
+    del os.SEEK_HOLE
+elif sys.argv[2] == "unsupported" and hasattr(os, "SEEK_HOLE"):
+    import errno
+    lseek = os.lseek
+
+    def seek(fd, offset, whence):
+        if whence == os.SEEK_HOLE:
+            raise OSError(errno.EINVAL, "extent queries unsupported")
+        return lseek(fd, offset, whence)
+
+    os.lseek = seek
 
 with cli._hold_compile_diagnostics(lambda info: False):
     for fd, message in json.loads(sys.argv[1]):
@@ -1071,10 +1113,15 @@ with cli._hold_compile_diagnostics(lambda info: False):
     with control.open("wb") as stdout, control.open("ab") as stderr:
         if cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
             pytest.skip("the OS cannot verify independent open file descriptions")
-        stdout.truncate(offset)
-        if os.lseek(stdout.fileno(), 0, os.SEEK_HOLE) != 0:
-            pytest.skip("the filesystem cannot identify sparse file extents")
-        stdout.truncate(0)
+        if extents == "available":
+            if not hasattr(os, "SEEK_HOLE"):
+                pytest.skip("SEEK_HOLE is unavailable")
+            stdout.truncate(offset)
+            if os.lseek(stdout.fileno(), 0, os.SEEK_HOLE) != 0:
+                pytest.skip("the filesystem cannot identify sparse file extents")
+            stdout.truncate(0)
+        stdout.write(b"header\n")
+        stdout.flush()
         stdout.seek(offset)
         for fd, message in writes:
             os.write(stdout.fileno() if fd == 1 else stderr.fileno(), message.encode("ascii"))
@@ -1082,8 +1129,10 @@ with cli._hold_compile_diagnostics(lambda info: False):
 
     log = tmp_path / "diagnostics"
     with log.open("wb") as stdout, log.open("ab") as stderr:
+        stdout.write(b"header\n")
+        stdout.flush()
         stdout.seek(offset)
-        subprocess.run([sys.executable, "-c", driver, json.dumps(writes)], stdout=stdout, stderr=stderr,
+        subprocess.run([sys.executable, "-c", driver, json.dumps(writes), extents], stdout=stdout, stderr=stderr,
                        env=dict(os.environ, TMPDIR=str(tmp_path)), check=True, timeout=10)
         assert (stdout.tell(), stderr.tell()) == cursors
     assert log.read_bytes() == control.read_bytes()
@@ -1105,6 +1154,47 @@ with cli._hold_compile_diagnostics(lambda info: False):
     result = subprocess.run([sys.executable, "-c", driver], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, check=True, timeout=10)
     assert result.stdout == b"erroutend"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX pipes")
+@pytest.mark.parametrize("nonblocking_fd", [1, 2])
+def test_compile_diagnostic_capture_replays_same_pipe_through_blocking_writer(tmp_path, nonblocking_fd):
+    fifo = tmp_path / "diagnostics"
+    os.mkfifo(fifo)
+    driver = """
+import builtins
+import fcntl
+import os
+import stat
+from ansiroll import cli
+
+open_file = builtins.open
+
+def open_checked(path, *args, **kwargs):
+    if isinstance(path, int) and stat.S_ISFIFO(os.fstat(path).st_mode):
+        assert not fcntl.fcntl(path, fcntl.F_GETFL) & os.O_NONBLOCK
+    return open_file(path, *args, **kwargs)
+
+builtins.open = open_checked
+with cli._hold_compile_diagnostics(lambda info: False):
+    os.write(2, b"err")
+    os.write(1, b"out")
+    os.write(2, b"end")
+"""
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with ExitStack() as writers:
+            descriptors = []
+            for fd in (1, 2):
+                flags = os.O_WRONLY | (os.O_NONBLOCK if fd == nonblocking_fd else 0)
+                writer = os.open(fifo, flags)
+                writers.callback(os.close, writer)
+                descriptors.append(writer)
+            subprocess.run([sys.executable, "-c", driver], stdout=descriptors[0], stderr=descriptors[1],
+                           check=True, timeout=10)
+        assert os.read(reader, 4096) == b"erroutend"
+    finally:
+        os.close(reader)
 
 
 def test_compile_diagnostic_capture_keeps_saved_stream_off_closed_stdout():

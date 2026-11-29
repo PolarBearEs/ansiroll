@@ -991,6 +991,28 @@ def _copy_log_range(spool, saved, start, end):
             start += len(chunk)
 
 
+def _replay_sparse_log_without_extents(spool, saved, start, end, append_fd, append_end):
+    # Past the original EOF, zero-only blocks can remain holes. The staged
+    # file already contains the final ordering of both writers' bytes.
+    length = max(end, append_end)
+    spool.seek(start)
+    with open(saved, "wb", closefd=False) as output:
+        offset = start
+        while offset < length:
+            # Keep writes aligned even when the existing EOF is not.
+            size = min(4096 - offset % 4096, length - offset)
+            chunk = spool.read(size)
+            if chunk.strip(b"\0"):
+                output.seek(offset)
+                output.write(chunk)
+            offset += size
+        output.flush()
+        if os.fstat(saved).st_size < length:
+            output.truncate(length)
+        output.seek(end)
+    os.lseek(append_fd, append_end, os.SEEK_SET)
+
+
 def _replay_diagnostic_file_pair(spool, outputs, initial_size):
     # Read both cursors before seeking the spool, which was also stdout.
     outputs = [(writer.tell(), saved, start) for writer, saved, start in outputs]
@@ -1006,7 +1028,17 @@ def _replay_diagnostic_file_pair(spool, outputs, initial_size):
             # Appends before the first positioned write cover an initial
             # extent. Let the positioned write create the hole, then append
             # any data beyond its range without materializing the gap.
-            prefix_end = min(start, spool.seek(initial_size, os.SEEK_HOLE))
+            prefix_end = None
+            if hasattr(os, "SEEK_HOLE"):
+                try:
+                    prefix_end = os.lseek(spool.fileno(), initial_size, os.SEEK_HOLE)
+                except OSError as ex:
+                    if ex.errno not in (errno.EINVAL, errno.ENOTSUP, errno.ENXIO):
+                        raise
+            if prefix_end is None or prefix_end >= start:
+                # Some filesystems report the entire file as one extent.
+                _replay_sparse_log_without_extents(spool, saved, initial_size, end, append_fd, append_end)
+                return
             if prefix_end > initial_size:
                 _copy_log_range(spool, append_fd, initial_size, prefix_end)
             if end > start:
@@ -1029,14 +1061,8 @@ def _replay_diagnostic_file_pair(spool, outputs, initial_size):
             _copy_log_range(spool, saved, start, end)
 
 
-def _prepare_diagnostic_log_spool(spool, initial_size, start):
+def _prepare_diagnostic_log_spool(spool, initial_size):
     try:
-        if start > initial_size:
-            if not hasattr(os, "SEEK_HOLE"):
-                return False
-            spool.truncate(start)
-            if spool.seek(initial_size, os.SEEK_HOLE) != initial_size:
-                return False
         spool.truncate(initial_size)
     except OSError as ex:
         if ex.errno not in (errno.EFBIG, errno.EINVAL, errno.ENOTSUP, errno.ENXIO):
@@ -1062,6 +1088,8 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
         if info is not None and (stat.S_ISREG(info.st_mode) or stat.S_ISFIFO(info.st_mode)):
             destinations[fd] = info
     paired_log = None
+    shared_replay_fd = 1
+    ambiguous_position = False
     if not shared_stdout and 1 in destinations and 2 in destinations and os.path.samestat(
         destinations[1], destinations[2],
     ):
@@ -1069,8 +1097,10 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
         if stat.S_ISFIFO(info.st_mode) and os.name == "posix":
             from fcntl import F_GETFL, fcntl
 
-            # The writers feed one byte stream and have no file cursors.
-            shared_stdout = fcntl(1, F_GETFL) == fcntl(2, F_GETFL)
+            # Both writers feed one byte stream, even with different flags.
+            shared_stdout = True
+            if fcntl(1, F_GETFL) & os.O_NONBLOCK and not fcntl(2, F_GETFL) & os.O_NONBLOCK:
+                shared_replay_fd = 2
         else:
             shared_stdout = _shares_open_file_description(1, 2)
             if stat.S_ISREG(info.st_mode) and os.name == "posix":
@@ -1086,6 +1116,7 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
                         and not stdout_flags & os.O_APPEND
                         and os.lseek(1, 0, os.SEEK_CUR) == os.lseek(2, 0, os.SEEK_CUR)
                     )
+                    ambiguous_position = shared_stdout
                 if not shared_stdout:
                     paired_log = info
     with ExitStack() as buffers, ExitStack() as redirects:
@@ -1095,14 +1126,14 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
         log_initial_size = 0
         log_starts = {}
         log_outputs = []
+        shared_follower = None
         if paired_log is not None:
             from fcntl import F_GETFL, F_SETFL, fcntl
 
             for fd in (1, 2):
                 append = fcntl(fd, F_GETFL) & os.O_APPEND
                 log_starts[fd] = None if append else os.lseek(fd, 0, os.SEEK_CUR)
-            starts = [start for start in log_starts.values() if start is not None]
-            mixed = len(starts) == 1
+            mixed = sum(start is not None for start in log_starts.values()) == 1
             log_spool = buffers.enter_context(tempfile.NamedTemporaryFile(buffering=0))
             if log_starts[1] is None:
                 # The named temporary file wraps an already opened descriptor.
@@ -1111,7 +1142,7 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
             if mixed:
                 # Only a mixed pair needs the original EOF in the spool.
                 log_initial_size = paired_log.st_size
-                if not _prepare_diagnostic_log_spool(log_spool, log_initial_size, starts[0]):
+                if not _prepare_diagnostic_log_spool(log_spool, log_initial_size):
                     log_spool.close()
                     log_spool = None
             if log_spool is not None:
@@ -1131,9 +1162,14 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
                 log_outputs.append((spool, saved, start))
             elif shared_stdout and fd == 2 and stdout_spool is not None:
                 spool = stdout_spool
+                if shared_replay_fd == fd:
+                    pending.append((info, spool, saved))
+                if ambiguous_position:
+                    shared_follower = saved
             else:
                 spool = buffers.enter_context(tempfile.TemporaryFile())
-                pending.append((info, spool, saved))
+                if fd != 1 or shared_replay_fd == fd:
+                    pending.append((info, spool, saved))
                 spool_info = os.fstat(spool.fileno())
                 original_streams[(spool_info.st_dev, spool_info.st_ino)] = info
                 if fd == 1:
@@ -1166,6 +1202,10 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
                     spool.seek(0)
                     with open(saved, "wb", closefd=False) as output:
                         shutil.copyfileobj(spool, output)
+                    if spool is stdout_spool and shared_follower is not None:
+                        # Subsequent stderr diagnostics must follow the ordered
+                        # replay even if its original cursor was independent.
+                        os.lseek(shared_follower, os.lseek(saved, 0, os.SEEK_CUR), os.SEEK_SET)
 
 
 def _cmd_compile_stdout(args):
