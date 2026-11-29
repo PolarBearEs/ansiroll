@@ -240,6 +240,7 @@ def _restore_bundle_mapping_keys(value, paths):
     return value
 _LOCALHOST_NAMES = ("localhost", "127.0.0.1", "::1")
 _NO_CONDITIONAL_LIST = object()
+_WHOLE_CONDITIONAL_TEMPLATE = re.compile(r"^\s*\{\{.*\}\}\s*$", re.S)
 _MISSING_VARS_FILE_INPUT = object()
 _UNRESOLVED_SELECTOR_KEY = object()
 _NO_LOOP_LABEL = object()
@@ -384,7 +385,7 @@ def _selector_local_values(names, bindings, variables=None):
     return values
 
 
-def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False, fold_branches=True):
+def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False):
     nodes = jinja2.nodes
     bindings = {}
     unreachable = set()
@@ -401,8 +402,6 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
         return {name.name for name in target.find_all(nodes.Name) if name.ctx != "load"}
 
     def branch_value(test, names):
-        if not fold_branches:
-            return None
         if lookup_inputs and (
                 isinstance(test, (nodes.Filter, nodes.Test))
                 or next(test.find_all((nodes.Filter, nodes.Test)), None) is not None):
@@ -5509,7 +5508,7 @@ class Runtime:
                     "Encountered untrusted template or expression."
                 )
             if isinstance(result, str):
-                whole_template = re.match(r"^\s*\{\{.*\}\}\s*$", cond, re.S)
+                whole_template = _WHOLE_CONDITIONAL_TEMPLATE.match(cond)
                 boolean_text = result.strip().lower() in ("true", "false")
                 if whole_template and (modern or not boolean_text):
                     raise UntrustedConditional(

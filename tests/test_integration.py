@@ -274,20 +274,27 @@ def test_compiled_controller_lookups_use_selected_template_delimiters(tmp_path, 
                                       for term in ("FIXED", "FIRST", "SECOND", "NESTED")}
 
 
-def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monkeypatch):
+@pytest.mark.parametrize("condition", [
+    "lookup('env', 'ANSIROLL_LOOKUP_ASSERT') == 'controller-value'",
+    "'{{ word }}' {{ operator }} lookup('env', 'ANSIROLL_LOOKUP_ASSERT')",
+])
+def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monkeypatch, condition):
     monkeypatch.setenv("ANSIROLL_LOOKUP_ASSERT", "controller-value")
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
   vars:
+    word: controller-value
+    operator: '=='
     checks:
       that:
-        - "lookup('env', 'ANSIROLL_LOOKUP_ASSERT') == 'controller-value'"
+        - "CONDITION"
   tasks:
     - assert: {}
       args: '{{ checks }}'
-""")
+""".replace("CONDITION", condition))
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_LOOKUP_ASSERT": "controller-value"}
     monkeypatch.setenv("ANSIROLL_LOOKUP_ASSERT", "launch-value")
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
     runtime.run_play(plan)
@@ -345,11 +352,33 @@ def test_controller_lookup_names_preserves_legacy_term_when_interpolation_suppli
     ("{% if true %}q('env', 'SYNTHETIC_USED'){% else %}q('env', 'SYNTHETIC_UNUSED'){% endif %}",
      {"SYNTHETIC_USED"}),
     ('''{{ operator }} fixture("lookup('env', 'SYNTHETIC_TEXT')", "")''', set()),
+    ("'{{ word }}' == 'ready' or (false and q('env', 'SYNTHETIC_PRUNED'))", set()),
+    ("'{{ word }}' == 'ready' and q('env', 'SYNTHETIC_USED')", {"SYNTHETIC_USED"}),
 ])
 def test_controller_lookup_names_preserves_second_pass_context(source, terms):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
 
     assert _controller_lookup_names(_lookup_expression_source(source)) == {"env": terms, "config": set()}
+
+
+def test_controller_lookup_names_distinguishes_condition_output_from_debug_expression():
+    from ansiroll.loader import _controller_lookup_names, _selected_include_lookup_nodes
+
+    condition = {"__ansiroll_trusted_condition__": '''{{ "q('env', 'SYNTHETIC_CONDITION')" }}'''}
+    debug = '''{{ "q('env', 'SYNTHETIC_DEBUG')" }}'''
+    tasks = [{"special": "debug", "args": {"var": debug}, "when": [condition]}]
+    assert _controller_lookup_names(_selected_include_lookup_nodes(tasks, [])) == {
+        "env": {"SYNTHETIC_DEBUG"}, "config": set(),
+    }
+
+
+def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projection():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first = "{% if enabled %}true{% else %}lookup('env', 'SYNTHETIC_USED') == 'ready'{% endif %}"
+    choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
+    source = _lookup_expression_source(first + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
 
 
 def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():
@@ -372,12 +401,16 @@ def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings(
         """{% set entries = {'use': ("{{ lookup('env', 'SYNTHETIC_SELECTED') }}",
                                     "{{ lookup('env', 'SYNTHETIC_UNSELECTED') }}")} %}
            {{ lookup('env', 'SYNTHETIC_MISS', default=entries['use'][0]) }}""",
+        """{% set defaults = {'fallback': "{{ lookup('env', 'SYNTHETIC_DOTTED') }}",
+                              'keys': "{{ lookup('env', 'SYNTHETIC_METHOD_NAME') }}"} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults.fallback) }}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults.keys) }}""",
     ]
     names = _controller_lookup_names(sources)
     assert names == {
         "env": {"SYNTHETIC_FIRST", "SYNTHETIC_MISS", "SYNTHETIC_SECOND", "SYNTHETIC_LEFT",
                 "SYNTHETIC_RIGHT", "SYNTHETIC_KNOWN", "SYNTHETIC_OVERRIDDEN", "SYNTHETIC_MACRO",
-                "SYNTHETIC_SELECTED"},
+                "SYNTHETIC_SELECTED", "SYNTHETIC_DOTTED"},
         "config": {"SYNTHETIC_CONFIG_ONE", "SYNTHETIC_CONFIG_TWO"},
     }
 
