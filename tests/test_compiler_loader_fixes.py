@@ -2768,7 +2768,7 @@ def test_legacy_copy_preserves_inherited_write_options(tmp_path, monkeypatch, te
     assert seen == [(False, "fixture-validator %s")]
 
 
-@pytest.mark.parametrize("override", ["copy", "file", "stat"])
+@pytest.mark.parametrize("override", ["copy", "file", "stat", "slurp"])
 def test_legacy_controller_copy_falls_back_for_stock_helper_overrides(tmp_path, monkeypatch, override):
     from ansiroll import loader
     from ansiroll.runtime import Runtime
