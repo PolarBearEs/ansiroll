@@ -4120,7 +4120,8 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
                         # target is reached through a different directory.
                         anchor = os.path.dirname(resolved)
                         anchor_info = os.stat(anchor, follow_symlinks=False)
-                    opener = partial(opener, anchor=anchor, anchor_info=anchor_info)
+                    opener = partial(_open_portable_absolute_tree_source, authored=path, selected=selected,
+                                     root=root, anchor=anchor, anchor_info=anchor_info)
                 with _checked_role_source(resolved, opener=opener) as (fh, st):
                     if selected is not None and not os.path.samestat(selected, st):
                         raise OSError("source changed during lookup")
@@ -5593,6 +5594,42 @@ def _open_linked_role_source(resolved_path, *, anchor=os.sep, anchor_info=None):
         return os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
     finally:
         os.close(parent)
+
+
+def _open_portable_absolute_tree_source(resolved, *, authored, selected, root, anchor, anchor_info):
+    try:
+        return _open_linked_role_source(resolved, anchor=anchor, anchor_info=anchor_info)
+    except PermissionError:
+        # Without O_PATH or O_SEARCH, a directory can allow path traversal
+        # even when it cannot be opened for reading. Use the already selected
+        # canonical file path and compare identities before exposing the fd.
+        pass
+
+    def validate_paths():
+        if (os.path.realpath(anchor) != anchor
+                or not os.path.samestat(anchor_info, os.stat(anchor, follow_symlinks=False))):
+            raise OSError("source directory changed during lookup")
+        if (not _visible_below(resolved, root)
+                or os.path.realpath(resolved) != resolved or os.path.realpath(authored) != resolved
+                or not os.path.samestat(selected, os.stat(resolved, follow_symlinks=False))
+                or not os.path.samestat(selected, os.stat(authored))):
+            raise OSError("source changed during lookup")
+
+    if not stat.S_ISREG(selected.st_mode):
+        raise _NonregularRoleSource(authored, selected.st_mode)
+    validate_paths()
+    fd = os.open(resolved, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise _NonregularRoleSource(resolved, info.st_mode)
+        if not os.path.samestat(selected, info):
+            raise OSError("source changed during lookup")
+        validate_paths()
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _role_source_roots(task, basedir):

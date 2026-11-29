@@ -1038,6 +1038,90 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
         assert changed + " changed during lookup" in baked["__ansiroll_source_error__"]
 
 
+@pytest.mark.parametrize("case", [None, "directory", "descriptor", "authored", "canonical", "nonregular",
+                                 "outside", "excluded"])
+def test_baked_absolute_tree_can_open_a_file_under_a_search_only_parent(tmp_path, monkeypatch, case):
+    import errno
+
+    from ansiroll import loader
+
+    base = tmp_path / "playbook"
+    relative = {"outside": "outside/payload.txt", "excluded": "playbook/.excluded/payload.txt"}.get(
+        case, "playbook/shared/payload.txt")
+    _write(tmp_path, {relative: "ordinary fixture"})
+    destination = tmp_path / relative
+    tree = base / "templates"
+    tree.mkdir(parents=True)
+    source = tree / "app.j2"
+    source.symlink_to(destination)
+    canonical = str(destination)
+    anchor = str(destination.parent)
+    source_info = destination.stat()
+    directory_attempted = False
+    source_opens = []
+    actual_open, actual_fstat, actual_stat = os.open, os.fstat, os.stat
+    actual_realpath, actual_fdopen = os.path.realpath, os.fdopen
+
+    def open_path(path, flags, *args, **kwargs):
+        nonlocal directory_attempted
+        if path == anchor and flags & os.O_DIRECTORY:
+            directory_attempted = True
+            raise PermissionError(errno.EACCES, "directory is only searchable", path)
+        if path == canonical:
+            source_opens.append(flags)
+        return actual_open(path, flags, *args, **kwargs)
+
+    def directory_stat(path, *args, **kwargs):
+        info = actual_stat(path, *args, **kwargs)
+        if case == "directory" and directory_attempted and path == anchor:
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1, st_mode=info.st_mode)
+        return info
+
+    def file_stat(fd):
+        info = actual_fstat(fd)
+        if os.path.samestat(info, source_info):
+            if case == "descriptor":
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1, st_mode=info.st_mode)
+            if case == "nonregular":
+                return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFIFO)
+        return info
+
+    def realpath(path, *args, **kwargs):
+        if source_opens and ((case == "authored" and path == str(source))
+                             or (case == "canonical" and path == canonical)):
+            return str(base / "replacement")
+        return actual_realpath(path, *args, **kwargs)
+
+    def fdopen(fd, *args, **kwargs):
+        if os.path.samestat(actual_fstat(fd), source_info):
+            assert case is None, "a mismatched or excluded source reached the content reader"
+        return actual_fdopen(fd, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "_ROLE_DIRECTORY_SEARCH_FLAG", None)
+    monkeypatch.setattr(os, "open", open_path)
+    monkeypatch.setattr(os, "fstat", file_stat)
+    monkeypatch.setattr(os, "stat", directory_stat)
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+    node = {"action": "template"}
+    baked = loader._bake_absolute_tree(node, str(tree / "{{ selection }}.j2"), str(base), True)
+    if case in ("outside", "excluded"):
+        assert not baked and not source_opens and not directory_attempted
+        return
+    assert baked and directory_attempted
+    payload = node["_baked"][str(source)]
+    if case is None:
+        assert payload == "ordinary fixture"
+        assert len(source_opens) == 1
+        assert source_opens[0] & os.O_NONBLOCK
+        assert source_opens[0] & os.O_NOFOLLOW
+    else:
+        assert "_baked_meta" not in node
+        assert "changed during lookup" in payload["__ansiroll_source_error__"] or (
+            case == "nonregular" and "not a regular file" in payload["__ansiroll_source_error__"]
+        )
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX FIFO")
 def test_compile_dynamic_role_source_prefix_keeps_blocker_from_earlier_root(tmp_path):
     _write(tmp_path, {"pb.yml": """
