@@ -2835,29 +2835,71 @@ def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monke
     assert seen == ([] if case == "missing-module" else [(action, True, True)])
 
 
-@pytest.mark.parametrize("case", ["skipped-source", "invalid-source", "async"])
+@pytest.mark.parametrize("case", [
+    "skipped-source", "invalid-source", "async", "invalid-dest", "skipped-read", "failed-read", "nonregular-read",
+])
 def test_legacy_copy_rejects_invalid_operation_before_transfer(tmp_path, monkeypatch, case):
-    from ansiroll.loader import parse_playbook
+    from ansiroll import loader
     from ansiroll.runtime import Runtime
 
-    modifiers = {"skipped-source": "      when: false\n", "invalid-source": "", "async": "      async: 10\n      poll: 0\n"}
-    src = "source.txt" if case == "async" else "123"
+    skipped = case.startswith("skipped-")
+    modifiers = "      when: false\n" if skipped else ""
+    if case == "async":
+        modifiers = "      async: 10\n      poll: 0\n"
+    src = "123" if case.endswith("-source") else "source.txt"
+    dest = "123" if case == "invalid-dest" else "unused.txt"
     _write(tmp_path, {"source.txt": "fixture", "play.yml": """- hosts: localhost
   gather_facts: false
   tasks:
-    - ansible.legacy.copy: {src: SRC, dest: unused.txt}
-""".replace("SRC", src) + modifiers[case]})
-    plans, _ = parse_playbook(str(tmp_path / "play.yml"))
+    - ansible.legacy.copy: {src: SRC, dest: DEST}
+""".replace("SRC", src).replace("DEST", dest) + modifiers})
+
+    if case in ("skipped-read", "failed-read"):
+        original_open = os.open
+
+        def source_open(path, *args, **kwargs):
+            if path == str(tmp_path / "source.txt"):
+                raise PermissionError("fixture source is not readable")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", source_open)
+    if case == "nonregular-read":
+        import stat
+
+        source_info = (tmp_path / "source.txt").stat()
+        original_fstat, original_fdopen = os.fstat, os.fdopen
+
+        def source_fstat(fd):
+            info = original_fstat(fd)
+            if os.path.samestat(source_info, info):
+                fields = list(info)
+                fields[stat.ST_MODE] = stat.S_IFIFO
+                return os.stat_result(fields)
+            return info
+
+        def checked_fdopen(fd, *args, **kwargs):
+            assert not os.path.samestat(source_info, original_fstat(fd))
+            return original_fdopen(fd, *args, **kwargs)
+
+        monkeypatch.setattr(os, "fstat", source_fstat)
+        monkeypatch.setattr(os, "fdopen", checked_fdopen)
+    plans, _ = loader.parse_playbook(str(tmp_path / "play.yml"))
     frames = []
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
     monkeypatch.setattr(runtime, "_copy_single_file", lambda *_: pytest.fail("invalid copy reached transfer"))
     runtime.run_play(plans[0])
-    assert runtime.failed is (case != "skipped-source")
-    if case == "skipped-source":
+    assert runtime.failed is (not skipped)
+    if skipped:
         assert frames[-1]["status"] == "skipped"
     else:
-        expected = "does not support async" if case == "async" else "src must be a string"
-        assert expected in frames[-1]["result"]["msg"]
+        expected = {
+            "async": "does not support async",
+            "invalid-source": "src must be a string",
+            "invalid-dest": "dest must be a string",
+            "failed-read": "fixture source is not readable",
+            "nonregular-read": "source is not a regular file",
+        }
+        assert expected[case] in frames[-1]["result"]["msg"]
 
 
 def test_dynamic_role_template_limits_dot_prefix_to_action_directories(tmp_path):

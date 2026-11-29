@@ -8435,8 +8435,11 @@ class Runtime:
                 return self.run_module(action, _fail_on_undef(args), become=become)
             if legacy_fallback:
                 return {"failed": True, "changed": False, "msg": task["fallback_reason"]}
-            if legacy_copy and src is not None and not isinstance(src, str):
-                return {"failed": True, "changed": False, "msg": "src must be a string for ansible.legacy.copy"}
+            if legacy_copy:
+                for key, value in (("src", src), ("dest", dest)):
+                    if value is not None and not isinstance(value, str):
+                        return {"failed": True, "changed": False,
+                                "msg": "%s must be a string for ansible.legacy.copy" % key}
         else:
             content = None
 

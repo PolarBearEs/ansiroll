@@ -3907,8 +3907,24 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 node["_missing_literal_unarchive_source"] = True
             return
         source_is_plaintext = True
-        with open(path, "rb") as fh:
-            raw = fh.read()
+        source_stat = None
+        if node.get("action") == "ansible.legacy.copy":
+            try:
+                fd = _open_role_source(path)
+                try:
+                    source_stat = os.fstat(fd)
+                    if not stat.S_ISREG(source_stat.st_mode):
+                        raise OSError("source is not a regular file")
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        raw = fh.read()
+                finally:
+                    os.close(fd)
+            except (OSError, _RoleSourceLeaseError) as ex:
+                baked[rel] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (rel, ex)}
+                continue
+        else:
+            with open(path, "rb") as fh:
+                raw = fh.read()
         if decrypt_selected and raw.startswith(b"$ANSIBLE_VAULT;"):
             if controller_execution:
                 node["_deferred_vault_source"] = True
@@ -3929,7 +3945,7 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         if not with_meta:
             continue
         try:
-            st = os.stat(path)
+            st = source_stat if source_stat is not None else os.stat(path)
             meta[rel] = {"fullpath": os.path.abspath(path),
                          "mtime": st.st_mtime, "uid": st.st_uid,
                          # Vault's temporary plaintext source is owner-only.
