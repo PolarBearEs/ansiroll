@@ -10781,11 +10781,8 @@ def _wire_datetime_zone(tzinfo):
     except PicklingError:
         # A zone constructed from a TZif stream cannot be restored by name.
         return {}
-    if cached:
-        return {"zone": name}
-
-    # Two no-cache zone instances may distinguish repeated wall times in
-    # a mapping. Keep the identity stable across separate wire snapshots.
+    # Even cached zone instances can differ after clear_cache(). Assign
+    # stable identities before a reset can separate keys from their aliases.
     with _WIRE_ZONE_LOCK:
         token = _WIRE_ZONE_IDS.get(tzinfo)
         if token is None:
@@ -10794,7 +10791,13 @@ def _wire_datetime_zone(tzinfo):
             token = uuid4().hex
             _WIRE_ZONE_IDS[tzinfo] = token
             _WIRE_ZONE_INSTANCES[name, token] = tzinfo
-    return {"zone": name, "zone_instance": token}
+    marker = {"zone": name, "zone_instance": token}
+    try:
+        if cached and ZoneInfo(name) is tzinfo:
+            marker["zone_cached"] = True
+    except (KeyError, ValueError, OSError):
+        pass  # The zone may no longer be installed after a cache reset.
+    return marker
 
 
 def _encode_delegated_key(key):
@@ -11010,9 +11013,19 @@ def _decode_wire_datetime(marker, *, mapping_key):
                 with _WIRE_ZONE_LOCK:
                     tzinfo = _WIRE_ZONE_INSTANCES.get((zone, token))
                     if tzinfo is None:
-                        tzinfo = ZoneInfo.no_cache(zone)
+                        if marker.get("zone_cached") is True:
+                            # A named cache entry can represent only one identity.
+                            named = ZoneInfo(zone)
+                            if _WIRE_ZONE_IDS.get(named) in (None, token):
+                                tzinfo = named
+                        if tzinfo is None:
+                            tzinfo = ZoneInfo.no_cache(zone)
+                        zoned = value.replace(tzinfo=tzinfo)
+                        if zoned.utcoffset() != value.utcoffset():
+                            return value
                         _WIRE_ZONE_IDS[tzinfo] = token
                         _WIRE_ZONE_INSTANCES[zone, token] = tzinfo
+                        return zoned
             else:
                 tzinfo = ZoneInfo(zone)
             zoned = value.replace(tzinfo=tzinfo)
