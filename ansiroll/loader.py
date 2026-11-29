@@ -13,6 +13,7 @@ import os
 import pkgutil
 import re
 import stat
+import sys
 import time
 from copy import copy
 from contextlib import contextmanager
@@ -976,6 +977,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
     if core_version < (2, 19):
         config_names.update(("DEFAULT_NULL_REPRESENTATION", "STRING_TYPE_FILTERS"))
+        if core_version >= (2, 16):
+            config_names.add("_DISABLE_BACKPORTED_INSPECTIONS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
@@ -988,6 +991,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
 
         # The artifact's bundled Jinja may have different buffer semantics.
         controller_config["ansiroll_native_capture"] = hasattr(NativeEnvironment, "concat")
+        if core_version < (2, 12):
+            controller_config["ansiroll_native_literal_strips_prefix"] = sys.version_info >= (3, 10)
     from ansible.plugins.loader import connection_loader
 
     restricted = set(C.RESTRICTED_RESULT_KEYS).union(C.COMMON_CONNECTION_VARS)
@@ -3374,7 +3379,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
         if literal_copy is not None:
             args["copy"] = literal_copy
     if action.split(".")[-1] == "assert" and "that" in args:
-        args["that"] = _conditions(args["that"])
+        authored = args["that"]
+        conditions = _conditions(authored)
+        args["that"] = conditions[0] if isinstance(authored, str) else conditions
 
     node = {
         "type": "task",

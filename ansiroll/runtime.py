@@ -1313,15 +1313,18 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value, *, allow_missing=False):
+def _fail_on_undef(value, *, allow_missing=False, legacy_condition=False):
     """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k, allow_missing=allow_missing)
-            _fail_on_undef(v, allow_missing=allow_missing)
+            _fail_on_undef(k, allow_missing=allow_missing, legacy_condition=legacy_condition)
+            _fail_on_undef(v, allow_missing=allow_missing, legacy_condition=legacy_condition)
     elif isinstance(value, (list, tuple, _LazyMappingEntries)):
         for v in value:
-            _fail_on_undef(v, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing, legacy_condition=legacy_condition)
+    elif legacy_condition and isinstance(value, KeysView):
+        # Legacy Core cannot evaluate the representation of a nested view.
+        raise jinja2.UndefinedError("'dict_keys' is undefined")
     elif _is_undef(value):
         if allow_missing:
             _raise_captured_template_error(value)
@@ -3645,14 +3648,15 @@ def _legacy_unsafe_preserves_type():
             or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
 
 
-def _finalize_legacy_native_text(value, source):
+def _finalize_legacy_native_text(value, source, *, strip_literal_prefix=False):
     import ast
 
     if not isinstance(value, str) or isinstance(value, _Omit):
         return value
     if not isinstance(value, _LegacyNativeText):
         try:
-            parsed = ast.literal_eval(ast.parse(value, mode="eval"))
+            literal = value.lstrip(" \t") if strip_literal_prefix else value
+            parsed = ast.literal_eval(ast.parse(literal, mode="eval"))
         except (TypeError, ValueError, SyntaxError, MemoryError):
             pass
         else:
@@ -4148,11 +4152,17 @@ def _resume_scoped_generator(generator, templater, converted):
     return (yield from _ScopedGenerator(generator, templater, converted))
 
 
+def _normalize_modern_keys(value):
+    if isinstance(value, KeysView) and _core_at_least(2, 19):
+        return [key if isinstance(key, _Omit) else _mark_unsafe_key(key, condition_text=True) for key in value]
+    return value
+
+
 def _wrap_filter(fn):
     """Filter errors are captured, not raised (they surface when used)."""
     def wrapped(*a, **k):
         try:
-            return fn(*a, **k)
+            return _normalize_modern_keys(fn(*a, **k))
         except Exception as e:
             return _captured_jinja_error(e)
     return wrapped
@@ -4370,6 +4380,10 @@ class _AnsirollContext(jinja2.runtime.Context):
         return _keyword_omit_value(value, self.parent)
 
 
+    def call(__self, __obj, *args, **kwargs):
+        return _normalize_modern_keys(super().call(__obj, *args, **kwargs))
+
+
 class _KeywordContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
@@ -4463,6 +4477,29 @@ def _bare_template_expression(text, *, lex=None, verify=False):
         # Rendering reports the error when the variable is consumed.
         pass
     return None
+
+
+def _matches_authored_tuple_text(environment, source, value):
+    expression = _bare_template_expression(source, lex=environment.lex, verify=True)
+    if expression is None:
+        return False
+    nodes = jinja2.nodes
+    try:
+        body = environment.parse("{{ " + expression + " }}").body
+    except jinja2.TemplateSyntaxError:
+        return False
+    if len(body) != 1 or not isinstance(body[0], nodes.Output) or len(body[0].nodes) != 1:
+        return False
+    member = body[0].nodes[0]
+    pure = (nodes.Const, nodes.Tuple, nodes.List, nodes.Dict, nodes.Pair, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
+            nodes.Compare, nodes.Operand, nodes.CondExpr)
+    # as_const can execute filters and tests. Only fold literal operators.
+    if not isinstance(member, pure) or any(not isinstance(child, pure) for child in member.find_all(nodes.Node)):
+        return False
+    try:
+        return member.as_const() == (value,)
+    except nodes.Impossible:
+        return False
 
 
 class _AnsirollTemplate(jinja2.Template):
@@ -4780,12 +4817,13 @@ class _Templater:
                 self._native_inline_unsafe = True
         return value
 
-    def render_conditional_template(self, text, ctx, strict=False):
+    def render_conditional_template(self, text, ctx, strict=False, *, scalar_assertion=False):
         # A rendered alias can lose its marker when combined with literal text.
         previous = self._untrusted_task_interpolation
         self._untrusted_task_interpolation = False
         try:
-            result = self.render_string(text, ctx, strict=strict)
+            result = self.render_string(text, ctx, strict=strict, conditional_output=not scalar_assertion,
+                                        scalar_assertion=scalar_assertion)
             # Resolve lazy members while tracking is still active. Computed
             # booleans, including assertion lists, need no expression parsing.
             if isinstance(result, (list, tuple)):
@@ -4812,7 +4850,8 @@ class _Templater:
         return ctx
 
     def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
-                      file_newline=None, file_options=(), file_header=False):
+                      file_newline=None, file_options=(), file_header=False, conditional_output=False,
+                      scalar_assertion=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
@@ -4845,7 +4884,8 @@ class _Templater:
             # Its Jinja expressions still need lazy hostvars entries.
             with self._plugin_arg_scope(None):
                 result = self._render_string(
-                    text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                    text, ctx, strict, file_newline=file_newline, file_options=file_options,
+                    file_header=file_header, conditional_output=conditional_output, scalar_assertion=scalar_assertion)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
@@ -5062,7 +5102,9 @@ class _Templater:
                     pending.extend(value)
         return False
 
-    def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
+    def _render_string(self, text, ctx, strict=False, *,
+                       file_newline=None, file_options=(), file_header=False, conditional_output=False,
+                      scalar_assertion=False):
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         native_keyword = keyword_template is True
@@ -5226,6 +5268,27 @@ class _Templater:
                     result = type(result)(result + "\n" * missing)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
+            # Core exposes a returned key view as a list. Iterating just
+            # the keys keeps unused mapping values lazy.
+            if file_newline is None and isinstance(result, KeysView):
+                result = list(result) if _legacy_templating() else _normalize_modern_keys(result)
+                if (not conditional_output and _legacy_templating() and expr is not None
+                        and not legacy_bare and text != stripped):
+                    tokens = list(env.lex(text))
+                    prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                    if prefix:
+                        keys = result
+                        result = prefix + str(keys) + suffix
+                        if config.get("DEFAULT_JINJA2_NATIVE") is True:
+                            # Core 2.10–2.11 used literal_eval directly. Python
+                            # 3.10+ strips leading spaces and tabs on that path.
+                            strip_prefix = not _core_at_least(2, 12) and config.get(
+                                "ansiroll_native_literal_strips_prefix", sys.version_info >= (3, 10))
+                            result = _finalize_legacy_native_text(result, text, strip_literal_prefix=strip_prefix)
+                        if scalar_assertion and isinstance(result, str) and not self._untrusted_task_interpolation:
+                            # Only the already evaluated key view supplies truth here.
+                            result = bool(keys)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -5616,13 +5679,15 @@ class Runtime:
         finally:
             self._strict_var_resolution = previous
 
-    def when(self, conds, ctx, strict=False, keyword="when"):
+    def when(self, conds, ctx, strict=False, keyword="when", *, expand_assert_list=None):
         """All conditions true?  An evaluation error raises: the raw error in
         strict mode (changed_when/failed_when), else ConditionalError, which
         fails the task like Ansible instead of silently skipping it."""
+        if expand_assert_list is None:
+            expand_assert_list = keyword is None
         for cond in (conds or []):
             try:
-                if not self._condition(cond, ctx, strict, keyword):
+                if not self._condition(cond, ctx, strict, keyword, expand_assert_list=expand_assert_list):
                     return False
             except ConditionalError:
                 raise
@@ -5638,7 +5703,7 @@ class Runtime:
         config = ctx.get("__ansiroll_controller_config") or {}
         return _to_bool(config.get("ALLOW_BROKEN_CONDITIONALS", False))
 
-    def _condition(self, cond, ctx, strict=False, keyword="when"):
+    def _condition(self, cond, ctx, strict=False, keyword="when", *, expand_assert_list=False):
         modern = _core_at_least(2, 19)
         until = keyword == "until"
         # Modern `until` resolves variables strictly: an undefined one is an error, not a falsy result.
@@ -5667,14 +5732,30 @@ class Runtime:
                     "cannot be evaluated." % cond)
             if self._direct_previous_register(cond, ctx):
                 raise UntrustedConditional("Encountered untrusted template or expression.")
-            result = self.templater.render_conditional_template(cond, ctx, strict=strict_vars)
+            result = self.templater.render_conditional_template(
+                cond, ctx, strict=strict_vars, scalar_assertion=expand_assert_list)
             # Assert accepts an indirected list of expressions (for
             # example `that: "{{ expression_list }}"`). Evaluate the
             # resolved members as conditions rather than treating the
             # non-empty list itself as truthy.
-            if (keyword is None or not modern) and not until and isinstance(result, (list, tuple)):
+            if expand_assert_list and isinstance(result, (list, tuple)):
                 return self.when(list(result), ctx, strict=strict,
-                                 keyword=keyword)
+                                 keyword=keyword, expand_assert_list=False)
+            legacy_tuple_literal = False
+            if not modern and isinstance(result, (list, tuple)):
+                _fail_on_undef(result, legacy_condition=True,
+                               allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
+                if isinstance(result, tuple) and _core_at_least(2, 16):
+                    config = ctx.get("__ansiroll_controller_config") or {}
+                    if (config.get("DEFAULT_JINJA2_NATIVE") is True
+                            and config.get("_DISABLE_BACKPORTED_INSPECTIONS", True)):
+                        # Legacy Core interpolated the tuple with %-formatting,
+                        # which accepted exactly one member as the condition.
+                        if len(result) != 1:
+                            raise TypeError("Legacy native tuple conditions require exactly one member.")
+                        result = result[0]
+                        if isinstance(result, str) and not isinstance(result, _NO_TEMPLATE):
+                            legacy_tuple_literal = _matches_authored_tuple_text(self.templater.env, cond, result)
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
@@ -5687,11 +5768,11 @@ class Runtime:
             if isinstance(result, str):
                 whole_template = re.match(r"^\s*\{\{.*\}\}\s*$", cond, re.S)
                 boolean_text = result.strip().lower() in ("true", "false")
-                if whole_template and (modern or not boolean_text):
+                if whole_template and not legacy_tuple_literal and (modern or not boolean_text):
                     raise UntrustedConditional(
                         "Encountered untrusted template or expression."
                     )
-                if boolean_text:
+                if boolean_text and not legacy_tuple_literal:
                     if not until or not modern:
                         result = _to_bool(result)
                 else:
@@ -8469,10 +8550,11 @@ class Runtime:
             # `that` entries are expressions, never pre-templated (a templated
             # string would be untrusted input to the evaluator).
             tests = (task.get("args") or {}).get("that", args.get("that", []))
-            if isinstance(tests, str):
+            expand_assert_list = isinstance(tests, (str, dict))
+            if expand_assert_list:
                 tests = [tests]
             try:
-                ok = self.when(tests, ctx, keyword=None)
+                ok = self.when(tests, ctx, keyword=None, expand_assert_list=expand_assert_list)
             except ConditionalError as ex:
                 return {"failed": True, "changed": False, "msg": str(ex)}
             if ok:
