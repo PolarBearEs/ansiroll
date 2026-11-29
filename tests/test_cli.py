@@ -176,14 +176,25 @@ def test_file_compile_succeeds_when_stderr_is_unavailable(monkeypatch, tmp_path,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX diagnostic pipes")
-def test_file_compile_preserves_conflict_status_with_broken_stderr(tmp_path):
+@pytest.mark.parametrize("limit_descriptors", [False, True])
+def test_file_compile_preserves_conflict_status_with_broken_stderr(tmp_path, limit_descriptors):
     output = tmp_path / "compiled.py"
     output.write_bytes(b"previous artifact\n")
     read_fd, write_fd = os.pipe()
     os.close(read_fd)
+    launcher = [sys.executable, "-m", "ansiroll.cli"]
+    if limit_descriptors:
+        launcher = [sys.executable, "-c", """
+import resource
+from ansiroll import cli
+
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (4, hard))
+raise SystemExit(cli.entrypoint())
+"""]
     with output.open("ab") as stdout, os.fdopen(write_fd, "wb") as stderr:
         result = subprocess.run(
-            [sys.executable, "-m", "ansiroll.cli", "compile", str(tmp_path / "play.yml"), "-o", str(output)],
+            launcher + ["compile", str(tmp_path / "play.yml"), "-o", str(output)],
             stdout=stdout, stderr=stderr, timeout=10,
         )
     assert result.returncode == 2

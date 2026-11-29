@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import json
 import os
 import stat
@@ -586,6 +587,26 @@ def _file_diagnostic_stats(paths):
     return destinations, path_error
 
 
+def _discard_failed_stderr_write(stderr, fd):
+    # Prevent shutdown from retrying the buffered write and replacing the
+    # intended exit status. Leave the inherited descriptor unchanged.
+    try:
+        with ExitStack() as cleanup, open(os.devnull, "wb", buffering=0) as sink:
+            saved = os.dup(fd)
+            cleanup.callback(os.close, saved)
+            inheritable = os.get_inheritable(fd)
+            os.dup2(sink.fileno(), fd, inheritable=False)
+            cleanup.callback(os.dup2, saved, fd, inheritable=inheritable)
+            stderr.flush()
+    except OSError:
+        # The process may have no descriptors left to open a drain. Close the
+        # non-owning stream layer without closing the inherited descriptor.
+        binary = getattr(stderr, "buffer", None)
+        raw = getattr(binary, "raw", binary)
+        if isinstance(raw, io.FileIO) and not raw.closefd:
+            raw.close()
+
+
 def _write_optional_compile_diagnostic(message):
     stderr = sys.stderr
     if stderr is None:
@@ -598,15 +619,7 @@ def _write_optional_compile_diagnostic(message):
             stderr.write(message)
         except OSError:
             if os.name == "posix" and fd == 2 and stderr is sys.__stderr__:
-                # Drain a failed buffered write so shutdown cannot retry it
-                # and replace the CLI status. Restore the caller's descriptor.
-                with ExitStack() as cleanup, open(os.devnull, "wb", buffering=0) as sink:
-                    saved = os.dup(fd)
-                    cleanup.callback(os.close, saved)
-                    inheritable = os.get_inheritable(fd)
-                    os.dup2(sink.fileno(), fd, inheritable=False)
-                    cleanup.callback(os.dup2, saved, fd, inheritable=inheritable)
-                    stderr.flush()
+                _discard_failed_stderr_write(stderr, fd)
     except (OSError, ValueError):
         pass
 
