@@ -5714,6 +5714,40 @@ def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_tok
     assert "above threshold fixture" not in proc.stdout
 
 
+@pytest.mark.parametrize("override", ["disabled", 1])
+def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypatch, override):
+    from ansiroll.loader import _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("legacy Core adds the omit token after merging extra vars")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: direct omit fixture
+        verbosity: "{{ omit }}"
+    - ansible.builtin.debug:
+        msg: aliased omit fixture
+        verbosity: "{{ threshold }}"
+      vars:
+        threshold: "{{ omit }}"
+"""
+    extra = json.dumps({"omit": override})
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", "-e", extra,
+                                environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", extra)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert linear.returncode == proc.returncode == 0, linear.stdout + linear.stderr + proc.stdout + proc.stderr
+    for message in ("direct omit fixture", "aliased omit fixture"):
+        assert message in linear.stdout
+        assert message in proc.stdout
+
+
 def test_compiled_simple_runs_and_matches(tmp_path):
     src, _ = compile_playbook(os.path.join(FIXTURES, "simple.yml"))
     path = os.path.join(tmp_path, "compiled.py")

@@ -6615,7 +6615,8 @@ class Runtime:
             higher_vars.update(self.extra_vars)
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
-        if task.get("special") == "set_fact" and _legacy_templating():
+        special = task.get("special")
+        if _legacy_templating() and (special == "set_fact" or (special == "debug" and self.on_result is None)):
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
         ctx.pop(_HIGH_VARS_KEY, None)
