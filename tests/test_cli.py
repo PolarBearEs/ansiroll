@@ -1,4 +1,5 @@
 import errno
+import io
 import json
 import os
 import stat
@@ -37,6 +38,361 @@ def test_compile_streams_executable_python_and_writes_manifest(tmp_path):
     subprocess.run([sys.executable, "-"], input=result.stdout, capture_output=True, check=True)
     assert " -> stdout " in result.stderr.decode("utf-16le")
     assert json.loads(manifest.read_text())["playbook"] == str(playbook)
+
+
+@pytest.mark.parametrize("destination", ["output", "manifest"])
+@pytest.mark.parametrize("stream", ["stdout", "stderr", "both"])
+def test_file_compile_rejects_artifact_shared_with_diagnostics(tmp_path, destination, stream):
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    target = output if destination == "output" else manifest
+    original = b"previous artifact\n"
+    target.write_bytes(original)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n  tasks: []\n")
+
+    with target.open("ab") as diagnostics:
+        result = subprocess.run(
+            [sys.executable, "-m", "ansiroll.cli", "compile", str(playbook),
+             "-o", str(output), "-m", str(manifest)],
+            stdout=diagnostics if stream in ("stdout", "both") else subprocess.PIPE,
+            stderr=diagnostics if stream in ("stderr", "both") else subprocess.PIPE,
+            timeout=30,
+        )
+
+    assert result.returncode == 2
+    assert target.read_bytes() == original
+    assert not (manifest if destination == "output" else output).exists()
+    if stream == "stdout":
+        assert result.stderr == f"ansiroll: {destination} path points to stdout: {target}\n".encode()
+    elif stream == "stderr":
+        assert result.stdout == b""
+
+
+def test_file_compile_preserves_separate_redirected_diagnostics(tmp_path):
+    pytest.importorskip("ansible")
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n  tasks: []\n")
+    log = tmp_path / "compile.log"
+
+    with log.open("wb") as diagnostics:
+        subprocess.run(
+            [sys.executable, "-m", "ansiroll.cli", "compile", str(playbook),
+             "-o", str(output), "-m", str(manifest)],
+            stdout=diagnostics, stderr=diagnostics, check=True, timeout=30,
+        )
+
+    assert output.read_bytes().startswith(b"#!")
+    assert json.loads(manifest.read_text())["playbook"] == str(playbook)
+    assert f"ansiroll: compiled {playbook} -> {output}" in log.read_text()
+
+
+@pytest.mark.parametrize("manifest_identity", ["separate", "stderr", "unknown"])
+def test_file_compile_rechecks_manifest_before_reporting_late_conflict(
+    monkeypatch, cli_os, tmp_path, manifest_identity,
+):
+    args = Namespace(output=tmp_path / "compiled.py", manifest=tmp_path / "manifest.json")
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_info = os.fstat(log.fileno())
+        monkeypatch.setattr(sys, "stderr", log)
+
+        def current_stat(path):
+            if path == args.manifest:
+                if manifest_identity == "stderr":
+                    return log_info
+                if manifest_identity == "unknown":
+                    raise PermissionError(errno.EACCES, "cannot inspect destination")
+            return os.stat(path)
+
+        @cli._guard_file_compile
+        def compile_command(args, stdout):
+            monkeypatch.setattr(cli_os, "stat", current_stat)
+            raise cli._FileDiagnosticConflict("stdout", "output path points to stdout")
+
+        assert compile_command(args) == 2
+        log.seek(0)
+        assert log.read() == ("ansiroll: output path points to stdout\n" if manifest_identity == "separate" else "")
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO])
+@pytest.mark.parametrize("live_descriptor", [True, False])
+def test_file_compile_requires_known_destination_for_live_diagnostics(
+    monkeypatch, cli_os, tmp_path, error, live_descriptor,
+):
+    args = Namespace(output=tmp_path / "compiled.py", manifest=tmp_path / "manifest.json")
+
+    def destination_stat(path):
+        if path == args.manifest:
+            raise OSError(error, "cannot inspect destination")
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", destination_stat)
+    monkeypatch.setattr(cli, "_fd_is_read_only", lambda fd: fd in (1, 2))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    with (tmp_path / "compile.log").open("w+") as log:
+        monkeypatch.setattr(sys, "stderr", log if live_descriptor else io.StringIO())
+        calls = []
+
+        @cli._guard_file_compile
+        def compile_command(args, stdout):
+            calls.append(args)
+            return 0
+
+        assert compile_command(args) == (2 if live_descriptor else 0)
+        assert calls == ([] if live_descriptor else [args])
+        assert log.tell() == 0
+
+
+@pytest.mark.parametrize("mode", ["missing", "closed", "read-only", "write-error", "memory"])
+def test_file_compile_succeeds_when_stderr_is_unavailable(monkeypatch, tmp_path, mode):
+    class UnavailableStream:
+        def write(self, message):
+            raise OSError(errno.EIO, "unavailable stream")
+
+    memory = io.StringIO()
+    closed = io.StringIO()
+    closed.close()
+    log = tmp_path / "compile.log"
+    log.touch()
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    playbook = tmp_path / "play.yml"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+    with log.open() as read_only:
+        streams = {"missing": None, "closed": closed, "read-only": read_only,
+                   "write-error": UnavailableStream(), "memory": memory}
+        monkeypatch.setattr(sys, "stderr", streams[mode])
+        assert cli.main(["compile", str(playbook), "-o", str(output), "-m", str(manifest)]) == 0
+
+    assert output.read_text() == "pass\n"
+    assert json.loads(manifest.read_text()) == {"modules": [], "fallback_tasks": []}
+    assert log.read_text() == ""
+    if mode == "memory":
+        assert f"ansiroll: compiled {playbook} -> {output}" in memory.getvalue()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX diagnostic pipes")
+@pytest.mark.parametrize("limit_descriptors", [False, True])
+def test_file_compile_preserves_conflict_status_with_broken_stderr(tmp_path, limit_descriptors):
+    output = tmp_path / "compiled.py"
+    output.write_bytes(b"previous artifact\n")
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    launcher = [sys.executable, "-m", "ansiroll.cli"]
+    if limit_descriptors:
+        launcher = [sys.executable, "-c", """
+import resource
+from ansiroll import cli
+
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (4, hard))
+raise SystemExit(cli.entrypoint())
+"""]
+    with output.open("ab") as stdout, os.fdopen(write_fd, "wb") as stderr:
+        result = subprocess.run(
+            launcher + ["compile", str(tmp_path / "play.yml"), "-o", str(output)],
+            stdout=stdout, stderr=stderr, timeout=10,
+        )
+    assert result.returncode == 2
+    assert output.read_bytes() == b"previous artifact\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor metadata")
+def test_file_compile_accepts_separate_diagnostics_without_null_device(monkeypatch, cli_os, tmp_path):
+    output = tmp_path / "compiled.py"
+    playbook = tmp_path / "play.yml"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+
+    def path_stat(path):
+        if path == os.devnull:
+            raise FileNotFoundError(errno.ENOENT, "no null device")
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", path_stat)
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_fd = log.fileno()
+        terminal = Namespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(4, 1), st_dev=1, st_ino=2)
+        monkeypatch.setattr(cli_os, "fstat", lambda fd: terminal if fd == log_fd else os.fstat(fd))
+        monkeypatch.setattr(sys, "stderr", log)
+        assert cli.main(["compile", str(playbook), "-o", str(output)]) == 0
+        log.seek(0)
+        assert f"ansiroll: compiled {playbook} -> {output}" in log.read()
+    assert output.read_text() == "pass\n"
+
+
+@pytest.mark.parametrize("late_destination", ["output", "manifest", "separate"])
+@pytest.mark.parametrize("stage", ["compile", "write"])
+def test_file_compile_rechecks_stderr_on_caught_error(monkeypatch, cli_os, tmp_path, late_destination, stage):
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_info = os.fstat(log.fileno())
+        aliases = {"output": str(output), "manifest": str(manifest)}
+        monkeypatch.setattr(sys, "stderr", log)
+
+        def changed_stat(path):
+            if path == aliases.get(late_destination):
+                return log_info
+            return os.stat(path)
+
+        def compile_playbook(*args, **kwargs):
+            monkeypatch.setattr(cli_os, "stat", changed_stat)
+            raise ValueError("mock compiler error")
+
+        error = "mock compiler error"
+        if stage == "compile":
+            monkeypatch.setattr(cli, "compile_playbook", compile_playbook)
+        else:
+            error = "mock output write error"
+            monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: ("pass\n", {}))
+
+            def write(*args):
+                monkeypatch.setattr(cli_os, "stat", changed_stat)
+                raise OSError(error)
+
+            monkeypatch.setattr(cli, "_write_compile_files", write)
+        assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", str(output), "-m", str(manifest)],
+                        _standalone=True) == 2
+        log.seek(0)
+        assert log.read() == ("ansiroll: %s\n" % error if late_destination == "separate" else "")
+
+
+@pytest.mark.parametrize("alias_manifest", [False, True])
+@pytest.mark.parametrize("path_error", [errno.ENAMETOOLONG, errno.ELOOP])
+def test_file_compile_reports_invalid_path_only_with_separate_stderr(monkeypatch, cli_os, tmp_path,
+                                                                    alias_manifest, path_error):
+    output = str(tmp_path / "compiled.py")
+    log_path = tmp_path / "compile.log"
+    manifest = log_path if alias_manifest else tmp_path / "manifest.json"
+
+    def path_stat(path):
+        if path == output:
+            raise OSError(path_error, os.strerror(path_error), path)
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", path_stat)
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: pytest.fail("invalid destination must fail preflight"))
+    with log_path.open("w+") as log:
+        monkeypatch.setattr(sys, "stderr", log)
+        assert cli.main(["compile", "play.yml", "-o", output, "-m", str(manifest)]) == 2
+        log.seek(0)
+        report = log.read()
+    if alias_manifest:
+        assert report == ""
+    else:
+        assert os.strerror(path_error) in report and output in report
+
+
+@pytest.mark.parametrize("destination", ["output", "manifest"])
+def test_file_compile_reports_invalid_destination(monkeypatch, tmp_path, capsys, destination):
+    output = str(tmp_path / "compiled.py")
+    manifest = str(tmp_path / "manifest.json")
+    if destination == "output":
+        output += "\x00"
+    else:
+        manifest += "\x00"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+    assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", output, "-m", manifest]) == 2
+    assert capsys.readouterr().err.startswith("ansiroll: ")
+
+
+@pytest.mark.parametrize("path_error", [errno.ENAMETOOLONG, errno.ELOOP])
+@pytest.mark.parametrize("discard_diagnostics", [False, True])
+def test_file_compile_writes_python_before_invalid_manifest(tmp_path, path_error, discard_diagnostics):
+    output = tmp_path / "compiled.py"
+    manifest = tmp_path / "manifest.json"
+    if path_error == errno.ELOOP:
+        manifest.symlink_to(manifest.name)
+    else:
+        manifest = tmp_path / ("x" * 4096)
+    script = """
+import sys
+from ansiroll import cli
+
+cli.compile_playbook = lambda *a, **k: ('pass\\n', {'modules': [], 'fallback_tasks': []})
+raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1], '-m', sys.argv[2]], _standalone=True))
+"""
+    diagnostics = subprocess.DEVNULL if discard_diagnostics else subprocess.PIPE
+    result = subprocess.run([sys.executable, "-c", script, str(output), str(manifest)],
+                            stdout=diagnostics, stderr=diagnostics, text=True, timeout=10)
+    assert result.returncode == 2, result.stderr
+    assert output.read_text() == "pass\n"
+    if not discard_diagnostics:
+        assert os.strerror(path_error) in result.stderr
+
+
+@pytest.mark.parametrize("destination", ["file", "pipe"])
+def test_file_compile_summary_preserves_stderr_encoder_state(tmp_path, destination):
+    output = tmp_path / "compiled.py"
+    diagnostics = tmp_path / "compile.log"
+    script = """
+import sys
+from ansiroll import cli
+
+def compile_playbook(*args, **kwargs):
+    sys.stderr.write('[WARNING]: fixture warning\\n')
+    return 'pass\\n', {'modules': [], 'fallback_tasks': []}
+
+cli.compile_playbook = compile_playbook
+raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1]], _standalone=True))
+"""
+    with diagnostics.open("wb") as log:
+        result = subprocess.run([sys.executable, "-c", script, str(output)],
+                                stderr=log if destination == "file" else subprocess.PIPE,
+                                env=dict(os.environ, PYTHONIOENCODING="utf-8-sig"), timeout=10)
+
+    assert result.returncode == 0
+    data = diagnostics.read_bytes() if destination == "file" else result.stderr
+    first, second = data.decode("utf-8-sig").splitlines()
+    assert first == "[WARNING]: fixture warning"
+    assert second.startswith("ansiroll: compiled play.yml")
+
+
+def test_file_compile_rejects_stdout_alias_without_writable_stderr(tmp_path):
+    output = tmp_path / "compiled.py"
+    output.write_bytes(b"previous artifact\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n  tasks: []\n")
+    log = tmp_path / "compile.log"
+    log.touch()
+
+    with output.open("ab") as stdout, log.open("rb") as stderr:
+        result = subprocess.run(
+            [sys.executable, "-m", "ansiroll.cli", "compile", str(playbook), "-o", str(output)],
+            stdout=stdout, stderr=stderr, timeout=30,
+        )
+
+    assert result.returncode == 2
+    assert output.read_bytes() == b"previous artifact\n"
+    assert not log.read_bytes()
+
+
+def test_file_compile_can_create_output_with_stdout_closed(tmp_path):
+    output = tmp_path / "compiled.py"
+    script = """
+import os
+import sys
+from ansiroll import cli
+
+cli.compile_playbook = lambda *a, **k: ('pass\\n', {'modules': [], 'fallback_tasks': []})
+sys.stdout = None
+os.close(1)
+raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1]]))
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(output)],
+                            capture_output=True, check=True, timeout=30)
+
+    assert result.stdout == b""
+    assert f"ansiroll: compiled play.yml -> {output}".encode() in result.stderr
+    assert output.read_text() == "pass\n"
 
 
 def test_stdout_compile_keeps_compiler_subprocess_diagnostics_on_stderr():
