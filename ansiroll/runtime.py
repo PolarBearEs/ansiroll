@@ -395,6 +395,18 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
     external = frozenset({None})
     unknown_local = frozenset({_UNRESOLVED_SELECTOR_KEY})
     in_closure = False
+    closure_positions, last_writes = {}, {}
+    if lookup_inputs:
+        for position, node in enumerate(expression.find_all(nodes.Node)):
+            if isinstance(node, (nodes.Macro, nodes.CallBlock)):
+                closure_positions[id(node)] = position
+            if isinstance(node, nodes.Name) and node.ctx == "store":
+                last_writes[node.name] = position
+            elif isinstance(node, (nodes.Import, nodes.Macro)):
+                last_writes[node.target if isinstance(node, nodes.Import) else node.name] = position
+            elif isinstance(node, nodes.FromImport):
+                for name in node.names:
+                    last_writes[name[1] if isinstance(name, tuple) else name] = position
 
     def target_names(target):
         if isinstance(target, nodes.Name):
@@ -504,9 +516,14 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if isinstance(node, nodes.CallBlock):
                 visit(node.call, names, top)
             # The closure can run after captured names are reassigned.
-            # Keep their possible outer reads and avoid folding their values.
-            captured = {name: sources | external for name, sources in names.items()}
-            captured_context = {name: sources | external for name, sources in context.items()}
+            # Do not use an old assignment as a literal lookup argument.
+            position = closure_positions.get(id(node))
+            rebound = ({name for name in names.keys() | context.keys() if last_writes.get(name, -1) > position}
+                       if position is not None else ())
+            captured = {name: unknown_local if name in rebound else sources | external
+                        for name, sources in names.items()}
+            captured_context = {name: unknown_local if name in rebound else sources | external
+                                for name, sources in context.items()}
             was_in_closure, in_closure = in_closure, True
             for default in node.defaults:
                 visit(default, captured, captured_context)

@@ -1083,7 +1083,8 @@ def _ordered_vars_file_inputs(ordered, deferred, compile_selections):
     return mutable, sources
 
 
-def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, unstable_assertion_vars=frozenset()):
+def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, unstable_assertion_vars=frozenset(),
+                                   *, block_assertions=None):
     """Controller values are captured for tasks selected at build time."""
     selected = []
     for node in nodes:
@@ -1093,8 +1094,17 @@ def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, u
             "role_params", "include_params", "apply_vars", "role_magic",
         )))
         task_vars = node.get("vars") or {}
-        if node.get("loop") is not None or node.get("tasks_ref"):
+        if node.get("tasks_ref"):
             unstable = {None}
+        elif node.get("loop") is not None:
+            index = node.get("index_var")
+            if isinstance(index, dict) and index.keys() == {"__ansiroll_unsafe__"}:
+                index = index["__ansiroll_unsafe__"]
+            names = (node.get("loop_var") or "item",) + ((index,) if index not in (None, "") else ())
+            if all(isinstance(name, str) and name.isidentifier() for name in names):
+                unstable = unstable.union(names, ("ansible_loop_var", "ansible_index_var", "ansible_loop"))
+            else:
+                unstable = {None}
         if None in unstable:
             scoped_assertions = None
         elif scoped_assertions:
@@ -1104,9 +1114,13 @@ def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, u
         if "include_selector" in node:
             node["tasks"] = [branch for branch in node["tasks"]
                              if branch["include_build_selected"]]
+        nested_block_assertions = block_assertions
+        if node.get("type") == "block" and task_vars:
+            nested_block_assertions = {**(block_assertions or {}), **task_vars}
         for key in ("block", "rescue", "always", "tasks", "handlers"):
             if node.get(key):
-                node[key] = _selected_include_lookup_nodes(node[key], template_files, scoped_assertions, unstable)
+                node[key] = _selected_include_lookup_nodes(
+                    node[key], template_files, scoped_assertions, unstable, block_assertions=nested_block_assertions)
         for key in ("when", "changed_when", "failed_when", "until", "loop_break_when"):
             if node.get(key):
                 node[key] = [_lookup_expression_source(cond, _LookupCondition) for cond in node[key]]
@@ -1119,12 +1133,13 @@ def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, u
             if "that" in args:
                 node["args"] = {**args, "that": [_lookup_expression_source(cond, _LookupAssertion)
                                                for cond in args["that"]]}
-            # Task-local mappings outrank ordinary play and role variables,
+            # Block and task mappings outrank ordinary play and role variables,
             # but a later write or a higher-precedence override can replace them.
-            assertion_bindings = {**(scoped_assertions or {}), **{
-                key: value for key, value in task_vars.items()
+            candidates = {**(scoped_assertions or {}), **(block_assertions or {}), **task_vars}
+            assertion_bindings = {
+                key: value for key, value in candidates.items()
                 if isinstance(value, (dict, list, tuple)) and not _can_write_var(unstable, key)
-            }}
+            }
             indirect = _indirect_assert_lookup_sources(args, assertion_bindings)
             if indirect:
                 node["_assert_lookup_conditions"] = indirect
@@ -1252,53 +1267,64 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             if _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
                 names[plugin].add(term)
 
-    def literal_subscript(node):
+    def literal_scalar(node):
         if isinstance(node, nodes.Const) and isinstance(node.value, (str, int, float, type(None))):
             return node.value
         if (isinstance(node, (nodes.Neg, nodes.Pos)) and isinstance(node.node, nodes.Const)
-                and type(node.node.value) is int):
+                and type(node.node.value) in (int, float)):
             return -node.node.value if isinstance(node, nodes.Neg) else node.node.value
         return _UNRESOLVED_SELECTOR_KEY
 
-    def values(inputs, bindings, unreachable, *, containers=False):
+    def values(inputs, bindings, unreachable, *, containers=False, trace=False):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
-        pending = [(node, ()) for node in inputs]
-        visited = set()
+        empty = frozenset()
+        pending = [(node, (), empty) for node in inputs]
+        visited = {}
         while pending:
-            node, members = pending.pop()
-            key = id(node), members
-            if not isinstance(node, nodes.Node) or key in visited or id(node) in unreachable:
+            node, members, decisions = pending.pop()
+            if not isinstance(node, nodes.Node) or id(node) in unreachable:
                 continue
-            visited.add(key)
+            paths = visited.setdefault((id(node), members), set())
+            # Repeated aliases can converge with many different branch histories.
+            if decisions in paths or len(paths) >= 64:
+                continue
+            paths.add(decisions)
             if isinstance(node, nodes.Name):
-                pending.extend((source, members) for source in bindings.get(id(node), {}).get(node.name, ()))
+                pending.extend((source, members, decisions)
+                               for source in bindings.get(id(node), {}).get(node.name, ()))
             elif isinstance(node, nodes.CondExpr):
-                pending.extend(((node.expr1, members), (node.expr2, members)))
+                for arm, chosen in ((node.expr1, True), (node.expr2, False)):
+                    required = branch_decision(node.test, chosen, bindings) if trace else empty
+                    selected = merge_projection_decisions(decisions, required)
+                    if selected is not None:
+                        pending.append((arm, members, selected))
             elif isinstance(node, nodes.Getitem):
-                index = literal_subscript(node.arg)
+                index = literal_scalar(node.arg)
                 if index is not _UNRESOLVED_SELECTOR_KEY:
-                    pending.append((node.node, (index, *members)))
+                    pending.append((node.node, (index, *members), decisions))
             elif isinstance(node, nodes.Getattr) and not hasattr({}, node.attr):
                 # Jinja tries attributes before mapping keys for dotted access.
                 # A real dict attribute such as keys() shadows the literal key.
-                pending.append((node.node, (node.attr, *members)))
+                pending.append((node.node, (node.attr, *members), decisions))
             elif members:
                 index, rest = members[0], members[1:]
                 if isinstance(node, (nodes.List, nodes.Tuple)) and isinstance(index, int):
                     if -len(node.items) <= index < len(node.items):
-                        pending.append((node.items[index], rest))
-                elif isinstance(node, nodes.Dict) and all(isinstance(pair.key, nodes.Const) for pair in node.items):
-                    for pair in reversed(node.items):
-                        if pair.key.value == index:
-                            pending.append((pair.value, rest))
-                            break
+                        pending.append((node.items[index], rest, decisions))
+                elif isinstance(node, nodes.Dict):
+                    pairs = [(literal_scalar(pair.key), pair.value) for pair in node.items]
+                    if all(key is not _UNRESOLVED_SELECTOR_KEY for key, _ in pairs):
+                        for key, value in reversed(pairs):
+                            if key == index:
+                                pending.append((value, rest, decisions))
+                                break
             elif containers and isinstance(node, (nodes.List, nodes.Tuple)):
-                pending.extend((item, ()) for item in node.items)
+                pending.extend((item, (), decisions) for item in node.items)
             elif containers and isinstance(node, nodes.Dict):
                 for pair in node.items:
-                    pending.extend(((pair.key, ()), (pair.value, ())))
+                    pending.extend(((pair.key, (), decisions), (pair.value, (), decisions)))
             else:
-                yield node
+                yield (node, decisions) if trace else node
 
     def merge_projection_decisions(first, second):
         if any((name, not value) in first for name, value in second):
@@ -1340,11 +1366,12 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         if authored is not None:
                             authored.add(part.data)
                         continue
-                    alternatives = tuple(dict.fromkeys(
-                        (str(value.value) if isinstance(value, nodes.Const)
-                         and isinstance(value.value, (bool, str)) else unknown, empty)
-                        for value in values((part,), bindings, unreachable)))
-                    segments.append(alternatives or ((unknown, empty),))
+                    alternatives = {}
+                    for value, decisions in values((part,), bindings, unreachable, trace=True):
+                        scalar = literal_scalar(value)
+                        text = str(scalar) if isinstance(scalar, (bool, str, int, float)) else unknown
+                        alternatives[text, decisions] = None
+                    segments.append(tuple(alternatives) or ((unknown, empty),))
             elif isinstance(statement, nodes.If):
                 alternatives = []
                 remaining = empty
