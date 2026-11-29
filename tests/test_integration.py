@@ -344,7 +344,8 @@ def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, m
     assert "ready-suffix-second" in frames[-1]["result"].values()
 
 
-def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_path, monkeypatch):
+@pytest.mark.parametrize("variation", ["plain", "split-group", "starred", "block-guard", "trim-default"])
+def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_path, monkeypatch, variation):
     values = {
         "ANSIROLL_SYNTHETIC_FIRST": "first",
         "ANSIROLL_SYNTHETIC_SECOND": "second",
@@ -360,6 +361,13 @@ def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_
     condition = prefix + (
         "(q('env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND') | join(',')) == 'first,second'"
     )
+    if variation == "split-group":
+        condition = prefix + (
+            "({# split #}q('env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND')"
+            " | join(',') == 'first,second')"
+        )
+    if variation == "starred":
+        condition = condition.replace("'ANSIROLL_SYNTHETIC_SECOND'", "*['ANSIROLL_SYNTHETIC_SECOND']")
     playbook = tmp_path / "play.yml"
     play_vars = {f"flag_{index}": False for index in range(7)}
     play_vars["flag"] = False
@@ -373,12 +381,18 @@ def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_
     - debug:
         msg: >-
           {{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
-                    default=missing_alias | default("{{ lookup('env', 'ANSIROLL_SYNTHETIC_DEFAULT') }}")) }}
+                    default=missing_alias | default("{{ lookup('env', 'ANSIROLL_SYNTHETIC_DEFAULT') }}")TRIM) }}
     - debug:
         msg: >-
           {% set fallback = "{{ q('env', 'ANSIROLL_SYNTHETIC_UNUSED') }}" if not flag else '' %}
-          {{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=(fallback ~ '-suffix') if flag else '') }}
-""".replace("PLAY_VARS", json.dumps(play_vars)).replace("CONDITION", json.dumps(condition)))
+          GUARDED_LOOKUP
+""".replace("PLAY_VARS", json.dumps(play_vars)).replace("CONDITION", json.dumps(condition))
+        .replace("TRIM", " | trim" if variation == "trim-default" else "")
+        .replace("GUARDED_LOOKUP", (
+            "{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=fallback ~ '-suffix') }}{% endif %}"
+            if variation == "block-guard"
+            else "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=(fallback ~ '-suffix') if flag else '') }}"
+        )))
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
     assert plan["controller_env"] == {key: value for key, value in values.items() if not key.endswith("_UNUSED")}
     for name in values:

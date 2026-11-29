@@ -14,11 +14,12 @@ import pkgutil
 import re
 import stat
 import time
+from bisect import bisect_right
 from collections import deque
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache, partial
-from itertools import product
+from itertools import accumulate, chain, product
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -1285,6 +1286,18 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         return _UNRESOLVED_SELECTOR_KEY
 
     def literal_default_fallback(node, bindings):
+        trims = []
+        while isinstance(node, nodes.Filter) and node.name == "trim":
+            if node.dyn_args is not None or node.dyn_kwargs is not None or len(node.args) + len(node.kwargs) > 1:
+                return None
+            if node.kwargs and node.kwargs[0].key != "chars":
+                return None
+            args = node.args or [keyword.value for keyword in node.kwargs]
+            chars = literal_scalar(args[0]) if args else None
+            if chars is not None and not isinstance(chars, str):
+                return None
+            trims.append(chars)
+            node = node.node
         if not isinstance(node, nodes.Filter) or node.name not in ("default", "d"):
             return None
         options = _selector_default_arguments(node)
@@ -1303,7 +1316,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             boolean = bound_scalar(options["boolean"]) if "boolean" in options else False
             if primary or (boolean is not _UNRESOLVED_SELECTOR_KEY and not boolean):
                 return None
-        return fallback.value
+        text = fallback.value
+        for chars in reversed(trims):
+            text = text.strip(chars)
+        return text if _is_templated(text) else None
 
     def literal_key(node):
         if isinstance(node, nodes.Tuple):
@@ -1313,7 +1329,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return _UNRESOLVED_SELECTOR_KEY
         return literal_scalar(node)
 
-    def literal_concatenations(node, analysis, text_limit, macro_options):
+    def literal_concatenations(node, analysis, text_limit, macro_options, required):
         # Reuse the finite value walk for each operand. Join only complete
         # strings so runtime operands cannot change what counts as a template.
         cached = {}
@@ -1329,7 +1345,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 segments = []
                 for part in concat.nodes:
                     choices = {}
-                    for candidate, required in values((part,), analysis, trace=True, macro_options=macro_options):
+                    for candidate, path in values((part,), analysis, trace=True, macro_options=macro_options,
+                                                  required=required):
                         scalar = literal_scalar(candidate)
                         if scalar is not _UNRESOLVED_SELECTOR_KEY:
                             alternatives = ((str(scalar), frozenset()),)
@@ -1338,7 +1355,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         else:
                             continue
                         for text, decisions in alternatives:
-                            merged = merge_projection_decisions(required, decisions)
+                            merged = merge_projection_decisions(path, decisions)
                             if merged is not None:
                                 choices[text, merged] = None
                                 if len(choices) == 64:
@@ -1356,17 +1373,23 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         return expand(node)
 
-    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False, text_limit=None):
+    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False, text_limit=None,
+               required=frozenset()):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
-        bindings, unreachable, value_branches = analysis
+        bindings, unreachable, value_branches, guards = analysis
         empty = frozenset()
-        pending = [(node, (), empty) for node in inputs]
+        pending = [(node, (), required) for node in inputs]
         visited = {}
         while pending:
             node, members, decisions = pending.pop()
             late_option = macro_options and isinstance(node, _LateMacroLookupBinding)
             if (not isinstance(node, nodes.Node) and not late_option) or id(node) in unreachable:
                 continue
+            if trace and id(node) in guards:
+                guard = guards[id(node)]
+                decisions = merge_projection_decisions(decisions, guard) if guard is not None else None
+                if decisions is None:
+                    continue
             paths = visited.setdefault((id(node), members), set())
             # Repeated aliases can converge with many different branch histories.
             if decisions in paths or len(paths) >= 64:
@@ -1422,11 +1445,9 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     pending.extend(((pair.key, (), decisions), (pair.value, (), decisions)))
             else:
                 if text_limit is not None and isinstance(node, nodes.Concat):
-                    for text, required in literal_concatenations(node, analysis, text_limit, macro_options):
-                        merged = merge_projection_decisions(decisions, required)
-                        if merged is not None:
-                            result = nodes.Const(text)
-                            yield (result, merged) if trace else result
+                    for text, path in literal_concatenations(node, analysis, text_limit, macro_options, decisions):
+                        result = nodes.Const(text)
+                        yield (result, path) if trace else result
                 else:
                     yield (node, decisions) if trace else node
 
@@ -1444,15 +1465,44 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return frozenset(((test.name, value),))
         return frozenset()
 
-    def output_projections(body, analysis, unknown, combine, authored=None):
+    def block_guards(tree, bindings, unreachable):
+        # Keep constraints from Jinja block branches when following a later
+        # reference to an assignment or scanning arguments of a guarded call.
+        empty = frozenset()
+        guards = {}
+        pending = [(tree, empty)]
+        while pending:
+            node, decisions = pending.pop()
+            if id(node) in unreachable:
+                continue
+            if decisions != empty:
+                guards[id(node)] = decisions
+            if isinstance(node, nodes.If) and decisions is not None:
+                remaining = decisions
+                for branch in (node, *node.elif_):
+                    pending.append((branch.test, remaining))
+                    chosen = (merge_projection_decisions(remaining, branch_decision(branch.test, True, bindings))
+                              if remaining is not None else None)
+                    pending.extend((child, chosen) for child in branch.body)
+                    if remaining is not None:
+                        remaining = merge_projection_decisions(remaining, branch_decision(branch.test, False, bindings))
+                pending.extend((child, remaining) for child in node.else_)
+            else:
+                pending.extend((child, decisions) for child in node.iter_child_nodes())
+        return guards
+
+    def output_projections(body, analysis, unknown, combine, *, keep_spans=False):
         # Static output is inserted where the template emits it, so quoting and
         # escaping in the surrounding expression still determine its meaning.
-        bindings, unreachable, _ = analysis
+        bindings, unreachable, _, _ = analysis
         segments = []
         empty = frozenset()
 
+        def fragment(text):
+            return (text,) if keep_spans else text
+
         def project(body):
-            return output_projections(body, analysis, unknown, combine, authored)
+            return output_projections(body, analysis, unknown, combine, keep_spans=keep_spans)
 
         def with_decisions(body, required):
             if required is not None:
@@ -1467,18 +1517,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             if isinstance(statement, nodes.Output):
                 for part in statement.nodes:
                     if isinstance(part, nodes.TemplateData):
-                        segments.append(((part.data, empty),))
-                        if authored is not None:
-                            authored.add(part.data)
+                        segments.append(((fragment(part.data), empty),))
                         continue
                     alternatives = {}
                     for value, decisions in values((part,), analysis, trace=True):
                         scalar = literal_scalar(value)
                         text = str(scalar) if isinstance(scalar, (bool, str, int, float)) else unknown
-                        alternatives[text, decisions] = None
-                        if authored is not None and isinstance(scalar, str):
-                            authored.add(scalar)
-                    segments.append(tuple(alternatives) or ((unknown, empty),))
+                        alternatives[fragment(text), decisions] = None
+                    segments.append(tuple(alternatives) or ((fragment(unknown), empty),))
             elif isinstance(statement, nodes.If):
                 alternatives = []
                 remaining = empty
@@ -1502,13 +1548,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             elif isinstance(statement, (nodes.With, nodes.Scope)):
                 segments.append(project(statement.body))
             elif not isinstance(statement, (nodes.Assign, nodes.AssignBlock, nodes.Macro, nodes.Import, nodes.FromImport)):
-                segments.append(((unknown, empty),))
+                segments.append(((fragment(unknown), empty),))
         return combine(segments)
 
-    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False, text_limit=None):
+    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False, text_limit=None,
+                            keep_spans=False):
         # Limit viable prefixes at each step. Filtering a Cartesian product
         # after generation would still visit exponentially many conflicts.
-        outputs = [("", required)]
+        outputs = [((), required)] if keep_spans else [("", required)]
         for choices in segments:
             if spread:
                 # Retry each retained prefix before saturation, varying the
@@ -1550,7 +1597,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         break
                 else:
                     return None
-            return "".join(parts), decisions
+            return tuple(chain.from_iterable(parts)), decisions
 
         boolean = r"(?:true|false|True|False)"
         conjunction = re.compile(rf"\s*(?:(?:{boolean}|\(\s*{boolean}\s*\))\s+and(?:\s+|$))*")
@@ -1564,8 +1611,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             for choices in segments:
                 if len(choices) == 1:
                     result.append(choices)
-                elif all(conjunction.fullmatch(text) for text, _ in choices):
-                    result.append(tuple(choice for choice in choices if not false_guard.search(choice[0])))
+                elif all(conjunction.fullmatch("".join(spans)) for spans, _ in choices):
+                    result.append(tuple(choice for choice in choices if not false_guard.search("".join(choice[0]))))
                 else:
                     return None
             return result
@@ -1574,7 +1621,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         # the sample budget on alternative prefixes. The normal parser still
         # decides whether the call is reachable in the complete expression.
         authored_seeds = [(index, choice) for index, choices in enumerate(segments)
-                          for choice in choices if _LOOKUP_CALL_TEXT.search(choice[0])]
+                          for choice in choices if any(_LOOKUP_CALL_TEXT.search(span) for span in choice[0])]
         conjunctions = {}
         for index, seed in authored_seeds:
             prefix = segments[:index]
@@ -1590,7 +1637,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         def prefix_projections(index, seed):
             text, required = seed
-            prefixes = bounded_projections(segments[:index], [], required=required, spread=True)
+            prefixes = bounded_projections(segments[:index], [], required=required, spread=True, keep_spans=True)
             # A witness may be blocked by the fixed syntax. Give both ends
             # of the fallback sample a turn before other retries consume it.
             for rank in range(len(prefixes)):
@@ -1611,7 +1658,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     return list(outputs)
                 retries.append(retry)
 
-        seeds = [(-1, ("", frozenset()))]
+        seeds = [(-1, ((), frozenset()))]
         seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
                      for choice in choices)
         for index, seed in seeds:
@@ -1642,48 +1689,54 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     if unknown not in term and _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
                         yield plugin, term
 
-    def lookup_signature(call):
-        return (call.node.name, tuple(literal_scalar(arg) for arg in call.args),
-                tuple((option.key, literal_scalar(option.value)) for option in call.kwargs),
-                call.dyn_args is not None, call.dyn_kwargs is not None)
-
-    def authored_lookup_calls(text):
-        # Only complete calls within one authored segment can add terms in
-        # the overflow sample. Normal projection may assemble expression text.
+    def mark_authored_lookup_calls(spans):
+        # Lex the complete expression so surrounding quotes and parentheses
+        # remain balanced. Admit a call only when one span supplies it in full.
+        source = "{{ " + "".join(spans) + " }}"
+        boundaries = tuple(accumulate(map(len, spans), initial=3))
+        tokens = []
+        offset = 0
         try:
-            tokens = [(kind, value) for _, kind, value in env.lex("{{ " + text + " }}")
-                      if kind != "whitespace"]
+            for _, kind, value in env.lex(source):
+                if not source.startswith(value, offset):
+                    return None
+                if kind != "whitespace":
+                    tokens.append((offset, kind, value))
+                offset += len(value)
         except TemplateSyntaxError:
-            return
+            return None
+
         openings = []
-        remaining = 64 * len(tokens)
-        for end, token in enumerate(tokens):
-            if token == ("operator", "("):
+        targets = set()
+        for end, (offset, kind, value) in enumerate(tokens):
+            if (kind, value) == ("operator", "("):
                 openings.append(end)
-                continue
-            if token != ("operator", ")") or not openings:
+            if (kind, value) != ("operator", ")") or not openings:
                 continue
             start = openings.pop() - 1
             if start < 1:
                 continue
-            kind, name = tokens[start]
+            begin, kind, name = tokens[start]
             if (kind != "name" or name not in ("lookup", "query", "q")
-                    or tokens[start - 1] == ("operator", ".") or tokens[start + 2][0] != "string"):
+                    or tokens[start - 1][1:] == ("operator", ".") or tokens[start + 2][1] != "string"):
                 continue
-            width = end - start + 1
-            if width > remaining:
-                continue
-            remaining -= width
-            expression = " ".join(value for _, value in tokens[start:end + 1])
-            try:
-                call = env.parse("{{ " + expression + " }}").body[0].nodes[0]
-            except (RecursionError, SyntaxError, TemplateSyntaxError, TypeError, ValueError):
-                continue
-            if not isinstance(call, nodes.Call) or not call.args or not isinstance(call.args[0], nodes.Const):
-                continue
-            alias = call.args[0].value
-            if isinstance(alias, str) and _setup_builtin_lookup(alias) in names:
-                yield lookup_signature(call)
+            boundary = bisect_right(boundaries, begin)
+            if boundary < len(boundaries) and offset + 1 <= boundaries[boundary]:
+                targets.add(begin)
+        if not targets:
+            return None
+
+        # Distinguish authorized call nodes by occurrence. Restore the names
+        # before analyzing scopes, so lexical shadowing applies as usual.
+        prefix = "__ansiroll_authored_"
+        while prefix in source:
+            prefix += "_"
+        parts = []
+        begin = 0
+        for offset in sorted(targets):
+            parts.extend((source[begin:offset], prefix))
+            begin = offset
+        return "".join((*parts, source[begin:])), prefix
 
     def collect(text, environment, *, evaluate_output=False):
         indirect = evaluate_output is _LookupIndirectAssertion
@@ -1693,7 +1746,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         while templates:
             entry = templates.pop()
             source, parser, evaluate_output, first_term_only, projection = entry
-            projected_unknown, lexical_fallback, allowed_calls = projection or (None, False, None)
+            projected_unknown, lexical_fallback, authored_prefix = projection or (None, False, None)
             if entry in sources or not _LOOKUP_CALL_TEXT.search(source):
                 continue
             sources.add(entry)
@@ -1706,10 +1759,19 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     for literal in tree.find_all(nodes.Const):
                         if isinstance(literal.value, str) and projected_unknown in literal.value:
                             literal.value = _UNRESOLVED_SELECTOR_KEY
+                allowed_calls = None
+                if authored_prefix:
+                    allowed_calls = set()
+                    for call in tree.find_all(nodes.Call):
+                        target = call.node
+                        if isinstance(target, nodes.Name) and target.name.startswith(authored_prefix):
+                            target.name = target.name[len(authored_prefix):]
+                            allowed_calls.add(id(call))
                 value_branches = {}
                 bindings, unreachable, calls, _, _ = _selector_scope(
                     tree, {}, retain_mutable=True, lookup_inputs=True, value_branches=value_branches)
-                analysis = bindings, unreachable, value_branches
+                guards = block_guards(tree, bindings, unreachable)
+                analysis = bindings, unreachable, value_branches, guards
             except (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error):
                 if lexical_fallback:
                     # Interpolation may supply syntax rather than a value.
@@ -1730,13 +1792,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         templates.extend(("{{ " + expression + " }}", env, False, first_term_only,
                                           (unknown, True, None)) for expression, _ in outputs)
                         if truncated:
-                            authored = set()
                             representatives = output_projections(
-                                tree.body, analysis, unknown, representative_projections, authored)
-                            authored_calls = frozenset(call for part in authored for call in authored_lookup_calls(part))
-                            if authored_calls:
-                                templates.extend(("{{ " + expression + " }}", env, False, first_term_only,
-                                                  (unknown, False, authored_calls)) for expression, _ in representatives)
+                                tree.body, analysis, unknown, representative_projections, keep_spans=True)
+                            for spans, _ in representatives:
+                                marked = mark_authored_lookup_calls(spans)
+                                if marked is not None:
+                                    expression, prefix = marked
+                                    templates.append((expression, env, False, first_term_only,
+                                                      (unknown, False, prefix)))
                     # A whole expression may return an indirect list of
                     # conditions. A list embedded in text is just rendered text.
                     accepts_list = issubclass(evaluate_output, _LookupAssertion) or (
@@ -1766,28 +1829,34 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     continue
                 if first_term_only and target.name != "lookup":
                     continue
+                required = guards.get(id(call), frozenset())
+                if required is None or (allowed_calls is not None and id(call) not in allowed_calls):
+                    continue
                 positional = list(call.args[1:])
                 if allowed_calls is None:
                     if call.args and call.dyn_args is not None:
-                        for expansion in values((call.dyn_args,), analysis):
+                        for expansion, _ in values((call.dyn_args,), analysis, trace=True, required=required):
                             if isinstance(expansion, (nodes.List, nodes.Tuple)):
                                 positional.extend(expansion.items)
                     # The runtime templates string terms and option values before dispatch.
                     inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
                     if call.dyn_kwargs is not None:
-                        for expansion in values((call.dyn_kwargs,), analysis, macro_options=True):
+                        for expansion, _ in values((call.dyn_kwargs,), analysis, macro_options=True,
+                                                   trace=True, required=required):
                             if isinstance(expansion, nodes.Dict):
                                 inputs.extend(pair.value for pair in expansion.items)
                     # Bound synthesized text as well as the number of
                     # alternatives when a chain of aliases repeats an operand.
                     for arg, _ in values(inputs, analysis, containers=True, trace=True, macro_options=True,
-                                         text_limit=64 * len(source)):
+                                         text_limit=64 * len(source), required=required):
                         if isinstance(arg, nodes.Const) and _is_templated(arg.value):
                             templates.append((arg.value, env, False, first_term_only or rebound, None))
                         else:
                             fallback = literal_default_fallback(arg, bindings)
                             if fallback is not None:
                                 templates.append((fallback, env, False, True, None))
+                elif isinstance(call.dyn_args, (nodes.List, nodes.Tuple)):
+                    positional.extend(call.dyn_args.items)
                 if (not call.args or not isinstance(call.args[0], nodes.Const)
                         or not isinstance(call.args[0].value, str)):
                     continue
@@ -1796,9 +1865,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     pattern = _CONTROLLER_LOOKUP_TERMS[plugin]
                     terms = call.args[1:2] if first_term_only or rebound else positional
                     if allowed_calls is None:
-                        terms = values(terms, analysis)
-                    elif lookup_signature(call) not in allowed_calls:
-                        continue
+                        terms = (term for term, _ in values(terms, analysis, trace=True, required=required))
                     names[plugin].update(arg.value for arg in terms
                                          if isinstance(arg, nodes.Const) and isinstance(arg.value, str)
                                          and pattern.fullmatch(arg.value))
