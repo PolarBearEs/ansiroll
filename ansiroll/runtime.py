@@ -9942,6 +9942,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
     delegated_ansible_facts_overrides = set()
     include_vars_layer = {}
     module_fact_layer = {}
+    active_datetime_roles = {}
     for play in plays:
         if failed:
             # A host that failed is removed from the rest of the playbook.
@@ -9959,6 +9960,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
                      native_only=native_only, inventory_defaults=inventory_defaults)
         rt._include_vars_layer = dict(include_vars_layer)
         rt._module_fact_layer = dict(module_fact_layer)
+        rt.templater._active_datetime_roles = active_datetime_roles
         rt._vars_file_host_vars = vars_file_host_vars
         rt._delegated_ansible_facts_overrides = delegated_ansible_facts_overrides
         engine_profile["runtime_init"] += time.monotonic() - init_started

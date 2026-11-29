@@ -156,6 +156,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     actions = set()
     uuids = {}
     runtime_writes = set()
+    role_filter_dirs = set()
     for play in play_defs:
         loader.restore_legacy_import_fields(play)
         # Like ansible-playbook (cli/playbook.py, executor/playbook_executor.py):
@@ -165,7 +166,8 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         basedir = os.path.abspath(getattr(play, "_included_path", None) or pb_dir)
         loader.set_basedir(basedir)
         node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes,
-                             filter_dirs=filter_dirs, filter_inputs=known_filter_inputs)
+                             filter_dirs=filter_dirs, filter_inputs=known_filter_inputs,
+                             role_filter_dirs=role_filter_dirs)
         compiled_play_vars = node.pop("_gather_compile_vars", None)
         hash_scope = node.pop("_gather_hash_scope", None)
         if compiled_play_vars is not None:
@@ -774,7 +776,8 @@ def _rewrite_includes(data, *, playbook=False, defer_import_fields=None):
 
 
 def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
-                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None, filter_inputs=None):
+                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None, filter_inputs=None,
+                  role_filter_dirs=None):
     from ansible import constants as C
     from ansible.plugins.loader import filter_loader
     from .runtime import _selector_template_sources
@@ -977,9 +980,13 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
             task_nodes=tasks + handlers, extra_vars=manager.extra_vars,
             variable_layers=(all_vars, play_vars, filter_inputs),
         )
+    if role_filter_dirs is None:
+        role_filter_dirs = includes.expanded_role_filter_dirs
+    else:
+        role_filter_dirs.update(includes.expanded_role_filter_dirs)
     result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs,
                                                     datetime_alias=collect_datetime_alias,
-                                                    expanded_role_filter_dirs=includes.expanded_role_filter_dirs)
+                                                    expanded_role_filter_dirs=role_filter_dirs)
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
     lookup_sources = {
@@ -1765,9 +1772,10 @@ def _references_legacy_datetime(*sources, task_nodes=(), extra_vars=None, variab
             for key, value in node.items():
                 if key not in children and not (key == "_baked" and node.get("special") == "copy"):
                     yield value, variables
+            child_params = node_vars if node.get("type") == "include" and include_params is None else include_params
             for key in children:
                 yield from task_sources(node.get(key) or (), (node.get("apply_vars"), node_vars, *enclosing),
-                                        (include_params, *params))
+                                        (child_params, *params))
 
     def static_name(node, variables, active=()):
         if isinstance(node, nodes.Const):
