@@ -650,6 +650,10 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
                 path.append(root.attr)
             elif isinstance(root.arg, nodes.Const) and isinstance(root.arg.value, (str, int)):
                 path.append(root.arg.value)
+            elif (isinstance(root.arg, (nodes.Neg, nodes.Pos)) and isinstance(root.arg.node, nodes.Const)
+                  and type(root.arg.node.value) is int):
+                index = root.arg.node.value
+                path.append(-index if isinstance(root.arg, nodes.Neg) else index)
             else:
                 vars_access = isinstance(root.node, nodes.Name) and root.node.name == "vars"
                 if vars_access and computed is not None:

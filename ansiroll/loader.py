@@ -1374,12 +1374,13 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
         except TemplateSyntaxError:
             return True, {}
         unreachable = _selector_scope(parsed, reachable_scope)[1] if reachable_scope is not None else ()
-        pending = [parsed]
+        # Jinja resolves filters and tests when compiling even dead branches.
+        # Lookup calls are evaluated only on the reachable path.
+        pending = [(parsed, True)]
         while pending:
-            node = pending.pop()
-            if id(node) in unreachable:
-                continue
-            pending.extend(node.iter_child_nodes())
+            node, reachable = pending.pop()
+            reachable = reachable and id(node) not in unreachable
+            pending.extend((child, reachable) for child in node.iter_child_nodes())
             if isinstance(node, (nodes.Filter, nodes.Test)):
                 kind, supported, missing = (("filter", env.filters, missing_filters) if isinstance(node, nodes.Filter)
                                             else ("test", env.tests, missing_tests))
@@ -1387,7 +1388,7 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
                     return True, {}
                 if node.name not in supported:
                     missing.add(node.name)
-            if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
+            if (reachable and isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
                     and node.node.name in ("lookup", "query", "q") and node.args
                     and isinstance(node.args[0], nodes.Const)
                     and str(node.args[0].value).rsplit(".", 1)[-1] in ("file", "pipe")):
@@ -2962,12 +2963,15 @@ def _template_include_filename(task, value, includes, *, runtime_portable=False)
 
 def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
     """Project non-looped apply bindings into the filename resolver's scope."""
+    def literal_mapping(value):
+        return isinstance(value, dict) and all(not _is_templated(key) for key in value)
+
     compiled = {}
     for name, value in variables.items():
         if not _contains_dynamic_value(value):
             compiled[name] = value
             continue
-        if portable and isinstance(value, dict) and all(not _is_templated(key) for key in value):
+        if portable and literal_mapping(value):
             compiled[name] = _compile_apply_filename_vars(task, value, includes, portable=True)
             continue
         if portable and isinstance(value, list):
@@ -2975,6 +2979,10 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
             for index, item in enumerate(value):
                 if not _contains_dynamic_value(item):
                     prefix.append(item)
+                    continue
+                if literal_mapping(item):
+                    # Deferred mapping members do not remove the list entry.
+                    prefix.append(_compile_apply_filename_vars(task, item, includes, portable=True))
                     continue
                 rendered = _template_include_value(task, {name: [item]}, includes, portable=True)
                 if rendered is _UNRESOLVED_INCLUDE_VALUE:

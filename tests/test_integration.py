@@ -7657,6 +7657,48 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     assert "nested-runtime" in proc.stdout
 
 
+@pytest.mark.parametrize("dead_arm", [
+    "raw | synthetic.fixtures.trim_filename",
+    "'unused.yml' if raw is synthetic.fixtures.check_filename else 'other.yml'",
+], ids=["filter", "test"])
+def test_compile_defers_apply_filename_with_dead_collection_plugin(tmp_path, monkeypatch, dead_arm):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    from ansible._internal._templating._jinja_plugins import JinjaPluginIntercept
+
+    original = JinjaPluginIntercept.__getitem__
+    loads = []
+
+    def find_plugin(registry, name):
+        if name.startswith("synthetic.fixtures."):
+            loads.append(name)
+            return lambda value: value
+        return original(registry, name)
+
+    monkeypatch.setattr(JinjaPluginIntercept, "__getitem__", find_plugin)
+    tasks = tmp_path / "roles" / "fixture" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+    (tasks / "chosen.yml").write_text("- debug: {msg: synthetic-child}\n")
+    play = tmp_path / "play.yml"
+    expression = "{{ 'chosen.yml' if true else (" + dead_arm + ") }}"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {raw: fallback}
+  tasks:
+    - include_role:
+        name: fixture
+        apply:
+          vars:
+            source_file: EXPRESSION
+""".replace("EXPRESSION", json.dumps(expression)))
+    _, manifest = compile_playbook(str(play))
+    assert not loads
+    assert any("runtime apply variables" in item["reason"] for item in manifest["fallback_tasks"])
+
+
 def test_compile_skips_deferred_child_include_under_active_apply(tmp_path, monkeypatch):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
@@ -7738,6 +7780,10 @@ def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypat
     ("{{ filenames[1] }}", True),
     ("{{ filenames[-2] }}", True),
     ("{{ reversed_filenames[1] }}", True),
+    ("{{ records[0].filename }}", False),
+    ("{{ records[1].filename }}", False),
+    ("{{ records[-2].filename }}", False),
+    ("{{ records[0].unused }}", True),
 ])
 def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector, deferred):
     from ansible.plugins.loader import lookup_loader
@@ -7765,6 +7811,10 @@ def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypat
               unused: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"
             filenames: [chosen.yml, "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"]
             reversed_filenames: ["{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}", chosen.yml]
+            records:
+              - filename: chosen.yml
+                unused: "{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}"
+              - {filename: chosen.yml}
 """)
     source, manifest = compile_playbook(str(play))
     assert not calls
@@ -11715,7 +11765,9 @@ def test_vars_file_alternate_selector_rejects_shadowed_vars_lookup(tmp_path, mon
 
 @pytest.mark.parametrize(("kind", "expression"), [("filter", "child | lower"), ("test", "child is string")])
 @pytest.mark.parametrize("location", ["playbook", "configured"])
-def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path, monkeypatch, kind, expression, location):
+@pytest.mark.parametrize("reachable", [False, True])
+def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(
+        tmp_path, monkeypatch, kind, expression, location, reachable):
     from types import SimpleNamespace
 
     from ansible.plugins.loader import filter_loader, test_loader
@@ -11727,6 +11779,8 @@ def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path,
     monkeypatch.setattr(loader, "_get_paths_with_context", lambda: paths)
     task = SimpleNamespace(get_search_path=lambda: [str(tmp_path)],
                            _loader=SimpleNamespace(get_basedir=lambda: str(tmp_path)))
+    if not reachable:
+        expression = "'chosen.yml' if true else (" + expression + ")"
     filename = "{{ " + expression + " }}"
     if _core_version() >= (2, 19):
         from ansible.template import trust_as_template
