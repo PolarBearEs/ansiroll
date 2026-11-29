@@ -142,6 +142,8 @@ def test_inline_template_whitespace_matches_linear(tmp_path, monkeypatch, use_st
                 ("{{ [1] | string }} ", "[1] "),
                 ("{{ [missing] }} ", "[AnsibleUndefined] "),
             ])
+    if Version(__version__) >= Version("2.16"):
+        cases.append(("{{ '{[]: 1}' }} ", "{[]: 1} "))
     tasks = []
     for source, _ in cases:
         tasks.extend([

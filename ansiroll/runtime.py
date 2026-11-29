@@ -3522,7 +3522,7 @@ def _legacy_padded_expression_value(result, source, ctx):
                 return result
     try:
         value = ast.literal_eval(ast.parse(result, mode="eval"))
-    except (ValueError, SyntaxError):
+    except (TypeError, ValueError, SyntaxError):
         return result
     if isinstance(value, str) and _core_at_least(2, 14, 1):
         quote = result[0]
