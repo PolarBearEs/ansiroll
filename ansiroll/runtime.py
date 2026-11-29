@@ -2150,7 +2150,7 @@ def _query(name, *args, **kwargs):
 
 def _lazy_container(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
     if isinstance(value, dict):
-        return _LazyTplDict(value, rt, ctx, dynamic, origin, task_vars)
+        return _LazyTplDict(value, rt, ctx, dynamic, origin, task_vars, delegated=delegated)
     if isinstance(value, list):
         return _LazyTplList(value, rt, ctx, dynamic, origin, task_vars, delegated=delegated)
     return value
@@ -2220,7 +2220,7 @@ def _read_lazy_member(container, value):
 class _LazyTplDict(dict):
     """A vars container whose values render only when accessed."""
 
-    def __init__(self, raw, rt, ctx, dynamic=False, origin=None, task_vars=False):
+    def __init__(self, raw, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
         dict.__init__(self, raw)
         self._raw = raw
         self._rt = rt
@@ -2229,6 +2229,7 @@ class _LazyTplDict(dict):
         self._origin = ctx if origin is None else origin
         self._dynamic = dynamic
         self._task_vars = task_vars
+        self._check_materialized_members = delegated and _core_at_least(2, 19)
 
     def _render_ctx(self):
         if not self._dynamic:
@@ -2275,10 +2276,24 @@ class _LazyTplDict(dict):
         return KeysView(self)
 
     def items(self):
+        if self._check_materialized_members or self._rt.templater._resolving_delegated_file_value:
+            return self._delegated_entries(self, include_keys=True)
         return [(k, self[k]) for k in self]
 
     def values(self):
+        if self._check_materialized_members or self._rt.templater._resolving_delegated_file_value:
+            return self._delegated_entries(dict.keys(self), include_keys=False)
         return [self[k] for k in dict.keys(self)]
+
+    def _delegated_entries(self, keys, *, include_keys):
+        entries = []
+        for key in keys:
+            value = self[key]
+            if _is_undef(value):
+                # Keep the failure at the call result so default can recover.
+                return value
+            entries.append((key, value) if include_keys else value)
+        return entries
 
     def copy(self):
         raw_items = dict.items(self)
@@ -2297,7 +2312,8 @@ class _LazyTplDict(dict):
 
     def __repr__(self):
         # str()/repr() inside a template shows the rendered values.
-        return repr({k: self[k] for k in self})
+        value = {key: self[key] for key in self}
+        return repr(_finalize_file_value(value, preserve_omit=True) if self._check_materialized_members else value)
 
     __str__ = __repr__
 
@@ -2503,6 +2519,7 @@ class _LazyMappingSnapshot(_LazyTplDict):
 
     def __init__(self, source, bindings, *, inventory=False):
         super().__init__(bindings, source._rt, source._render_ctx(), origin=source._origin, task_vars=source._task_vars)
+        self._check_materialized_members = source._check_materialized_members
         self._task_binding = getattr(source, "_task_binding", None)
         self._inventory_snapshot = inventory
         if inventory:
@@ -3204,7 +3221,9 @@ class _LazyTplList(list):
         return list(iter(self)).count(item)
 
     def __repr__(self):
-        return repr(list(iter(self)))
+        value = list(self)
+        return repr(_finalize_file_value(value, preserve_omit=True)
+                    if self._delegated and _core_at_least(2, 19) else value)
 
     __str__ = __repr__
 
@@ -3842,6 +3861,13 @@ class _FileCodeGenerator(_AnsirollCodeGenerator):
         if finalize.src is not None:
             self.write(")")
 
+    def visit_Concat(self, node, frame):
+        self.write("environment._ansiroll_concat_expression(" + self.get_context_ref() + ".eval_ctx, (")
+        for operand in node.nodes:
+            self.visit(operand, frame)
+            self.write(", ")
+        self.write("))")
+
 
 class _ConditionalFileCodeGenerator(_ConditionalCodeGenerator, _FileCodeGenerator):
     pass
@@ -3859,6 +3885,32 @@ def _native_file_text(value):
     if value is None:
         return ""
     return str(_native_output_value(value, plain_strings=True))
+
+
+def _file_string_filter(value):
+    return _string_filter(_finalize_file_value(value, preserve_omit=True))
+
+
+def _concat_file_expression(eval_ctx, values):
+    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
+    return join(_finalize_file_value(value, preserve_omit=True) for value in values)
+
+
+def _finalize_file_value(value, *, preserve_omit=False):
+    if isinstance(value, dict):
+        out = {}
+        for key, member in value.items():
+            if preserve_omit or not isinstance(member, _Omit):
+                key = _KEYWORD_OMIT if preserve_omit and isinstance(key, _Omit) else _fail_on_undef(key)
+                out[key] = _finalize_file_value(member, preserve_omit=preserve_omit)
+        return out
+    if isinstance(value, (list, tuple)):
+        members = [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
+                   if preserve_omit or not isinstance(member, _Omit)]
+        return tuple(members) if preserve_omit and isinstance(value, tuple) else members
+    if preserve_omit and isinstance(value, _Omit):
+        return _KEYWORD_OMIT
+    return _fail_on_undef(value)
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -4034,6 +4086,7 @@ class _Templater:
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
+        self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
@@ -4064,6 +4117,9 @@ class _Templater:
         if _core_at_least(2, 19):
             self.env.filters["string"] = _string_filter
             self.env.filters["ansible.builtin.string"] = _string_filter
+            pprint_filter = self.env.filters["pprint"]
+            self.env.filters["pprint"] = _wrap_filter(
+                lambda value: pprint_filter(_fail_on_undef(_mark_unsafe(_concretize(value)))))
         tests = _PluginDict("test", self._plugin_errors["test"])
         tests.update(self.env.tests)
         self.env.tests = tests
@@ -4320,7 +4376,11 @@ class _Templater:
     def _play_var_scope(self, ctx, strict):
         if isinstance(ctx, _PlayVarScope):
             return ctx
-        if (ctx.get(_DEFER_LOOKUP_NAMES) or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
+        hostvars = ctx.get("hostvars")
+        task_host = (dict.get(hostvars, self._runtime.host)
+                     if self._runtime is not None and isinstance(hostvars, dict) else None)
+        if (isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
+                or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
                 or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
                        for value in ctx.values())):
             return _PlayVarScope(ctx, self, strict)
@@ -4615,6 +4675,14 @@ class _Templater:
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
+                    file_filters = {name: _wrap_filter(_file_string_filter)
+                                    for name in ("string", "ansible.builtin.string")
+                                    if env.filters.get(name) is _string_filter}
+                    first = jinja2.filters.FILTERS["first"]
+                    if env.filters.get("first") is first:
+                        file_filters["first"] = wraps(first)(_wrap_filter(first))
+                    file_env.filters = ChainMap(file_filters, env.filters)
+                    file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None
@@ -6251,8 +6319,9 @@ class Runtime:
         # Inherited lookups can be reached through aliases in task vars.
         mixed_lookup = self.templater._contains_mixed_lookup(
             {**ctx, **higher_vars}, task_vars, (role_defaults, role_vars))
-        block_template = (task.get("delegate_to") and task.get("special") == "template"
-                          and any(_is_deferred_block_var(value) for value in ctx.values()))
+        delegated_template = task.get("delegate_to") and task.get("special") == "template"
+        block_template = delegated_template and any(_is_deferred_block_var(value) for value in ctx.values())
+        lazy_template_vars = delegated_template and self.delegate_fn is not None and _core_at_least(2, 19)
         # Keep child aliases lazy when an include parameter still needs the
         # complete child context, including the native check-mode omit value.
         include_aliases = bool(task_vars) and any(
@@ -6262,7 +6331,7 @@ class Runtime:
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or include_aliases or check_mode_aliases
+                                      or lazy_template_vars or include_aliases or check_mode_aliases
                                       or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
@@ -6298,7 +6367,7 @@ class Runtime:
                 continue
             if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)) or (
                     isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
-                if (mixed_lookup or block_template) and key in task_vars:
+                if (mixed_lookup or block_template or lazy_template_vars) and key in task_vars:
                     host_task_bindings[key] = value
                 # An alias can refer back to the host value it shadows.
                 if key in self._initial_host_vars:
@@ -9982,6 +10051,8 @@ def _public_loop_payload(value):
 def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
                                 preserve_scalars=False, native_text_type=None):
     """Materialize an agent-only alias after the controller asks for it."""
+    previous = templater._resolving_delegated_file_value
+    templater._resolving_delegated_file_value = members is not None and _core_at_least(2, 19)
     try:
         if member is not None:
             container, key = members[member]
@@ -10002,6 +10073,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
                      else [reserve(index) for index in range(len(rendered))])
         else:
             slots = None
+        if members is not None and _core_at_least(2, 19) and isinstance(rendered, _Omit):
+            return {"value": None, "undefined": [], "omit_paths": [[]]}
         result = _pack_delegated_value(rendered if slots is None else slots,
                                        preserve_scalars=preserve_scalars, native_text_type=native_text_type)
         if slots is not None:
@@ -10011,15 +10084,47 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
         return result
     except _CapturedTemplateError as error:
         return {"error": str(error)}
-    except jinja2.UndefinedError:
-        return {"value": None, "undefined": [[]]}
+    except jinja2.UndefinedError as error:
+        result = {"value": None, "undefined": [[]]}
+        if members is not None and _core_at_least(2, 19):
+            result["undefined_hint"] = str(error)
+        return result
     except Exception as error:
         # Finish the channel exchange even when a plugin or expression fails.
         return {"error": "%s: %s" % (type(error).__name__, error)}
+    finally:
+        templater._resolving_delegated_file_value = previous
+
+
+def _is_inline_template_data(value):
+    """Check raw data without resolving any members or losing types on the wire."""
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        kind = type(member)
+        if kind in (dict, list):
+            if id(member) in seen:
+                continue
+            seen.add(id(member))
+            if kind is dict:
+                if any(type(key) is not str or _looks_templated(key) for key in member):
+                    return False
+                if len(member) == 1 and ("__ansiroll_unsafe__" in member or "__ansiroll_vault__" in member):
+                    return False
+                pending.extend(member.values())
+            else:
+                pending.extend(member)
+        elif kind is str:
+            if _looks_templated(member):
+                return False
+        elif kind not in (int, float, bool, type(None)):
+            return False
+    return True
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None):
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -10037,7 +10142,8 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 elif isinstance(value, _PlayVarTemplate):
                     deferred[key] = "play"
                 elif isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic:
-                    deferred[key] = "task" if value._task_vars else "play"
+                    if not (inline_literals and _is_inline_template_data(value._raw)):
+                        deferred[key] = "task" if value._task_vars else "play"
                     value = value._raw
                 elif isinstance(value, _RegisteredResult) or (
                         isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True)):
@@ -10193,14 +10299,17 @@ def agent_main():
         if missing_archive:
             rt._executed_task_args = None
         native_action = action == "synchronize" or missing_archive
+        modern_template = action == "template" and _core_at_least(2, 19)
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
         templater = rt.templater if action == "template" or native_action else None
         resolve_keys = None
         if native_action:
             resolve_keys = _SYNCHRONIZE_VARS if action == "synchronize" else set()
+        block_template = action == "template" and any(_is_deferred_block_var(value) for value in ctx.values())
+        # Modern rendering can read one member without resolving its siblings.
         defer_template = action == "template" and (
-            ctx.get(_DEFER_LOOKUP_NAMES) or any(_is_deferred_block_var(value) for value in ctx.values())
+            modern_template or ctx.get(_DEFER_LOOKUP_NAMES) or block_template
         )
         if defer_template:
             resolve_keys = {"omit"}
@@ -10215,7 +10324,8 @@ def agent_main():
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   metadata=var_metadata, template_metadata=template_metadata),
+                                   inline_literals=modern_template, metadata=var_metadata,
+                                   template_metadata=template_metadata),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -10250,11 +10360,25 @@ def agent_main():
                 requested_names.difference_update(
                     name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
                 )
-            if isinstance(ctx.get("hostvars", {}).get(rt.host), _TaskHostVars):
+            current = ctx.get("hostvars", {}).get(rt.host)
+            if isinstance(current, _TaskHostVars):
                 requested_names.add("hostvars")
+                if modern_template and "hostvars" in frame["vars"]:
+                    inline = [name for name, binding in current.task_bindings.items()
+                              if ctx.get(name) is binding and name not in deferred
+                              and isinstance(frame["vars"].get(name), (dict, list))]
+                    if inline:
+                        frame["inline_hostvars"] = {
+                            "host": rt.host,
+                            "keys": [key for key in current.key_order
+                                     if key in current or key in current.task_bindings],
+                            "inline": inline,
+                        }
             frame["lazy_template_vars"] = sorted(requested_names)
-            # Transport can be lazy while Jinja resolves each referenced name.
-            frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES))
+            # Existing block aliases can perform lookups when Jinja binds names.
+            frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES) or (
+                modern_template and not block_template
+            ))
         _chan_send(resp_fd, frame)
         native_text_type = _LegacyNativeText if template_native_text else None
         reply = _chan_recv()
