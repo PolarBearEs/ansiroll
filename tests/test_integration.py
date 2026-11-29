@@ -8902,7 +8902,8 @@ DEVNULL
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path):
+@pytest.mark.parametrize("read_alias", [False, True])
+def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path, read_alias):
     from textwrap import indent
 
     from ansible.parsing.vault import VaultLib, VaultSecret
@@ -8912,10 +8913,13 @@ def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path)
     (tmp_path / "profile-before.yml").write_text("{}\n")
     (tmp_path / ("profile-" + platform.system() + ".yml")).write_text(
         'profile:\n  setting: !unsafe "ready {# literal #}"\n  unused: !vault |\n' + indent(ciphertext, "    "))
-    (tmp_path / "profile.j2").write_text("{{ profile.setting }}\n")
+    value = "unused_alias" if read_alias else "profile.setting"
+    (tmp_path / "profile.j2").write_text("{{ " + value + " }}\n")
     playbook = """- hosts: localhost
   gather_facts: true
   connection: local
+  vars:
+    unused_alias: "prefix {{ profile.unused }}"
   vars_files:
     - ['profile-{{ ansible_facts.system }}.yml', profile-before.yml]
   tasks:
@@ -8928,9 +8932,13 @@ def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path)
     for strategy in ("linear", "ansiroll.core.ansiroll"):
         result = _run_strategy_play(tmp_path, playbook, "-e", "ansible_python_interpreter=" + sys.executable,
                                     environment={"ANSIBLE_STRATEGY": strategy})
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert output.read_text() == "ready {# literal #}\n"
-        output.unlink()
+        if read_alias:
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert not output.exists()
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert output.read_text() == "ready {# literal #}\n"
+            output.unlink()
 
 
 def test_strategy_refreshes_cached_vars_file_with_playbook_relative_inventory_vars(tmp_path):

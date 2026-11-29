@@ -2641,13 +2641,17 @@ class _DelegatedTemplateValue:
 _CONTROLLER_VAULT_ERROR = "could not serialize selected vars file value: Vault value is undecryptable"
 
 
+class _UnavailableControllerVaultError(VarsFilesError):
+    pass
+
+
 class _UnavailableControllerVault(_DelegatedTemplateValue):
     def __init__(self):
         super().__init__(self._unavailable)
 
     @staticmethod
     def _unavailable():
-        raise VarsFilesError(_CONTROLLER_VAULT_ERROR)
+        raise _UnavailableControllerVaultError(_CONTROLLER_VAULT_ERROR)
 
 
 class _LoopVarsSnapshot(dict):
@@ -9939,7 +9943,7 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
     try:
         return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
                                         on_bad_key)
-    except _CapturedTemplateError as error:
+    except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
         errors.append((path, str(error)))
     except jinja2.UndefinedError as error:
         if error.__cause__ is None:
@@ -10477,6 +10481,11 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 template_metadata[key] = packed
             else:
                 safe[key] = json.loads(json.dumps(value, default=str))
+        except _UnavailableControllerVaultError as error:
+            if template_metadata is None:
+                raise
+            safe[key] = None
+            template_metadata[key] = {"undefined": [], "errors": [((), str(error))]}
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
             continue
     return safe
