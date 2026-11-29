@@ -2467,6 +2467,24 @@ def test_controller_callback_restores_legacy_captured_error_event():
     assert restored["exception"] == messages.ErrorSummary(event=messages.Event(msg="fixture error"))
 
 
+def test_controller_callback_preserves_loop_and_index_bindings():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    task = SimpleNamespace(loop=[0])
+    item = {"exception": "original item", "ansible_loop_var": "exception",
+            "deprecations": 0, "ansible_index_var": "deprecations"}
+    diagnostics = {"0": {
+        "exception": {"event": {"msg": "fixture error"}},
+        "deprecations": [{"event": {"msg": "fixture deprecation"}}],
+        "warnings": [{"event": {"msg": "fixture warning"}}],
+    }}
+    restored = strategy._restore_callback_diagnostics(task, {"results": [item]}, loop_diagnostics=diagnostics)
+
+    assert restored["results"] == [{**item, "warnings": [messages.WarningSummary(event=messages.Event(
+        msg="fixture warning",
+    ))]}]
+
+
 def test_controller_diagnostic_replay_tolerates_malformed_module_deprecation_metadata():
     pytest.importorskip("ansible.module_utils._internal._messages")
     strategy = _load_strategy_module()

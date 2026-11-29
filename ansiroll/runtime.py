@@ -7812,7 +7812,8 @@ class Runtime:
         cw = task.get("changed_when")
         fw = task.get("failed_when")
         module_failed = res.get("failed", False)
-        module_exception = res.get("exception") or res.get("msg")
+        action_exception = res.get("exception")
+        module_exception = action_exception or res.get("msg")
         changed_when_failed = False
         try:
             if cw is not None:
@@ -7872,6 +7873,10 @@ class Runtime:
         except UntrustedConditional as ex:
             res["failed"] = True
             res["msg"] = str(ex)
+        if res.callback_diagnostics and (not res.get("failed") or res.get("exception") is not action_exception):
+            res.callback_diagnostics = {
+                name: value for name, value in res.callback_diagnostics.items() if name != "exception"
+            }
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 

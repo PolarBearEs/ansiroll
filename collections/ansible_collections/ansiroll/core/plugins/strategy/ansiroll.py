@@ -2281,11 +2281,16 @@ def _diagnostic_message(value):
 def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnostics=None):
     result = dict(result)
     if loop_diagnostics and isinstance(result.get("results"), list):
-        result["results"] = [
-            _restore_callback_diagnostics(task, item, loop_diagnostics[str(index)])
-            if str(index) in loop_diagnostics and isinstance(item, dict) else item
-            for index, item in enumerate(result["results"])
-        ]
+        items = []
+        for index, item in enumerate(result["results"]):
+            item_diagnostics = loop_diagnostics.get(str(index))
+            if item_diagnostics and isinstance(item, dict):
+                names = (item.get("ansible_loop_var"), item.get("ansible_index_var"))
+                bindings = {name: item[name] for name in names if isinstance(name, str) and name in item}
+                item = _restore_callback_diagnostics(task, item, item_diagnostics)
+                item.update(bindings)
+            items.append(item)
+        result["results"] = items
     result.update(diagnostics or {})
     raw_warnings = result.pop("warnings", None) or ()
     raw_deprecations = result.pop("deprecations", None) or ()

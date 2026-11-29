@@ -4878,6 +4878,28 @@ def test_retry_exhaustion_preserves_controller_error_summary(monkeypatch, versio
     assert "callback_diagnostics" not in frames[1]
 
 
+@pytest.mark.parametrize("failed_when", ["false", "missing_condition"])
+def test_controller_error_diagnostics_follow_failed_when(failed_when):
+    from ansiroll.runtime import _ExecutorResult
+
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    diagnostics = {
+        "exception": {"event": {"msg": "controller failure"}},
+        "warnings": [{"event": {"msg": "controller warning"}}],
+    }
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"failed": True, "exception": "original exception"}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True, failed_when=failed_when)
+    result = rt._exec_with_retries(task, {})
+    rt.emit(task, "failed" if result.get("failed") else "ok", result)
+
+    assert result["failed"] is (failed_when != "false")
+    assert frames[0]["callback_diagnostics"] == {"warnings": diagnostics["warnings"]}
+    assert "exception" in diagnostics
+
+
 def test_retry_conditions_see_current_facts_and_arguments_are_stable(monkeypatch):
     rt = Runtime({}, "", {})
     rendered = []
