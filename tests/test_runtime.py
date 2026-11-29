@@ -5171,6 +5171,17 @@ def test_reverse_mapping_entry_iterator_stops_after_shrink():
     assert list(iterator) == []
 
 
+def test_reverse_mapping_entry_iterator_keeps_its_starting_index():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=False)
+    iterator = reversed(entries)
+    entries.append(3)
+    assert list(iterator) == [2, 1]
+
+
 @pytest.mark.parametrize("arguments, expected, seen", [
     ("'a', 0, 1", 0, ["a"]),
     ("'b', -2, -1", 1, ["b"]),
