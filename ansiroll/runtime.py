@@ -4815,6 +4815,10 @@ class _Templater:
                 self._untrusted_task_interpolation = True
             if self._legacy_inline_unsafe is not None:
                 self._legacy_inline_unsafe = True
+        elif self._legacy_inline_unsafe is False and isinstance(value, (dict, list, tuple)):
+            # Native Core observes annotations in a container when resolving its
+            # name. Inspect raw members so unused lazy values stay unresolved.
+            self._legacy_inline_unsafe = _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True)
         return value
 
     @contextmanager
@@ -10879,7 +10883,7 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_wire_types(value, scalar_types):
+def _contains_wire_types(value, scalar_types, *, raw_unsafe=False):
     pending = [value]
     seen = set()
     while pending:
@@ -10889,12 +10893,15 @@ def _contains_wire_types(value, scalar_types):
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
+                if (raw_unsafe and dict.__len__(member) == 1
+                        and isinstance(dict.get(member, "__ansiroll_unsafe__"), str)):
+                    return True
                 pending.extend(dict.keys(member))
                 pending.extend(dict.values(member))
             elif isinstance(member, list):
                 pending.extend(list.__iter__(member))
             else:
-                pending.extend(member)
+                pending.extend(tuple.__iter__(member))
     return False
 
 

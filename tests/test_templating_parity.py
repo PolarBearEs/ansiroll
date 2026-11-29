@@ -3983,16 +3983,19 @@ def test_legacy_inline_assignment_retains_unsafe_keys(tmp_path, monkeypatch, nat
   gather_facts: false
   vars:
     literal: !unsafe alpha
+    nested: {value: !unsafe data}
     keys: '{% set mapping = {literal: 1, "beta": 2} %}{{ mapping.keys() }}'
     from_value: '{% set mapping = {"alpha": literal, "beta": 2} %}{{ mapping.keys() }}'
     from_tuple: '{% set mapping = {(literal, ("nested",)): 1, "beta": 2} %}{{ mapping.keys() }}'
+    from_container: '{% set mapping = {"alpha": nested, "beta": 2} %}{{ mapping.keys() }}'
   tasks:
     - debug: {msg: "{{ keys[0] | type_debug }},{{ keys[1] | type_debug }}"}
     - debug: {msg: "{{ from_value[0] | type_debug }},{{ from_value[1] | type_debug }}"}
     - debug: {msg: "{{ from_tuple[0][0] | type_debug }},{{ from_tuple[0][1][0] | type_debug }},{{ from_tuple[1] | type_debug }}"}
+    - debug: {msg: "{{ from_container[0] | type_debug }},{{ from_container[1] | type_debug }}"}
 """, use_strategy=use_strategy)
     assert messages == ["AnsibleUnsafeText,AnsibleUnsafeText"] * 2 + [
-        "AnsibleUnsafeText,AnsibleUnsafeText,AnsibleUnsafeText"]
+        "AnsibleUnsafeText,AnsibleUnsafeText,AnsibleUnsafeText", "AnsibleUnsafeText,AnsibleUnsafeText"]
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core inline mapping view finalization")
