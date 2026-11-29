@@ -4553,7 +4553,9 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
-        legacy_loop_control = (file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE) and _legacy_templating())
+        loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
+        legacy_loop_control = loop_control and _legacy_templating()
+        non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
@@ -4611,7 +4613,7 @@ class _Templater:
                     legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
-                if native_bare:
+                if native_bare or non_native_loop_control:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
                     if key not in self._legacy_native_expression_environments:
@@ -4672,6 +4674,13 @@ class _Templater:
             if native_bare or (legacy_loop_control and expr is None
                                and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
+            if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
+                if result in ("True", "False"):
+                    result = result == "True"
+            if loop_control and isinstance(result, str) and not isinstance(result, _Omit):
+                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
+                if missing > 0:
+                    result = type(result)(result + "\n" * missing)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
@@ -6516,11 +6525,13 @@ class Runtime:
             if _core_at_least(2, 19):
                 raise ValueError("Error processing keyword 'index_var': %s" % ex)
             raise
-        if name is None or not _core_at_least(2, 15):
+        if name is None or not _core_at_least(2, 14):
             return name
         if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
                 or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
             return None
+        if not _core_at_least(2, 15):
+            return name
         if not isinstance(name, str):
             if _core_at_least(2, 19) and isinstance(name, range):
                 raise ValueError("Error processing keyword 'index_var': Type 'range' is unsupported for variable storage.")

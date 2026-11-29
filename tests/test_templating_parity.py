@@ -2389,6 +2389,7 @@ def test_ordinary_loop_resolves_index_name_once(tmp_path, use_strategy):
 @pytest.mark.parametrize(("index_source", "legacy_name"), [
     ('"{{ name }}"', "bad-name"),
     ('"{{ name }} "', "bad-name "),
+    ("|\n          {{ 'position' }}", "position\n"),
     ('!unsafe "unchanged{# comment #}"', "unchanged{# comment #}"),
     ('""', "absent"),
 ])
@@ -2558,7 +2559,8 @@ def test_ordinary_loop_uses_live_implicit_label_and_warns_on_collision(tmp_path)
         assert "The variable 'item' is used more than once." in proc.stderr
 
 
-def test_ordinary_loop_preserves_label_padding(tmp_path):
+@pytest.mark.parametrize("suffix", [" ", "\n"])
+def test_ordinary_loop_preserves_label_padding(tmp_path, suffix):
     path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -2566,11 +2568,33 @@ def test_ordinary_loop_preserves_label_padding(tmp_path):
     - debug: {msg: sample}
       loop: [one]
       loop_control:
-        label: "{{ 'chosen' }} "
-""")
+        label: LABEL_SOURCE
+""".replace("LABEL_SOURCE", json.dumps("{{ 'chosen' }}" + suffix)))
     for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
         assert proc.returncode == 0, proc.stdout + proc.stderr
-        assert "ok: [localhost] => (item=chosen )" in proc.stdout
+        assert "ok: [localhost] => (item=chosen" + suffix + ")" in proc.stdout
+
+
+@pytest.mark.skipif(not Version("2.14") <= Version(__version__) < Version("2.15"),
+                    reason="Core 2.14 validates omission before returning a typed index")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("{{ omit }}", "absent"),
+    ("{{ 'False' }}", "absent"),
+    ("{{ 'False' | string }}", "False"),
+])
+def test_legacy_214_omission_and_boolean_loop_index(tmp_path, monkeypatch, expression, expected):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var | default('absent') }}"}
+      loop: [one]
+      loop_control:
+        index_var: INDEX_SOURCE
+""".replace("INDEX_SOURCE", json.dumps(expression)))
+    assert messages == ["index=" + expected]
 
 
 @pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy label errors fail the item")
