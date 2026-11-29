@@ -2835,6 +2835,30 @@ def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monke
     assert seen == ([] if case == "missing-module" else [(action, True, True)])
 
 
+def test_absolute_legacy_copy_rejects_nonregular_opened_candidate(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    source = tmp_path / "assets" / "fixture.txt"
+    source.parent.mkdir()
+    source.write_text("fixture")
+    original_open = os.open
+    checked = []
+
+    def source_open(path, flags, *args, **kwargs):
+        if path == str(source):
+            checked.append(flags)
+            return original_open(os.devnull, flags, *args, **kwargs)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", source_open)
+    node = {"action": "ansible.legacy.copy"}
+    pattern = str(source.parent / "{{ name }}")
+    assert loader._bake_absolute_tree(node, pattern, str(tmp_path), True, newline="")
+    assert len(checked) == 1 and checked[0] & os.O_NONBLOCK
+    assert "not a regular file" in node["_baked"][str(source)]["__ansiroll_source_error__"]
+    assert not node.get("_baked_meta")
+
+
 @pytest.mark.parametrize("case", [
     "skipped-source", "invalid-source", "async", "invalid-dest", "skipped-read", "failed-read", "nonregular-read",
 ])

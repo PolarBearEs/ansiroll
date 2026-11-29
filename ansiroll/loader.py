@@ -3910,15 +3910,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         source_stat = None
         if node.get("action") == "ansible.legacy.copy":
             try:
-                fd = _open_role_source(path)
-                try:
-                    source_stat = os.fstat(fd)
-                    if not stat.S_ISREG(source_stat.st_mode):
-                        raise OSError("source is not a regular file")
-                    with os.fdopen(fd, "rb", closefd=False) as fh:
-                        raw = fh.read()
-                finally:
-                    os.close(fd)
+                with _open_checked_copy_source(path) as (fh, source_stat):
+                    raw = fh.read()
             except (OSError, _RoleSourceLeaseError) as ex:
                 baked[rel] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (rel, ex)}
                 continue
@@ -4057,6 +4050,19 @@ def _open_role_source(path):
             time.sleep(0.05)
 
 
+@contextmanager
+def _open_checked_copy_source(path, mode="rb", **options):
+    fd = _open_role_source(path)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("source is not a regular file")
+        with os.fdopen(fd, mode, closefd=False, **options) as stream:
+            yield stream, info
+    finally:
+        os.close(fd)
+
+
 def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     """Bake the playbook-dir files an absolute dynamic src can name, keyed by their absolute paths with repeated
     separators collapsed (as the runtime looks them up). Each {{ ... }} matches any run of characters, "/" included,
@@ -4077,6 +4083,7 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     baked = {}
     meta = {}
     size = 0
+    legacy_copy = node.get("action") == "ansible.legacy.copy"
     for walk_root, dirs, files in os.walk(tree_dir, followlinks=True):
         real_root = os.path.realpath(walk_root)
         if not _visible_below(real_root, root):
@@ -4094,12 +4101,26 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
                 continue
             try:
                 st = os.stat(path)
-                size += st.st_size
-                if size > _ABSOLUTE_TREE_LIMIT:
-                    return False
-                with open(path, "r", encoding="utf-8", errors="surrogateescape", newline=newline) as fh:
-                    baked[path] = fh.read()
-            except OSError:
+                if legacy_copy:
+                    with _open_checked_copy_source(
+                        path, "r", encoding="utf-8", errors="surrogateescape", newline=newline,
+                    ) as (fh, info):
+                        if not os.path.samestat(st, info):
+                            raise OSError("source changed while it was being opened")
+                        st = info
+                        size += st.st_size
+                        if size > _ABSOLUTE_TREE_LIMIT:
+                            return False
+                        baked[path] = fh.read()
+                else:
+                    size += st.st_size
+                    if size > _ABSOLUTE_TREE_LIMIT:
+                        return False
+                    with open(path, "r", encoding="utf-8", errors="surrogateescape", newline=newline) as fh:
+                        baked[path] = fh.read()
+            except (OSError, _RoleSourceLeaseError) as ex:
+                if legacy_copy:
+                    baked[path] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (path, ex)}
                 continue
             if with_meta:
                 meta[path] = {"fullpath": os.path.abspath(path), "mtime": st.st_mtime, "uid": st.st_uid,
