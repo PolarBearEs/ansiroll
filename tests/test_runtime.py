@@ -434,6 +434,140 @@ runtime.agent_main()
     assert frames["delegate_play_var_result"]["fallback"]["value"] == run_date + "|" + mtime
 
 
+def test_fact_datetime_metadata_preserves_typed_mapping_paths():
+    from ansiroll import runtime
+
+    stamp = datetime.datetime(2024, 1, 1)
+    unmarked = datetime.datetime(2024, 2, 1)
+    facts = {"mixed": {1: stamp, "1": "text", "date": stamp, 2: unmarked}}
+    packed = runtime._pack_delegated_value(facts, preserve_scalars=True, scalar_filter=lambda value: value is stamp)
+
+    restored = runtime._restore_wire_scalars(packed["value"], packed["scalars"])
+    runtime._restore_delegated_mapping_keys(restored, packed["mapping_keys"])
+
+    assert restored == {"mixed": {1: stamp, "1": "text", "date": stamp, 2: str(unmarked)}}
+
+
+def test_datetime_scalar_marker_preserves_fold_and_named_zone():
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        zone = zoneinfo.ZoneInfo("America/New_York")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    stamp = datetime.datetime(2024, 11, 3, 1, 15, tzinfo=zone, fold=1)
+    naive = stamp.replace(tzinfo=None)
+    packed = runtime._pack_delegated_value([stamp, naive], preserve_scalars=True)
+    restored, naive_restored = runtime._restore_wire_scalars(packed["value"], packed["scalars"])
+    assert restored.fold == naive_restored.fold == 1
+    assert restored.tzinfo.key == zone.key
+    assert restored.utcoffset() == stamp.utcoffset()
+    assert restored.replace(month=7).utcoffset() == datetime.timedelta(hours=-4)
+    assert naive_restored.tzinfo is None
+    old_marker = {"datetime": stamp.isoformat()}
+    assert runtime._decode_delegated_key(old_marker).utcoffset() == stamp.utcoffset()
+    assert runtime._decode_delegated_key({**old_marker, "zone": "Fixture/Unavailable"}).utcoffset() == stamp.utcoffset()
+    old_named = {**old_marker, "zone": zone.key, "fold": 1}
+    assert runtime._decode_delegated_key(old_named).tzinfo is zone
+
+
+@pytest.mark.parametrize(("zone_source", "folds"), [
+    ("cached", (1,)),
+    ("mixed", (0, 1)),
+    ("distinct", (0, 1)),
+    ("distinct", (1, 1)),
+    ("shared", (0, 1)),
+    ("reset", (0, 1)),
+    ("reset-between-snapshots", (0, 1)),
+], ids=["cached", "mixed", "distinct-folds", "same-fold", "shared", "reset", "reset-between-snapshots"])
+def test_wire_datetime_keys_keep_zone_identity_across_snapshots(monkeypatch, zone_source, folds):
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    name = "America/New_York"
+    before_reset = None
+    try:
+        first = (zoneinfo.ZoneInfo.no_cache(name) if zone_source in ("distinct", "shared")
+                 else zoneinfo.ZoneInfo(name))
+        first_stamp = datetime.datetime(2024, 11, 3, 1, 15, tzinfo=first, fold=folds[0])
+        if zone_source == "reset-between-snapshots":
+            before_reset = runtime._pack_delegated_value(first_stamp, preserve_scalars=True)
+        if zone_source.startswith("reset"):
+            zoneinfo.ZoneInfo.clear_cache(only_keys=[name])
+            second = zoneinfo.ZoneInfo(name)
+        elif zone_source in ("distinct", "mixed"):
+            second = zoneinfo.ZoneInfo.no_cache(name)
+        else:
+            second = first
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    stamps = [first_stamp]
+    if len(folds) == 2:
+        stamps.append(first_stamp.replace(tzinfo=second, fold=folds[1]))
+    index = {stamp: number for number, stamp in enumerate(stamps)}
+    packed_index = runtime._pack_delegated_value(index)
+    snapshots = [runtime._pack_delegated_value(stamp, preserve_scalars=True) for stamp in stamps]
+    if before_reset is not None:
+        snapshots[0] = before_reset
+
+    # Decode in a fresh receiver, without access to the sender's instances.
+    zoneinfo.ZoneInfo.clear_cache(only_keys=[name])
+    named_zone = zoneinfo.ZoneInfo(name)
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_IDS", type(runtime._WIRE_ZONE_IDS)())
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_INSTANCES", type(runtime._WIRE_ZONE_INSTANCES)())
+    restored_stamps = [runtime._restore_rescue_scalars(packed) for packed in snapshots]
+    restored_index = runtime._restore_delegated_mapping_keys(packed_index["value"], packed_index["mapping_keys"])
+
+    assert list(restored_index.values()) == list(index.values())
+    assert [restored_index[stamp] for stamp in restored_stamps] == [index[stamp] for stamp in stamps]
+    for original, value, packed in zip(stamps, restored_stamps, snapshots):
+        assert value.fold == original.fold
+        assert value.tzinfo.key == name
+        assert value.utcoffset() == original.utcoffset()
+        forwarded = runtime._pack_delegated_value(value, preserve_scalars=True)
+        assert forwarded["scalars"][0][1].get("zone_instance") == packed["scalars"][0][1].get("zone_instance")
+    if zone_source in ("cached", "mixed", "reset-between-snapshots"):
+        assert restored_stamps[0].tzinfo is named_zone
+    elif zone_source == "reset":
+        assert restored_stamps[1].tzinfo is named_zone
+
+
+def test_wire_datetime_offset_mismatch_does_not_claim_named_cache(monkeypatch):
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        zone = zoneinfo.ZoneInfo("America/New_York")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_IDS", type(runtime._WIRE_ZONE_IDS)())
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_INSTANCES", type(runtime._WIRE_ZONE_INSTANCES)())
+    named = {"zone": zone.key, "zone_cached": True, "fold": 1}
+    mismatch = {**named, "datetime": "2024-11-03T01:15:00-06:00", "zone_instance": "mismatch"}
+    valid = {**named, "datetime": "2024-11-03T01:15:00-05:00", "zone_instance": "valid"}
+
+    assert runtime._decode_delegated_key(mismatch).utcoffset() == datetime.timedelta(hours=-6)
+    assert runtime._decode_delegated_key(valid).tzinfo is zone
+
+
+def test_wire_datetime_keeps_fixed_rules_from_a_zoneinfo_file():
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    paths = [os.path.join(path, "Etc", "GMT+5") for path in zoneinfo.TZPATH]
+    fixed = next((path for path in paths if os.path.isfile(path)), None)
+    if fixed is None:
+        pytest.skip("requires fixed-offset TZif data")
+    with open(fixed, "rb") as source:
+        labeled_zone = zoneinfo.ZoneInfo.from_file(source, key="America/New_York")
+    stamp = datetime.datetime(2024, 1, 1, tzinfo=labeled_zone)
+    marker = runtime._encode_delegated_key(stamp)
+    assert "zone" not in marker
+    restored = runtime._decode_delegated_key(marker, mapping_key=False)
+    assert restored.replace(month=7).utcoffset() == datetime.timedelta(hours=-5)
+
+
 def test_lookup_followed_by_another_template_segment_renders_as_text():
     templater = Runtime({}, "", {}).templater
     calls = []

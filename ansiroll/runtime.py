@@ -35,6 +35,8 @@ from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
 from numbers import Number
+from threading import Lock
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -5849,20 +5851,25 @@ class Runtime:
                 emitted_result = _public_loop_result(result)
         if controller_transport and not include:
             state = None
+            facts = result.get("ansible_facts")
+            set_fact = (node.get("action") or "").rsplit(".", 1)[-1] == "set_fact"
+            datetime_facts = set_fact and _contains_wire_types(facts, (_dt.datetime,))
+            typed_state = False
             if node.get("register") and not is_item:
-                if (no_log or node.get("loop") is not None or emitted_result is not result
-                        or _contains_typed_mapping_keys(result) or native_values):
+                typed_state = (no_log or node.get("loop") is not None or emitted_result is not result
+                               or _contains_typed_mapping_keys(result) or native_values)
+                if typed_state or datetime_facts:
                     state = _result_with_module_fields(result)
-            elif isinstance(result.get("ansible_facts"), dict) and (
-                    no_log or node.get("loop") is not None
-                    or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"):
+            elif isinstance(facts, dict) and (no_log or node.get("loop") is not None or set_fact):
                 state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                if not no_log and not native_values and not _contains_typed_mapping_keys(state):
-                    state = None
-            if state is not None:
+                typed_state = no_log or native_values or _contains_typed_mapping_keys(state)
+            if state is not None and (typed_state or datetime_facts):
+                # A datetime alone must not change the public JSON projection of other values.
+                scalar_filter = None if typed_state else lambda value: isinstance(value, _dt.datetime)
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
-                    on_unsupported=self.on_warning if native_text is not None and not no_log else None)
+                    on_unsupported=self.on_warning if native_text is not None and not no_log else None,
+                    scalar_filter=scalar_filter)
         if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
             if _contains_typed_mapping_keys(emitted_result):
                 emitted_result = _public_loop_payload(emitted_result)
@@ -10718,12 +10725,12 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
                 for index in range(len(value))]
     value = _fail_on_undef(value)
     if scalars is not None:
-        paths, scalar_types, native_text_type = scalars
+        paths, scalar_types, native_text_type, scalar_filter = scalars
         if native_text_type is not None and isinstance(value, native_text_type):
             marker = _wire_mapping_key(value, native_text_type)
             paths.append((path, marker))
             return marker["native_text"][0]
-        if isinstance(value, scalar_types):
+        if isinstance(value, scalar_types) and (scalar_filter is None or scalar_filter(value)):
             paths.append((path, _encode_delegated_key(value)))
             return None
     if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
@@ -10754,11 +10761,55 @@ class _LegacyDatetimeKey:
         return "_LegacyDatetimeKey(%r)" % self._timestamp
 
 
+_WIRE_ZONE_IDS = WeakKeyDictionary()
+_WIRE_ZONE_INSTANCES = WeakValueDictionary()
+_WIRE_ZONE_LOCK = Lock()
+
+
+def _wire_datetime_zone(tzinfo):
+    if not isinstance(getattr(tzinfo, "key", None), str):
+        return {}
+    try:
+        from pickle import PicklingError
+        from zoneinfo import ZoneInfo
+    except ImportError:
+        return {}
+    if not isinstance(tzinfo, ZoneInfo):
+        return {}
+    try:
+        _, (name, cached) = ZoneInfo.__reduce__(tzinfo)
+    except PicklingError:
+        # A zone constructed from a TZif stream cannot be restored by name.
+        return {}
+    # Even cached zone instances can differ after clear_cache(). Assign
+    # stable identities before a reset can separate keys from their aliases.
+    with _WIRE_ZONE_LOCK:
+        token = _WIRE_ZONE_IDS.get(tzinfo)
+        if token is None:
+            from uuid import uuid4
+
+            token = uuid4().hex
+            _WIRE_ZONE_IDS[tzinfo] = token
+            _WIRE_ZONE_INSTANCES[name, token] = tzinfo
+    marker = {"zone": name, "zone_instance": token}
+    try:
+        if cached and ZoneInfo(name) is tzinfo:
+            marker["zone_cached"] = True
+    except (KeyError, ValueError, OSError):
+        pass  # The zone may no longer be installed after a cache reset.
+    return marker
+
+
 def _encode_delegated_key(key):
     from datetime import date, datetime
 
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
-        return {"datetime": key.isoformat()}
+        marker = {"datetime": key.isoformat()}
+        if isinstance(key, datetime):
+            if getattr(key, "fold", 0):
+                marker["fold"] = 1
+            marker.update(_wire_datetime_zone(key.tzinfo))
+        return marker
     if isinstance(key, date):
         return {"date": key.isoformat()}
     if isinstance(key, bytes):
@@ -10789,12 +10840,12 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+                          on_bad_key=None, scalar_filter=None):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
-    scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
+    scalar_pack = (scalars, scalar_types, native_text_type, scalar_filter) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
                                      scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
@@ -10825,12 +10876,12 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_wire_types(value, scalar_types):
+def _contains_wire_types(value, scalar_types, *, scalar_filter=None):
     pending = [value]
     seen = set()
     while pending:
         member = pending.pop()
-        if isinstance(member, scalar_types):
+        if isinstance(member, scalar_types) and (scalar_filter is None or scalar_filter(member)):
             return True
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
@@ -10844,8 +10895,28 @@ def _contains_wire_types(value, scalar_types):
     return False
 
 
+def _fact_datetime_ids(value):
+    """Identify dates originating in fact data without visiting shared trees twice."""
+    pending = [value]
+    seen = set()
+    identities = set()
+    while pending:
+        member = pending.pop()
+        if isinstance(member, _dt.datetime):
+            identities.add(id(member))
+        elif isinstance(member, (dict, list, tuple)) and id(member) not in seen:
+            seen.add(id(member))
+            if isinstance(member, dict):
+                pending.extend(dict.values(member))
+            elif isinstance(member, list):
+                pending.extend(list.__iter__(member))
+            else:
+                pending.extend(member)
+    return identities
+
+
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                        on_unsupported=None):
+                        on_unsupported=None, scalar_filter=None):
     skipped_key = False
 
     def skip_key():
@@ -10854,7 +10925,8 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
     try:
         packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
-                                       native_text_type=native_text_type, on_bad_key=skip_key)
+                                       native_text_type=native_text_type, on_bad_key=skip_key,
+                                       scalar_filter=scalar_filter)
     except (TypeError, ValueError):
         skip_key()
         packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
@@ -10864,7 +10936,7 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
 
 def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                      on_unsupported=None):
+                      on_unsupported=None, scalar_filter=None):
     """Encode the loop's generated allitems list once, with references by result index."""
     entries = result.get("results")
     shared = None
@@ -10879,7 +10951,8 @@ def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, 
                 if items is shared:
                     indices.append(i)
     pack_options = {"preserve_scalars": preserve_scalars, "preserve_unsafe": preserve_unsafe,
-                    "native_text_type": native_text_type, "on_unsupported": on_unsupported}
+                    "native_text_type": native_text_type, "on_unsupported": on_unsupported,
+                    "scalar_filter": scalar_filter}
     if not indices:
         return _pack_include_value(result, **pack_options)
     compact = list(entries)
@@ -10920,8 +10993,48 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
             return Ellipsis
         if "native_text" in key:
             return native_text(*key["native_text"])
-        return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
+        return _decode_wire_datetime(key, mapping_key=mapping_key)
     return key
+
+
+def _decode_wire_datetime(marker, *, mapping_key):
+    value = _decode_iso_datetime(marker["datetime"], mapping_key=mapping_key)
+    if isinstance(value, _LegacyDatetimeKey):
+        return value
+    if marker.get("fold") == 1 and hasattr(value, "fold"):
+        value = value.replace(fold=1)
+    zone = marker.get("zone")
+    if isinstance(zone, str) and value.tzinfo is not None:
+        try:
+            from zoneinfo import ZoneInfo
+
+            token = marker.get("zone_instance")
+            if isinstance(token, str):
+                with _WIRE_ZONE_LOCK:
+                    tzinfo = _WIRE_ZONE_INSTANCES.get((zone, token))
+                    if tzinfo is None:
+                        if marker.get("zone_cached") is True:
+                            # A named cache entry can represent only one identity.
+                            named = ZoneInfo(zone)
+                            if _WIRE_ZONE_IDS.get(named) in (None, token):
+                                tzinfo = named
+                        if tzinfo is None:
+                            tzinfo = ZoneInfo.no_cache(zone)
+                        zoned = value.replace(tzinfo=tzinfo)
+                        if zoned.utcoffset() != value.utcoffset():
+                            return value
+                        _WIRE_ZONE_IDS[tzinfo] = token
+                        _WIRE_ZONE_INSTANCES[zone, token] = tzinfo
+                        return zoned
+            else:
+                tzinfo = ZoneInfo(zone)
+            zoned = value.replace(tzinfo=tzinfo)
+            # Keep the wire offset if local timezone data cannot reproduce it.
+            if zoned.utcoffset() == value.utcoffset():
+                return zoned
+        except (ImportError, KeyError, ValueError):
+            pass
+    return value
 
 
 def _decode_iso_datetime(timestamp, *, mapping_key=False):

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import collections
 import base64
+import datetime
 import errno
 import json
 import inspect
@@ -70,6 +71,58 @@ except ImportError:  # 2.21+ uses HostTaskResult; older cores use TaskResult
 
 display = Display()
 _fallback_warning_numbers = count(1)
+
+
+class _FactCacheDatetimeView:
+    """Retain timezone metadata the stock persistent codec drops in this run."""
+
+    def __init__(self, backend):
+        self._backend = backend
+        self._datetimes = {}
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_backend"), name)
+
+    def get(self, host):
+        facts = self._backend.get(host)
+        for path, original in self._datetimes.get(host, ()):
+            container = facts
+            try:
+                for key in path[:-1]:
+                    container = container[key]
+                current = container[path[-1]]
+                if isinstance(current, datetime.datetime) and current.isoformat() == original.isoformat():
+                    container[path[-1]] = original
+            except (IndexError, KeyError, TypeError):
+                # The backend remains authoritative if the cached shape differs.
+                continue
+        return facts
+
+    def set(self, host, facts):
+        self._backend.set(host, facts)
+        datetimes = []
+        pending = [((), facts)]
+        while pending:
+            path, value = pending.pop()
+            if isinstance(value, datetime.datetime):
+                if value.fold or isinstance(getattr(value.tzinfo, "key", None), str):
+                    datetimes.append((path, value))
+            elif isinstance(value, dict):
+                pending.extend(((*path, key), member) for key, member in value.items())
+            elif isinstance(value, (list, tuple)):
+                pending.extend(((*path, index), member) for index, member in enumerate(value))
+        if datetimes:
+            self._datetimes[host] = datetimes
+        else:
+            self._datetimes.pop(host, None)
+
+    def delete(self, host):
+        self._backend.delete(host)
+        self._datetimes.pop(host, None)
+
+    def flush(self):
+        self._backend.flush()
+        self._datetimes.clear()
 
 
 class _DelegatedPlayVariables:
@@ -1790,18 +1843,20 @@ class StrategyModule(StrategyBase):
         """Inject this host's vars (extra-vars, inventory, group_vars) plus the
         resolved become password into the streamed run (stdin only -- never on disk)."""
         from ansiroll.loader import _core_version, _tag_untrusted
-        from ansiroll.runtime import _pack_include_value
+        from ansiroll.runtime import _fact_datetime_ids, _pack_include_value
 
         mapping_keys = {"host": [], "extra": [], "overrides": []}
         scalars = {}
+        fact_cache = getattr(self._variable_manager, "_nonpersistent_fact_cache", {})
         native_text_type = (_native_jinja_text_type()
                             if getattr(C, "DEFAULT_JINJA2_NATIVE", False) and _core_version() < (2, 19)
                             else None)
 
         def snapshot(values, scope):
+            fact_dates = _fact_datetime_ids(fact_cache) if scope == "host" and native_text_type is None else None
             return _json_blob(values, mapping_keys[scope],
-                              scalars=scalars.setdefault(scope, []) if native_text_type or scope == "overrides" else None,
-                              native_text_type=native_text_type, preserve_vault=True)
+                              scalars=scalars.setdefault(scope, []) if native_text_type or scope != "extra" else None,
+                              native_text_type=native_text_type, preserve_vault=True, fact_datetime_ids=fact_dates)
 
         loop_items = []
         references = {}
@@ -1810,9 +1865,7 @@ class StrategyModule(StrategyBase):
             hv, loop_items, identities, native_text_type=native_text_type)
         blob = snapshot(hv, "host")
         extra_blob = snapshot(_extra_vars(self._variable_manager), "extra")
-        nonpersistent = getattr(
-            self._variable_manager, "_nonpersistent_fact_cache", {}
-        ).get(host.name, {})
+        nonpersistent = fact_cache.get(host.name, {})
         rescue = _private_rescue_facts(self._variable_manager, host.name)
         nonpersistent, references["overrides"] = _compact_startup_loop_items(
             nonpersistent, loop_items, identities, native_text_type=native_text_type)
@@ -2055,6 +2108,14 @@ class StrategyModule(StrategyBase):
             is_set_fact = action == "set_fact"
             cacheable = bool(state.get("_ansible_facts_cacheable", False))
             if isinstance(facts, dict):
+                if is_set_fact and cacheable:
+                    from ansiroll.loader import _core_version
+                    from ansiroll.runtime import _fact_datetime_ids
+
+                    cache = getattr(self._variable_manager, "_fact_cache", None)
+                    if (getattr(cache, "_persistent", False) and _core_version() >= (2, 19)
+                            and not isinstance(cache, _FactCacheDatetimeView) and _fact_datetime_ids(facts)):
+                        self._variable_manager._fact_cache = _FactCacheDatetimeView(cache)
                 # Match StrategyBase: cacheable set_fact results populate the
                 # persistent fact cache, while every set_fact result also gets
                 # the higher-precedence nonpersistent host-var copy.
@@ -2757,9 +2818,10 @@ def _compact_startup_loop_items(values, table, identities, *, private=False, nat
 
 
 def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_scope=False,
-               native_text_type=None, preserve_vault=False):
+               native_text_type=None, preserve_vault=False, fact_datetime_ids=None):
     from ansiroll.loader import _tag_untrusted
-    from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types, _pack_delegated_value
+    from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types
+    from ansiroll.runtime import _fact_datetime_ids, _pack_delegated_value
 
     # hostvars/vars are live controller objects that stringify uselessly; the
     # agent synthesizes ``vars``. Materialize hostvars without their recursive
@@ -2771,9 +2833,26 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
         snapshot = _hostvars_snapshot(hostvars, preserve_keys=mapping_keys is not None)
         if snapshot:
             values["hostvars"] = snapshot
+        if fact_datetime_ids is not None:
+            from ansible.vars import manager
+
+            promoted = getattr(manager, "_DEPRECATE_TOP_LEVEL_FACT_TAG", None)
+            for scope in (values, *snapshot.values()):
+                fact_datetime_ids.update(_fact_datetime_ids(scope.get("ansible_facts")))
+                # Recent Core versions copy and tag promoted facts. That tag
+                # identifies the source even when the namespace has another object.
+                if promoted is not None:
+                    promoted_values = [value for value in scope.values() if promoted.get_tag(value) == promoted]
+                    fact_datetime_ids.update(_fact_datetime_ids(promoted_values))
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
     wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()
+    scalar_filter = None
+    if fact_datetime_ids is not None:
+        wire_types = (datetime.datetime,) if fact_datetime_ids else ()
+
+        def scalar_filter(value):
+            return id(value) in fact_datetime_ids
     if native_text_type is not None:
         wire_types += (native_text_type,)
     preserve_vault = preserve_vault or play_scope
@@ -2781,7 +2860,7 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
         tagged = _tag_untrusted(values, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
                                 native_text_type=native_text_type)
         if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
-                and (not wire_types or not _contains_wire_types(tagged, wire_types))):
+                and (not wire_types or not _contains_wire_types(tagged, wire_types, scalar_filter=scalar_filter))):
             return json.dumps(tagged, default=str)
     except Exception:
         pass
@@ -2791,9 +2870,10 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
             v = _tag_untrusted(v, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
                                 native_text_type=native_text_type)
             typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
-            typed_values = bool(wire_types) and _contains_wire_types(v, wire_types)
+            typed_values = bool(wire_types) and _contains_wire_types(v, wire_types, scalar_filter=scalar_filter)
             if typed_keys or typed_values:
-                packed = _pack_delegated_value(v, preserve_scalars=typed_values, native_text_type=native_text_type)
+                packed = _pack_delegated_value(
+                    v, preserve_scalars=typed_values, native_text_type=native_text_type, scalar_filter=scalar_filter)
                 if packed["undefined"] or packed.get("errors"):
                     raise ValueError("typed values could not be serialized")
                 if mapping_keys is not None:
