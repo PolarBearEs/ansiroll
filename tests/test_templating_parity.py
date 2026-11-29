@@ -1302,6 +1302,36 @@ def test_legacy_setup_magic_vars_lookup_handles_outer_error_mode(tmp_path, monke
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+def test_legacy_setup_magic_vars_captures_computed_file_sibling(tmp_path):
+    play_dir = tmp_path / "play"
+    play_dir.mkdir()
+    (play_dir / "local-fixture").write_text("from sibling")
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "vars": {
+            "primary": "present",
+            "sibling": "{{ lookup('file', ' local-fixture ' | trim) }}",
+        },
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {
+            "content": "{% set mapping = lookup('vars', 'vars', errors='ignore') %}"
+                       "{{ 'ready' if mapping.get('primary') == 'present' else missing | mandatory }}",
+        }},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    _, recap = _assert_parity(play_dir, json.dumps([play]))
+    assert recap[3] == "0"
+
+    # Computed names must still resolve within the authored roots.
+    (tmp_path / "outside-fixture").write_text("outside")
+    play["vars"]["sibling"] = "{{ lookup('file', ' ../outside-fixture ' | trim) }}"
+    path = _write(play_dir, json.dumps([play]))
+    plays, _ = parse_playbook(str(path))
+    lookups = plays[0]["gather_setup_scope"]["controller_lookups"]
+    assert "../outside-fixture" not in lookups.get("file", {}).get("file", {})
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
 @pytest.mark.parametrize(("method", "mode"), [
     ("items", None), ("values", None), ("items", "warn"), ("values", "ignore"),
 ])

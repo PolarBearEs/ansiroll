@@ -694,6 +694,12 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                         for arg in call.args[1:]:
                             candidates.update(_setup_file_binding_values(
                                 arg, analysis[0], key_scope, alternate_values, legacy_setup=legacy_setup))
+                            if legacy_setup and not isinstance(arg, nodes.Const):
+                                # Fold only deterministic authored expressions. File bindings
+                                # still pass through the local-root check before being read.
+                                name = _selector_vars_key(arg, {})
+                                if isinstance(name, str) and not _has_template_delimiter(name, parse_env):
+                                    candidates.add(name)
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,
                                                 resolve_aliases=resolve_aliases, analysis=analysis,
                                                 retain_mutable=retain_mutable, legacy_setup_vars=legacy_setup_vars):
