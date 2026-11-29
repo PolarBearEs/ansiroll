@@ -785,6 +785,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
 
     if filter_dirs is None:
         filter_dirs = tuple(filter_loader._extra_dirs)
+    filter_config = tuple(filter_loader.config or ())
     if basedir is None:
         try:
             basedir = play._loader.get_basedir()
@@ -985,7 +986,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         role_filter_dirs = includes.expanded_role_filter_dirs
     else:
         role_filter_dirs.update(includes.expanded_role_filter_dirs)
-    result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs,
+    result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs, filter_config,
                                                     datetime_alias=collect_datetime_alias,
                                                     expanded_role_filter_dirs=role_filter_dirs)
     # Retain authored selectors and compile-selected definitions, including
@@ -1849,7 +1850,16 @@ def _references_legacy_datetime(*sources, task_nodes=(), extra_vars=None, variab
     return False
 
 
-def _collect_jinja_plugins(play, basedir, filter_dirs, *, datetime_alias=False, expanded_role_filter_dirs=()):
+def _configured_filter_dirs(loader, config):
+    # Ask Core for the configured search order independently of role paths.
+    # A detached loader avoids mutating the live plugin loader or its caches.
+    configured = object.__new__(type(loader))
+    configured.__dict__.update(vars(loader), config=config, _extra_dirs=[], _paths=None)
+    return [os.path.realpath(entry.path) for entry in configured._get_paths_with_context() if not entry.internal]
+
+
+def _collect_jinja_plugins(play, basedir, filter_dirs, filter_config, *, datetime_alias=False,
+                           expanded_role_filter_dirs=()):
     """Bake Jinja plugins, including the legacy datetime alias's search path."""
     bases = [basedir]
     for role in (getattr(play, "roles", None) or []):
@@ -1870,10 +1880,9 @@ def _collect_jinja_plugins(play, basedir, filter_dirs, *, datetime_alias=False, 
 
         dynamic = [path for path in filter_loader._extra_dirs
                    if path in expanded_role_filter_dirs and path not in filter_dirs]
-        configured = [os.path.realpath(entry.path) for entry in filter_loader._get_paths_with_context()
-                      if not entry.internal and entry.path not in filter_loader._extra_dirs]
+        configured = _configured_filter_dirs(filter_loader, filter_config)
         ordered = {path: rank for rank, path in enumerate(dict.fromkeys(
-            os.path.realpath(p) for p in (*filter_dirs, *dynamic, *configured)
+            os.path.realpath(p) for p in (*filter_dirs, *configured, *dynamic)
         ))}
         for plugin in plugins:
             directory = plugin.pop("_directory")
@@ -1886,7 +1895,7 @@ def _collect_jinja_plugins(play, basedir, filter_dirs, *, datetime_alias=False, 
                     plugin.update(legacy_datetime_only=True, legacy_datetime_priority=priority)
                     if directory in dynamic:
                         plugin["legacy_datetime_role_dir"] = directory
-                    elif directory in configured and directory not in filter_dirs:
+                    if directory in configured and directory not in filter_dirs:
                         plugin["legacy_datetime_configured"] = True
                     plugins.append(plugin)
     else:

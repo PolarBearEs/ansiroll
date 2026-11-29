@@ -233,6 +233,29 @@ def test_missing_jinja_plugin_errors_match_ansible(t, expression, expected):
     assert expected in getattr(out, "_undefined_hint", "")
 
 
+def test_configured_role_datetime_filter_is_not_reloaded_on_activation(monkeypatch):
+    from ansiroll.runtime import Runtime
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    loaded = []
+
+    def load(plugin, method):
+        loaded.append(plugin["name"])
+        return {"to_datetime": lambda value: "fixture"}
+
+    monkeypatch.setattr(runtime.templater, "_load_jinja_plugin", load)
+    runtime.templater.register_plugins([{
+        "name": "fixture", "kind": "filter", "legacy_datetime_only": True,
+        "legacy_datetime_configured": True, "legacy_datetime_role_dir": "fixture-role",
+    }])
+    source = "{{ 'example' | ansible.legacy.to_datetime }}"
+    assert runtime.template(source, runtime.ctx()) == "fixture"
+    runtime.templater.activate_datetime_roles(("fixture-role",))
+    assert runtime.template(source, runtime.ctx()) == "fixture"
+    assert loaded == ["fixture"]
+
+
 @pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
 def test_legacy_to_datetime_inspects_local_markers_on_modern_core(monkeypatch, core_version):
     from ansiroll import runtime

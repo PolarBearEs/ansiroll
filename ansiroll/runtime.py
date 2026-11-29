@@ -3314,7 +3314,48 @@ class _LazyTplList(list):
         for v in list.__iter__(self):
             yield self._read_member(v)
 
+    def _mutate_datetime_list(self, method, *args, **kwargs):
+        view = self._datetime_view()
+        if view is None:
+            return method(self, *args, **kwargs)
+        lists = self._rt.templater._datetime_filter_lists
+        try:
+            result = method(view, *args, **kwargs)
+        finally:
+            _write_datetime_list(self, view, lists)
+        return self if result is view else result
+
+    def __setitem__(self, index, value):
+        self._mutate_datetime_list(list.__setitem__, index, value)
+
+    def __delitem__(self, index):
+        self._mutate_datetime_list(list.__delitem__, index)
+
+    def __iadd__(self, other):
+        return self._mutate_datetime_list(list.__iadd__, other)
+
+    def __imul__(self, count):
+        return self._mutate_datetime_list(list.__imul__, count)
+
+    def append(self, *args):
+        return self._mutate_datetime_list(list.append, *args)
+
+    def extend(self, *args):
+        return self._mutate_datetime_list(list.extend, *args)
+
+    def insert(self, *args):
+        return self._mutate_datetime_list(list.insert, *args)
+
+    def reverse(self, *args):
+        return self._mutate_datetime_list(list.reverse, *args)
+
+    def clear(self, *args):
+        return self._mutate_datetime_list(list.clear, *args)
+
     def pop(self, index=-1):
+        return self._mutate_datetime_list(_LazyTplList._pop_member, index)
+
+    def _pop_member(self, index):
         if self._uses_datetime_members():
             value = self[index]
             del self[index]
@@ -3325,6 +3366,9 @@ class _LazyTplList(list):
         return _observe_container_value(value, self._rt, self._render_ctx)
 
     def copy(self):
+        view = self._datetime_view()
+        if view is not None:
+            return view.copy()
         values = list.copy(self)
         if self._uses_datetime_members():
             return _DatetimeFilterList(self._datetime_storage(values), self._rt, self._ctx)
@@ -3333,6 +3377,9 @@ class _LazyTplList(list):
         return _observe_container_value(values, self._rt, self._render_ctx)
 
     def remove(self, item):
+        return self._mutate_datetime_list(_LazyTplList._remove_member, item)
+
+    def _remove_member(self, item):
         if self._uses_datetime_members():
             values = list(self)
         elif self._uses_lazy_members():
@@ -3346,6 +3393,9 @@ class _LazyTplList(list):
         raise ValueError("list.remove(x): x not in list")
 
     def sort(self, *, key=None, reverse=False):
+        return self._mutate_datetime_list(_LazyTplList._sort_members, key=key, reverse=reverse)
+
+    def _sort_members(self, *, key, reverse):
         if self._delegated or self._task_vars or self._uses_datetime_members():
             self[:] = list(self)
         list.sort(self, key=key, reverse=reverse)
@@ -3457,6 +3507,9 @@ class _LazyTplList(list):
         raise ValueError("%r is not in list" % (value,))
 
     def count(self, item):
+        view = self._datetime_view()
+        if view is not None:
+            return view.count(item)
         return list(iter(self)).count(item)
 
     def __repr__(self):
@@ -3491,7 +3544,7 @@ class _LazyListSnapshot(_LazyTplList):
         return _read_snapshot_member(self, value)
 
     def pop(self, index=-1):
-        if self._uses_datetime_members():
+        if self._uses_datetime_members() or self._datetime_view() is not None:
             return super().pop(index)
         return self._read_member(list.pop(self, index))
 
@@ -3499,6 +3552,8 @@ class _LazyListSnapshot(_LazyTplList):
         return True
 
     def sort(self, *, key=None, reverse=False):
+        if self._datetime_view() is not None:
+            return super().sort(key=key, reverse=reverse)
         bindings = list.copy(self)
         resolved = {id(value): self._read_member(value) for value in bindings}
 
@@ -3509,6 +3564,9 @@ class _LazyListSnapshot(_LazyTplList):
         list.sort(self, key=resolved_key, reverse=reverse)
 
     def copy(self):
+        view = self._datetime_view()
+        if view is not None:
+            return view.copy()
         return _LazyListSnapshot(self, list.copy(self), inventory=self._inventory_snapshot)
 
 
@@ -4199,15 +4257,21 @@ class _DatetimeFilterScope:
         # Mutations in the plugin must remain visible through Jinja aliases.
         originals = {id(result): self.lists[identity][0] for identity, result in self.active_lists.items()}
         for identity, result in self.active_lists.items():
-            source, _, original = self.lists[identity]
-            values = []
-            for member in list.__iter__(result):
-                if isinstance(member, _DatetimeFilterListMember):
-                    member = member.value
-                values.append(originals.get(id(member), member))
-            if not _same_list_members(original, values):
-                list.__setitem__(source, slice(None), values)
-                self.lists[identity] = source, result, values
+            _write_datetime_list(self.lists[identity][0], result, self.lists, originals)
+
+
+def _write_datetime_list(source, view, lists, originals=None):
+    identity = id(source)
+    _, _, original = lists[identity]
+    values = []
+    for member in list.__iter__(view):
+        if isinstance(member, _DatetimeFilterListMember):
+            member = member.value
+        values.append(originals.get(id(member), member) if originals is not None else member)
+    if not _same_list_members(original, values):
+        list.__setitem__(source, slice(None), values)
+        # Retain the view, including observed slots that moved or survived.
+        lists[identity] = source, view, values
 
 
 def _datetime_list_view(source, lists, index=None):
@@ -4673,6 +4737,7 @@ class _Templater:
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
         self._local_datetime_priority = None
+        self._local_datetime_source = None
         self._datetime_plugin_candidates = []
         self._inactive_datetime_roles = {}
         self._active_datetime_roles = {}
@@ -4922,8 +4987,14 @@ class _Templater:
             if self._local_datetime_priority is not None and priority >= self._local_datetime_priority:
                 break
             if plugin is not None:
+                if plugin is self._local_datetime_source:
+                    # Activating a configured role directory only promotes
+                    # the filter that is already loaded.
+                    self._local_datetime_priority = priority
+                    break
                 fn = self._load_jinja_plugin(plugin, "filters").get("to_datetime")
             if fn is not None:
+                self._local_datetime_source = plugin
                 self._register_legacy_datetime_filter(fn, priority)
                 break
 
@@ -4948,13 +5019,16 @@ class _Templater:
                 continue
             # Ansible searches play paths first, then roles in activation
             # order, then configured directories.
-            priority = (2 if p.get("legacy_datetime_configured") else 0, p.get("legacy_datetime_priority", 0))
+            configured = p.get("legacy_datetime_configured")
+            priority = (2 if configured else 0, p.get("legacy_datetime_priority", 0))
             role_directory = p.get("legacy_datetime_role_dir")
             if role_directory is not None:
-                if role_directory not in self._active_datetime_roles:
+                if role_directory in self._active_datetime_roles:
+                    priority = (1, self._active_datetime_roles[role_directory])
+                else:
                     self._inactive_datetime_roles.setdefault(role_directory, []).append(p)
-                    continue
-                priority = (1, self._active_datetime_roles[role_directory])
+                    if not configured:
+                        continue
             if p.get("legacy_datetime_only"):
                 # Additional search paths serve only this alias. Defer their
                 # execution until a template asks for the filter.

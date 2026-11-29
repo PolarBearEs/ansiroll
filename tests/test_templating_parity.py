@@ -1560,6 +1560,43 @@ class FilterModule:
                         + ["repeat-count=1", "repr-count=0:['present']", "str-count=0:['present']", "count=1:1"])
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_datetime_filter_keeps_observed_slots_through_jinja_list_changes(tmp_path, use_strategy):
+    modifier_sources = [
+        "dates.copy()",
+        "dates[:]",
+        "{% set ignored = dates.append('extra') %}dates",
+        "{% set ignored = dates.insert(0, 'extra') %}dates",
+        "{% set ignored = dates.extend(['extra']) %}dates",
+        "{% set ignored = dates.reverse() %}dates",
+        "{% set ignored = dates.pop(1) %}dates",
+    ]
+    tasks = []
+    for source in modifier_sources:
+        prefix, _, expression = source.rpartition("%}")
+        render = "{% set first = dates[0] %}" + (prefix + "%}" if prefix else "")
+        tasks.append({"debug": {"msg": render + "{{ " + expression + " | ansible.legacy.to_datetime }}"}})
+    tasks.extend([
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set ignored = dates.append('present') %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set copied = dates.copy() %}{% set ignored = dates.pop(0) %}"
+            "{{ copied | ansible.legacy.to_datetime }}:{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+    ])
+    play = {"hosts": "localhost", "gather_facts": False,
+            "vars": {"dates": ["present", "other", "{{ missing_date }}"]}, "tasks": tasks}
+    messages, _ = _assert_parity(tmp_path, json.dumps([play]), {"filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda dates: "count=%d" % dates.count("present")}
+"""}, use_strategy=use_strategy)
+    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0"]
+
+
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 def test_legacy_to_datetime_does_not_bundle_unused_configured_sources(tmp_path, monkeypatch):
     from ansible.plugins.loader import filter_loader
@@ -1656,7 +1693,7 @@ class FilterModule:
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
-@pytest.mark.parametrize("configured", [False, True], ids=["builtin", "configured"])
+@pytest.mark.parametrize("configured", ["builtin", "configured", "shared", "shared-lower-priority"])
 @pytest.mark.parametrize("role_enabled", [False, True], ids=["skipped", "activated"])
 def test_legacy_to_datetime_activates_expanded_role_filter_only_after_inclusion(
         tmp_path, monkeypatch, role_enabled, configured, use_strategy):
@@ -1681,13 +1718,19 @@ class FilterModule:
 """,
     }
     initial_value = "2024-02-09 01:02:03"
-    if configured:
-        directory = str(tmp_path / "configured")
-        monkeypatch.setattr(filter_loader, "config", [directory])
-        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", directory)
-        initial_value = "configured fixture date"
-        files["configured/dates.py"] = files["roles/fixtures/filter_plugins/dates.py"].replace(
-            "included fixture date", initial_value)
+    if configured != "builtin":
+        search_paths = []
+        if configured in ("configured", "shared-lower-priority"):
+            search_paths.append(str(tmp_path / "configured"))
+            initial_value = "configured fixture date"
+            files["configured/dates.py"] = files["roles/fixtures/filter_plugins/dates.py"].replace(
+                "included fixture date", initial_value)
+        else:
+            initial_value = "included fixture date"
+        if configured.startswith("shared"):
+            search_paths.append(str(tmp_path / "roles/fixtures/filter_plugins"))
+        monkeypatch.setattr(filter_loader, "config", search_paths)
+        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", os.pathsep.join(search_paths))
     path = _write(tmp_path, json.dumps([play]), files)
     expected = _ansible(path, tmp_path)
     assert expected[0][0] == initial_value
