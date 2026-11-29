@@ -2422,6 +2422,47 @@ def test_tree_shake_keeps_enclosing_include_loop_bindings(tmp_path):
     assert _ansiroll(playbook, tmp_path, "--tree-shake", *args)[0] == expected[0]
 
 
+def test_tree_shake_preserves_templated_include_index_binding(tmp_path):
+    _write(tmp_path, {"pb.yml": """
+- hosts: localhost
+  gather_facts: false
+  vars: {index_name: idx}
+  tasks:
+    - include_tasks: child.yml
+      loop: [first, second]
+      loop_control: {index_var: "{{ index_name }}"}
+      when: idx == 0
+""", "child.yml": '- debug: {msg: "selected={{ item }}"}\n'})
+    playbook = tmp_path / "pb.yml"
+    args = ("-e", "idx=99")
+    expected, _ = _ansible(playbook, *args)
+    assert expected == ["selected=first"]
+    assert _ansiroll(playbook, tmp_path, "--tree-shake", *args)[0] == expected
+
+
+def test_tree_shake_and_freeze_preserve_expanded_include_label_binding(tmp_path):
+    _write(tmp_path, {"pb.yml": """
+- hosts: localhost
+  gather_facts: false
+  vars: {_ansible_item_label: fallback}
+  tasks:
+    - include_tasks: child.yml
+      loop: [first]
+      loop_control: {label: "{{ item }}"}
+""", "child.yml": """
+- debug: {msg: selected}
+  when: _ansible_item_label == 'first'
+"""})
+    playbook = tmp_path / "pb.yml"
+    expected, _ = _ansible(playbook)
+    assert expected == ["selected"]
+    assert _ansiroll(playbook, tmp_path, "--tree-shake", "--freeze-playbook-vars")[0] == expected
+    _, manifest = compile_playbook(str(playbook), extra_vars={"_ansible_item_label": "fallback"}, tree_shake=True)
+    assert manifest["tree_shake"]["removed_nodes"] == 0
+    with pytest.raises(ValueError, match="loop variable .* shadows it"):
+        compile_playbook(str(playbook), freeze_vars=["_ansible_item_label"])
+
+
 def test_tree_shake_keeps_recursive_include_loop_bindings(tmp_path):
     _write(tmp_path, {"pb.yml": """
 - hosts: localhost

@@ -1054,13 +1054,13 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
     return value
 
 
-def _registered_result(task, result, current=True):
+def _registered_result(task, result, current=True, *, memo=None):
     action = (task.get("action") or "").rsplit(".", 1)[-1]
     result = _result_with_module_fields(result)
     if action == "synchronize":
         result = _without_delegated_metadata(result)
     return _RegisteredResult(
-        _mark_unsafe(result, preserve_included_vars=action == "include_vars", condition_text=True,
+        _mark_unsafe(result, _seen=memo, preserve_included_vars=action == "include_vars", condition_text=True,
                      preserve_native_text=action in ("set_fact", "include_vars", "include_tasks", "include_role")),
         current)
 
@@ -1116,6 +1116,8 @@ def _trust_set_fact_value(value):
 # merges include params after the nonpersistent fact cache).
 _HIGH_VARS_KEY = "__ansiroll_high_vars__"
 _INCLUDE_PARAMS_KEY = "__ansiroll_include_params__"
+# Callback-only state carried through included scopes.
+_INCLUDE_PRIVATE_NEIGHBORS = object()
 _RESCUE_FACT_NAMES = frozenset(("ansible_failed_task", "ansible_failed_result"))
 
 # Core 2.21 imports these fields from action output into its structured result.
@@ -1147,11 +1149,59 @@ def _result_with_module_fields(result):
     return {**result, **module_fields} if module_fields else result
 
 
+_NEIGHBOR_LOOP_FIELDS = frozenset(("allitems", "previtem", "nextitem"))
+
+
+def _loop_position_metadata(index, length):
+    return {
+        "index": index + 1, "index0": index,
+        "first": index == 0, "last": index == length - 1,
+        "length": length,
+        "revindex": length - index, "revindex0": length - index - 1,
+    }
+
+
 def _public_loop_metadata(extended):
     # Neighboring items can have a different no_log setting, including
     # iterations whose no_log has yet to be evaluated.
-    return {key: value for key, value in extended.items()
-            if key not in ("allitems", "previtem", "nextitem")}
+    return {key: value for key, value in extended.items() if key not in _NEIGHBOR_LOOP_FIELDS}
+
+
+def _public_include_loop_label(label, extended):
+    if extended is None:
+        return label
+    length = extended["length"]
+    current_index = extended["index0"]
+    memo = {}
+
+    def project(value):
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+        identity = id(value)
+        if identity in memo:
+            return memo[identity]
+        if isinstance(value, dict):
+            # Aliases can carry metadata from the current or any earlier
+            # iteration. Match scalar fields without reading neighbor values.
+            index = dict.get(value, "index0")
+            metadata = (
+                type(index) is int and 0 <= index <= current_index
+                and all(type(dict.get(value, key)) is type(entry) and dict.__getitem__(value, key) == entry
+                        for key, entry in _loop_position_metadata(index, length).items())
+            )
+            result = memo[identity] = {}
+            for key, member in dict.items(value):
+                if not metadata or key not in _NEIGHBOR_LOOP_FIELDS:
+                    result[key] = project(member)
+        elif isinstance(value, list):
+            result = memo[identity] = []
+            result.extend(project(member) for member in list.__iter__(value))
+        else:
+            memo[identity] = value
+            result = memo[identity] = tuple(project(member) for member in value)
+        return result
+
+    return project(label)
 
 
 class _LoopItem:
@@ -5524,6 +5574,7 @@ class Runtime:
         for o in overlays:
             if o:
                 d.update(o)
+        d.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         self._pin_magic_vars(d)
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
@@ -5787,10 +5838,10 @@ class Runtime:
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
     def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
-             *, loop_item=None, loop_label=_NO_LOOP_LABEL):
+             *, loop_item=None, loop_label=_NO_LOOP_LABEL, callback_result=None):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
-        emitted_result = _result_with_module_fields(result)
+        emitted_result = _result_with_module_fields(result if callback_result is None else callback_result)
         include_register = None
         native_text = (_LegacyNativeText if _legacy_templating()
                        and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
@@ -5824,7 +5875,7 @@ class Runtime:
                     if extended is not None:
                         emitted_result = {**result, "ansible_loop": _public_loop_metadata(extended)}
                 else:
-                    emitted_result = _public_loop_result(result)
+                    emitted_result = _public_loop_result(emitted_result)
             if _contains_typed_mapping_keys((emitted_result, item)):
                 emitted_result = _public_loop_payload(emitted_result)
                 item = _public_loop_payload(item) if item is not None else None
@@ -6278,15 +6329,23 @@ class Runtime:
             body, body_handlers = targets.get(variant.get("tasks_ref"), (body, handlers))
             return filename, body, body_handlers
 
-        include_no_log = bool(node.get("no_log"))
+        include_no_log = None
         apply_flags = {}
         apply_vars = {}
+        private_neighbors = overlay.get(_INCLUDE_PRIVATE_NEIGHBORS, False)
+        register = node.get("register")
+        unified_results = _core_at_least(2, 21)
         items, result, ignore = self._resolve_task_loop(node, base_ctx)
         metadata_flags = None
+        loop_var = None
+        loop_node = node
         if items:
             try:
+                if node.get("index_var") is not None:
+                    loop_node = dict(node, index_var=self._resolve_loop_index_var(node["index_var"], base_ctx))
+                loop_var = self._loop_var_name(node, base_ctx)
                 metadata_flags = self._loop_metadata_flags(node, base_ctx)
-            except (jinja2.UndefinedError, TypeError) as ex:
+            except Exception as ex:
                 result = {"failed": True, "changed": False, "msg": str(ex)}
                 ignore = self._ignore_before_validation(node)
         elif items is not None:
@@ -6304,8 +6363,19 @@ class Runtime:
                     except Exception as error:
                         result = {"changed": False, "failed": True, "msg": str(error)}
         if result is not None:
+            if include_no_log is None:
+                no_log_ctx = base_ctx
+                if (unified_results and node.get("loop") is not None and register and result.get("failed")
+                        and node.get("no_log") not in (None, False, True)):
+                    # Core installs the current loop failure before censoring it.
+                    no_log_ctx = {**base_ctx, register: _registered_result(node, result)}
+                include_no_log, _ = self._resolve_task_no_log(node, no_log_ctx)
+            status = _status_of(result)
+            callback_result = None
+            if private_neighbors and status == "failed" and "msg" in result:
+                callback_result = {**result, "msg": "Include failed: details censored due to no_log"}
             self._store_register(node, result)
-            self.emit(node, _status_of(result), result, ignored=ignore, no_log=include_no_log)
+            self.emit(node, status, result, ignored=ignore, no_log=include_no_log, callback_result=callback_result)
             if result.get("skipped"):
                 self._tally("skipped")
             elif ignore:
@@ -6316,41 +6386,74 @@ class Runtime:
             return
         tally_ok = node.get("tally_include_ok", True)
         looped = items is not None
+        # Explicit per-item updates were backported after the initial 2.16
+        # and 2.17 releases. An earlier include action returns before writing
+        # its register, so later iterations only see the prior task's value.
+        carries_register = register and (
+            _core_at_least(2, 17, 4) or (_core_at_least(2, 16, 11) and not _core_at_least(2, 17))
+        )
+        register_include_args = carries_register and not _core_at_least(2, 21)
+        label_source = node.get("loop_label")
         invocation_params = node.get("include_params", node.get("vars")) or {}
         selected = []
         results = []
+        registered_items = []
+        shared_register_items = {} if register and metadata_flags == (True, True) else None
+        label_warnings = []
+        item_diagnostics = []
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
-        unified_results = _core_at_least(2, 21)
+        legacy_diagnostic = None
         for i, item in enumerate(items if looped else [None]):
             if not looped:
                 result = include_result(filename)
-                selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
+                selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags,
+                                 apply_vars, _NO_LOOP_LABEL))
                 break
             try:
-                loop_item = self._loop_item(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_item = self._loop_item(loop_node, items, i, base_ctx,
+                                            metadata_flags=metadata_flags, loop_var=loop_var)
                 loop_vars = loop_item.variables()
+                result_vars = loop_item.variables(for_result=True) if unified_results else loop_vars
             except (jinja2.UndefinedError, TypeError) as ex:
+                failed_no_log, _ = self._resolve_task_no_log(node, base_ctx)
                 legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)},
-                                  self._ignore_before_validation(node))
+                                  self._ignore_before_validation(node), failed_no_log)
                 break
             ctx = {**base_ctx, **loop_vars}
+            # Core 2.21 installs the register projection once. Later item
+            # bindings can shadow it when the register is a loop variable.
+            project_register = register and (not unified_results or i == 0 or register not in loop_vars)
             blocked, ignored = self._task_gate(node, ctx)
-            item_no_log = include_no_log
             item_flags, item_vars = {}, {}
+            register_flags = {} if register_include_args else None
             if blocked is None:
-                item_no_log, item_flags, item_vars, blocked = self._prepare_include(node, ctx)
+                item_no_log, item_flags, item_vars, blocked = self._prepare_include(node, ctx, register_flags)
+            else:
+                no_log_ctx = ctx
+                if unified_results and project_register and node.get("no_log") not in (None, False, True):
+                    blocked.setdefault("failed", False)
+                    projection = self._include_item_register(
+                        node, blocked, result_vars, None, shared_items=shared_register_items)
+                    no_log_ctx = {**ctx, register: projection}
+                item_no_log, _ = self._resolve_task_no_log(node, no_log_ctx)
+            include_args = None
             if blocked is None:
                 try:
                     filename, body, body_handlers = select_body(ctx)
+                    if register_include_args:
+                        include_args = self._include_register_args(node, ctx, register_flags, item_vars)
                     result = include_result(filename)
                 except Exception as error:
                     result = {"changed": False, "failed": True, "msg": str(error)}
             else:
                 result = blocked
-            if _result_failed(result) and not _core_at_least(2, 19):
-                legacy_failure = (result, ignored)
+            failed = _result_failed(result)
+            item_diagnostic = result.get("msg") if failed else None
+            if failed and not _core_at_least(2, 19):
+                legacy_failure = (result, ignored, item_no_log)
+                legacy_diagnostic = "item"
                 break
             # Older executors added loop metadata directly to the result before
             # aggregating item status and omitted failed on non-failing items.
@@ -6359,18 +6462,59 @@ class Runtime:
                 result.setdefault("failed", False)
             else:
                 result.update(loop_vars)
+            label = loop_vars[loop_var] if unified_results or loop_var == loop_node.get("index_var") else item
+            valid_label = True
+            projected_default_label = unified_results and project_register and register == loop_var
+            if label_source or projected_default_label:
+                label_ctx = self._loop_control_template_context(ctx)
+                # On 2.19 and 2.20, a successful include labels the item using
+                # the variable snapshot from before the current result.
+                uses_prior = (register_include_args and _core_at_least(2, 19)
+                              and not _result_failed(result) and not result.get("skipped"))
+                if carries_register and project_register and not uses_prior:
+                    projection = self._include_item_register(
+                        node, result, result_vars, include_args, shared_items=shared_register_items)
+                    label_ctx[register] = projection
+                if unified_results:
+                    label = label_ctx[loop_var]
+            label_diagnostic = None
+            if label_source:
+                try:
+                    rendered = _fail_on_undef(self.template(label_source, label_ctx, strict=True, comment_only=True))
+                    label = self._finalize_loop_label(rendered, reject_omit=_core_at_least(2, 19))
+                except Exception as ex:
+                    valid_label = False
+                    if unified_results:
+                        message = "Failed to template loop_control label: %s" % ex
+                        result.setdefault("warnings", []).append(message)
+                        label_warnings.append(message)
+                        label_diagnostic = ("warnings", message)
+                    elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
+                        message = "Failed to template loop_control.label: %s" % ex
+                        result.update(failed=True, msg=message)
+                        label_diagnostic = ("msg", message)
+                    else:
+                        legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
+                        legacy_diagnostic = "label"
+                        break
+            label_fields = {"_ansible_item_label": label} if valid_label and register_include_args else {}
             stop = False
+            break_diagnostic = None
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
-                if node.get("register"):
-                    break_ctx[node["register"]] = _registered_result(node, {**result, **loop_vars})
+                if project_register:
+                    break_ctx[register] = self._include_item_register(
+                        node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
+                    break_diagnostic = str(ex)
                     if not unified_results:
-                        legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored)
+                        legacy_failure = ({"failed": True, "changed": False, "msg": break_diagnostic},
+                                          ignored, item_no_log)
+                        legacy_diagnostic = "break_when"
                         break
-                    result.update(failed=True, break_when_result=str(ex))
+                    result.update(failed=True, break_when_result=break_diagnostic)
                     stop = True
                 else:
                     if unified_results:
@@ -6378,30 +6522,93 @@ class Runtime:
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
                 failed_items_ignored = failed_items_ignored and ignored
-            reported = _LoopItemResult({**result, **loop_vars}, loop_item.extended)
+            reported = _LoopItemResult({**result, **result_vars}, loop_item.extended)
+            registered_items.append(reported)
+            if carries_register:
+                base_ctx[register] = self._include_item_register(
+                    node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
+            public_label = label if item_no_log else _public_include_loop_label(label, loop_item.extended)
+            presentation = (
+                _LoopItemResult({**reported, "_ansible_item_label": public_label}, reported.extended)
+                if (label_source or (unified_results and label is not item))
+                and (not unified_results or label is not None) else reported
+            )
+            if not item_no_log and any(message is not None for message in (
+                    item_diagnostic, label_diagnostic, break_diagnostic)):
+                if presentation is reported:
+                    presentation = _LoopItemResult(reported, reported.extended)
+                default_label_has_diagnostic = projected_default_label and not label_source and item_diagnostic is not None
+                item_diagnostics.append((presentation, item_diagnostic, label_diagnostic, break_diagnostic,
+                                         default_label_has_diagnostic))
             if not _result_failed(result) and not result.get("skipped"):
-                selected.append((ctx, loop_vars, reported, item, item_no_log, body, body_handlers,
-                                 item_flags, item_vars))
-            results.append((item, result, reported, item_no_log))
+                selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
+                                 item_flags, item_vars, label if not unified_results or label is not None
+                                 else _NO_LOOP_LABEL))
+            results.append((item, result, presentation, item_no_log))
             if stop:
                 break
 
         failure = None
         if looped:
+            callback_result = None
             aggregate_no_log = any(hidden for _, _, _, hidden in results)
+            checked_items = len(results) + int(legacy_failure is not None)
+            unchecked_items = checked_items < len(items) and node.get("no_log") not in (None, False)
+            if (metadata_flags[0] or carries_register) and (aggregate_no_log or unchecked_items):
+                private_neighbors = True
+            hide_labels = label_source and private_neighbors
+            hidden_label = "(label censored due to no_log)"
+            hidden_item_error = "Include item failed: details censored due to no_log"
+            hidden_label_error = "Failed to template loop_control label: details censored due to no_log"
+            hidden_break_error = "Failed to evaluate break_when: details censored due to no_log"
+            if hide_labels:
+                # Formatting and filter diagnostics can erase a neighboring
+                # item's provenance. Keep child labels and mask callback output.
+                for (_, _, presentation, hidden), registered in zip(results, registered_items):
+                    if not hidden and presentation is not registered and "_ansible_item_label" in presentation:
+                        presentation["_ansible_item_label"] = hidden_label
+            # A public item can read the previous register or extended loop
+            # metadata. Redact diagnostics on its callback copy.
+            for presentation, item_error, label_error, break_error, default_label_has_diagnostic in item_diagnostics:
+                if private_neighbors:
+                    if default_label_has_diagnostic:
+                        presentation["_ansible_item_label"] = hidden_label
+                    if item_error is not None and presentation.get("msg") is item_error:
+                        presentation["msg"] = hidden_item_error
+                    if break_error is not None and presentation.get("break_when_result") is break_error:
+                        presentation["break_when_result"] = hidden_break_error
+                if label_error is None:
+                    continue
+                field, message = label_error
+                if field == "warnings":
+                    if hide_labels:
+                        warnings = presentation.get(field)
+                        if type(warnings) is list and warnings and warnings[-1] is message:
+                            presentation[field] = warnings[:-1] + [hidden_label_error]
+                    self.on_warning(hidden_label_error if hide_labels else message)
+                elif hide_labels and presentation.get(field) is message:
+                    presentation[field] = hidden_label_error
             if legacy_failure is not None:
-                aggregate, ignored = legacy_failure
-                aggregate_no_log = aggregate_no_log or include_no_log
+                aggregate, ignored, failed_no_log = legacy_failure
+                aggregate_no_log = aggregate_no_log or failed_no_log
+                if private_neighbors and legacy_diagnostic:
+                    message = {
+                        "item": hidden_item_error,
+                        "label": hidden_label_error,
+                        "break_when": hidden_break_error,
+                    }[legacy_diagnostic]
+                    callback_result = {**aggregate, "msg": message}
                 selected.clear()
                 status = _status_of(aggregate)
             else:
                 failed = any(_result_failed(outcome) for _, outcome, _, _ in results)
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
-                aggregate = {"changed": False,
-                             "results": [reported for _, _, reported, _ in results]}
+                aggregate = {"changed": False, "results": registered_items}
                 reports_skipped = _core_at_least(2, 11)
                 if failed or unified_results:
                     aggregate["failed"] = failed
+                if label_warnings:
+                    aggregate["warnings"] = label_warnings
                 if failed:
                     aggregate["msg"] = "One or more items failed"
                 elif skipped and reports_skipped:
@@ -6419,8 +6626,10 @@ class Runtime:
                         self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
+            report_no_log = aggregate_no_log or bool(private_neighbors and item_diagnostics)
             if status != "ok":
-                self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
+                self.emit(node, status, aggregate, ignored=ignored, name=name,
+                          no_log=report_no_log, callback_result=callback_result)
             if status == "failed":
                 if ignored:
                     self._tally("ok")
@@ -6431,12 +6640,22 @@ class Runtime:
                 self._tally("skipped")
 
         scopes = []
-        for ctx, loop_vars, result, item, item_no_log, body, body_handlers, apply_flags, apply_vars in selected:
+        for ctx, loop_vars, result, item, item_no_log, body, body_handlers, apply_flags, apply_vars, label in selected:
+            if looped:
+                if label is not _NO_LOOP_LABEL:
+                    loop_vars["_ansible_item_label"] = label
+                if register:
+                    # The aggregate register is available below the item bindings.
+                    ctx[register] = self.vars[register]
+                ctx.update(loop_vars)
+                ctx["vars"] = _vars_snapshot(ctx)
             body_overlay = {**overlay, **apply_vars} if apply_vars else overlay
             params = self.template_vars(invocation_params, ctx, higher_vars=self.extra_vars,
                                         defer=_core_at_least(2, 19))
             params.update(loop_vars)
             scope = _with_high_vars(body_overlay, params)
+            if private_neighbors:
+                scope[_INCLUDE_PRIVATE_NEIGHBORS] = True
             if apply_flags:
                 scope[_INCLUDE_APPLY_FLAGS] = {**(overlay.get(_INCLUDE_APPLY_FLAGS) or {}), **apply_flags}
             # Handlers execute later, so retain the expressions as well as
@@ -6453,14 +6672,51 @@ class Runtime:
             self._add_handlers(body_handlers, scope, b)
             scopes.append((body, scope))
         if looped and status == "ok" and node.get("register"):
-            self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
+            self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=report_no_log)
         if failure is not None:
             if scopes:
                 failure.pending_includes = (scopes, b)
             raise failure
         yield from self._included_body_steps(scopes, b)
 
-    def _prepare_include(self, node, ctx):
+    def _include_register_args(self, node, ctx, apply_flags, apply_vars):
+        args = node.get("include_register_args") or {}
+        if not _core_at_least(2, 19):
+            return _decode_included_var(args)
+        # Include-role apply flags and vars were already evaluated for this
+        # invocation. Reuse them so this result doesn't rerun a lookup.
+        resolved = dict(apply_flags)
+        if node.get("apply_vars"):
+            resolved["vars"] = apply_vars
+        if not resolved:
+            return _setup_omit(self.template(args, self._check_mode_template_context(ctx)))
+        apply = {key: value for key, value in (args.get("apply") or {}).items() if key not in resolved}
+        rendered = self.template({**args, "apply": apply}, self._check_mode_template_context(ctx))
+        rendered["apply"] = {**rendered.get("apply", {}), **resolved}
+        return _setup_omit(rendered)
+
+    def _include_item_register(self, node, result, result_vars, include_args, label_fields=None, *, shared_items=None):
+        item_result = dict(result)
+        modern_result = _core_at_least(2, 21)
+        if modern_result or node.get("action") == "include_role":
+            # The filename belongs to Core's include dispatch, outside the
+            # result projected into the task's live register.
+            item_result.pop("include", None)
+        if not modern_result and item_result.get("failed") is False:
+            item_result.pop("failed")
+        if include_args is not None:
+            item_result["include_args"] = include_args
+            item_result.pop("changed", None)
+        memo = dict(shared_items) if shared_items is not None else None
+        registered = _registered_result(node, {**item_result, **result_vars, **(label_fields or {})}, memo=memo)
+        if shared_items is not None and not shared_items:
+            # Retain only the common sanitized allitems list. The rest of
+            # each projection describes the current item and has its own memo.
+            identity = id(result_vars["ansible_loop"]["allitems"])
+            shared_items[identity] = memo[identity]
+        return registered
+
+    def _prepare_include(self, node, ctx, register_flags=None):
         no_log, failure = self._resolve_task_no_log(node, ctx)
         authored_flags = node.get("apply_flags") or {}
         authored_vars = node.get("apply_vars") or {}
@@ -6475,6 +6731,8 @@ class Runtime:
                 key: self._execution_flag_value(value, apply_ctx if role_become and key == "become" else ctx, keyword=key)
                 for key, value in authored_flags.items()
             }
+            if register_flags is not None:
+                register_flags.update(flags)
             for key, value in flags.items():
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
@@ -6828,6 +7086,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
+        ctx.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -7076,8 +7335,15 @@ class Runtime:
         """Evaluate the task condition, then resolve its ignore_errors keyword."""
         ignore = task.get("ignore_errors")
         try:
-            if not self.when(self._when_of(task), ctx):
-                return self._conditional_skip(), self._ignore_before_validation(task)
+            for condition in self._when_of(task):
+                if not self.when((condition,), ctx):
+                    skipped = self._conditional_skip()
+                    if (task.get("type") == "include" and task.get("loop") is not None
+                            and _core_at_least(2, 15)):
+                        if isinstance(condition, dict) and "__ansiroll_trusted_condition__" in condition:
+                            condition = condition["__ansiroll_trusted_condition__"]
+                        skipped["false_condition"] = condition
+                    return skipped, self._ignore_before_validation(task)
         except ConditionalError as ex:
             result = {"failed": True, "changed": False, "msg": str(ex)}
             return result, self._ignore_before_validation(task)
@@ -7122,12 +7388,7 @@ class Runtime:
         extended, allitems = metadata_flags or self._loop_metadata_flags(task, ctx)
         if extended:
             n = len(items)
-            loop_info = {
-                "index": i + 1, "index0": i,
-                "first": i == 0, "last": i == n - 1,
-                "length": n,
-                "revindex": n - i, "revindex0": n - i - 1,
-            }
+            loop_info = _loop_position_metadata(i, n)
             if i > 0:
                 loop_info["previtem"] = items[i - 1]
             if i < n - 1:
@@ -7173,6 +7434,12 @@ class Runtime:
         ctx = self._check_mode_template_context(ctx)
         ctx[_LOOP_CONTROL_TEMPLATE] = True
         return ctx
+
+    @staticmethod
+    def _finalize_loop_label(label, *, reject_omit):
+        if reject_omit and (isinstance(label, _Omit) or label is _KEYWORD_OMIT):
+            raise ValueError("A template was resolved to an Omit scalar.")
+        return _setup_omit(label) if _core_at_least(2, 19) else label
 
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
         agg = {"changed": False, "failed": False, "msg": "All items completed"}
@@ -7249,13 +7516,10 @@ class Runtime:
                     if task.get("register"):
                         label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
-                        loop_label = _fail_on_undef(self.template(
+                        rendered = _fail_on_undef(self.template(
                             label_source, label_ctx, strict=modern_labels, comment_only=True
                         ))
-                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
-                            raise ValueError("A template was resolved to an Omit scalar.")
-                        if _core_at_least(2, 19):
-                            loop_label = _setup_omit(loop_label)
+                        loop_label = self._finalize_loop_label(rendered, reject_omit=modern_labels)
                         if not modern_labels:
                             res["_ansible_item_label"] = loop_label
                     except Exception as ex:
@@ -9492,6 +9756,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(handler.get("role_vars") or {})
         ctx.update(scope)
+        ctx.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         higher = self._layered_ctx({}, role_params=handler.get("role_params"))
         if block_vars:
             scoped = self.template_vars(block_vars, ctx, higher_vars=higher)

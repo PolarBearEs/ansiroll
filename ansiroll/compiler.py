@@ -294,8 +294,6 @@ def _shadowed_var_names(plays, *, include_defaults_and_params=False):
             raw_params_is_fact=node.get("set_fact_raw_params_is_fact", False),
         ))
         names.update(_loop_shadowed_names(node))
-        if _has_dynamic_loop_index(node):
-            names.add(None)
     for play in plays:
         if "ordered_vars_file_mutable_names" in play:
             names.update(play["ordered_vars_file_mutable_names"])
@@ -586,18 +584,22 @@ def _uses_nondeterministic_filter(parsed):
 
 
 def _loop_shadowed_names(node):
-    """Names a looped task binds per item. They take precedence over extra
-    vars (Ansible evaluates the task's ``when`` per item with them set)."""
+    """Names a looped task or its included body may bind at runtime."""
     if node.get("loop") is None:
         return frozenset()
-    return frozenset(_loop_binding_names(
+    names = _loop_binding_names(
         node.get("loop_var"), node.get("index_var"), node.get("loop_extended"),
-    ))
+    )
+    if node.get("type") == "include":
+        names.add("_ansible_item_label")
+    if _has_dynamic_loop_index(node):
+        names.add(None)
+    return frozenset(names)
 
 
 def _has_dynamic_loop_index(node):
     source = node.get("index_var")
-    return (node.get("type") == "task" and node.get("loop") is not None
+    return (node.get("type") in ("task", "include") and node.get("loop") is not None
             and isinstance(source, str) and any(start in source for start in ("{{", "{%", "{#")))
 
 
@@ -687,7 +689,7 @@ def _tree_shake_nodes(nodes, variables, templater, stats, cache, recursive_loops
     kept = []
     for node in nodes or []:
         loop_names = enclosing_loops | _loop_shadowed_names(node)
-        if any(_has_dynamic_loop_index(child) for child in _walk_play_nodes([{"tasks": [node]}])):
+        if None in loop_names or any(_has_dynamic_loop_index(child) for child in _walk_play_nodes([{"tasks": [node]}])):
             # The resolved index can shadow any compile-time variable.
             possible, remaining = True, node.get("when") or []
         else:
