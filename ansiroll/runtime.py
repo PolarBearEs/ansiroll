@@ -7721,15 +7721,33 @@ class Runtime:
         return res
 
     @staticmethod
+    def _omitted_role_directory(path, linked=False):
+        marker = "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        return marker + ":link" if linked else marker
+
+    @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
-        for part in parts[:-1]:
+        omitted_depth = None
+        for index, part in enumerate(parts[:-1]):
             if part in ("", "."):
                 continue
             if part == "..":
                 if not prefix:
                     return None
-                prefix.pop()
+                if prefix[-1] == "..":
+                    prefix.append("..")
+                    if "/".join(prefix) not in directories:
+                        return None
+                else:
+                    if omitted_depth is not None:
+                        marker = Runtime._omitted_role_directory("/".join(prefix))
+                        if marker + ":parent" in directories:
+                            return Runtime._baked_role_physical_path(
+                                parts[index + 1:], aliases.get(marker + ":parent"), directories, aliases)
+                    prefix.pop()
+                    if omitted_depth is not None and len(prefix) < omitted_depth:
+                        omitted_depth = None
             else:
                 prefix.append(part)
                 directory = "/".join(prefix)
@@ -7737,8 +7755,83 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
+                    if omitted_depth is not None or part.startswith("."):
+                        marker = Runtime._omitted_role_directory(directory)
+                        if (marker + ":link" in directories
+                                or Runtime._omitted_role_directory("", linked=True) in directories):
+                            return "\0live"
+                        if marker in directories:
+                            if omitted_depth is None:
+                                omitted_depth = len(prefix)
+                            continue
                     return None
-        return "/".join(prefix + [parts[-1]])
+        path = "/".join(prefix + [parts[-1]])
+        if omitted_depth is not None:
+            marker = Runtime._omitted_role_directory(path)
+            if marker + ":entry" in directories:
+                return "\0live"
+            return None
+        return path
+
+    @staticmethod
+    def _baked_role_physical_path(parts, current, directories, aliases):
+        """Walk inspected parent routes without needing their original names."""
+        for part in parts[:-1]:
+            if current not in directories:
+                return "\0live"
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = aliases.get(current + ":parent")
+            else:
+                entry = Runtime._omitted_role_directory(current + "/" + part)
+                if entry not in aliases:
+                    return None
+                current = aliases[entry]
+        if current not in directories:
+            return "\0live"
+        entry = Runtime._omitted_role_directory(current + "/" + parts[-1])
+        return "\0live" if entry + ":entry" in directories else None
+
+    @staticmethod
+    def _baked_role_traversal(task, src):
+        normalized = os.path.normpath(src)
+        parts = src.split("/")
+        action = (task.get("action") or "").rsplit(".", 1)[-1]
+        for base, directories, aliases, blocked, files, metadata, conditional in task["_baked_tree_traversal"]:
+            if conditional and parts[0] == task["_baked_tree"]:
+                continue
+            directories = set(directories)
+            traversed = Runtime._baked_role_path(parts, directories, aliases)
+            if traversed == "\0live":
+                return traversed, {}
+            if traversed not in blocked and traversed not in files:
+                continue
+            # Copy checks the raw pathname for recursive directory handling.
+            if action == "copy" and blocked.get(traversed):
+                return None, {}
+            selected = Runtime._baked_role_path(normalized.split("/"), directories, aliases)
+            if selected in blocked:
+                return None, {}
+            # The selected root may acquire its normalized file after
+            # compilation. Fetch it with the original role search order.
+            key = files.get(selected) or "\0live"
+            meta = (task.get("_baked_meta") or {}).get(key) or {}
+            if action == "template" and key is not None:
+                raw_meta = metadata.get(traversed) if traversed != selected else None
+                payload_group = meta.get("inode_group")
+                if raw_meta is not None and (payload_group is None or raw_meta.get("inode_group") != payload_group):
+                    meta = raw_meta
+                meta = dict(meta, fullpath=os.path.join(base, src))
+            return key, meta
+        return src, {}
+
+    @staticmethod
+    def _uses_baked_role_traversal(task, src):
+        if "_baked_tree_traversal" not in task or not isinstance(src, str) or src.startswith(("/", "~")):
+            return False
+        parts = src.split("/")
+        return ".." in parts and parts[-1] not in ("", ".", "..")
 
     @staticmethod
     def _baked_source_key(task, src):
@@ -7757,6 +7850,8 @@ class Runtime:
             return src
         normalized = os.path.normpath(src)
         if ".." in parts:
+            if Runtime._uses_baked_role_traversal(task, src):
+                return Runtime._baked_role_traversal(task, src)[0]
             # Relative Ansible source paths traverse the controller's actual
             # directories. A missing or unbaked component can't be canceled.
             shadowed = (task.get("_baked_tree_shadowed") or {}).get(normalized)
@@ -7788,11 +7883,14 @@ class Runtime:
         if direct_key is not None:
             return direct_key
         if normalized in (task.get("_baked_tree_shadowed") or {}):
-            for _, _, blocked, files in task["_baked_tree_roots"]:
+            roots = task.get("_baked_tree_traversal")
+            candidates = ((root[3], root[4]) for root in roots) if roots is not None else (
+                (root[2], root[3]) for root in task["_baked_tree_roots"])
+            for blocked, files in candidates:
                 if normalized in blocked:
                     break
                 if normalized in files:
-                    return direct.get(lookup, files[normalized] or src)
+                    return direct.get(lookup, files[normalized] or "\0live")
             return "\0blocked"
         return direct.get(lookup, normalized)
 
@@ -7844,12 +7942,16 @@ class Runtime:
         src = args.get("src")
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
+        lookup_task_id = task.get("runtime_id") if self.controller_source_fn else None
+        live_role_source = lookup_task_id and key == "\0live"
+        live_archive_source = (lookup_task_id and task.get("_live_archive_source")
+                               and isinstance(src, str) and src and key != "\0blocked")
+        if (live_role_source or (marker is None and live_archive_source)) and self.native_only:
+            raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+        if live_role_source:
+            marker = self.controller_source_fn(src, lookup_task_id).get("data")
         if marker is None:
-            lookup_task_id = task.get("runtime_id")
-            if (self.controller_source_fn and task.get("_live_archive_source") and lookup_task_id
-                    and isinstance(src, str) and src and key != "\0blocked"):
-                if self.native_only:
-                    raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+            if live_archive_source:
                 return self.controller_source_fn(src, lookup_task_id, archive_decrypt=bool(decrypt))["data"]
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)
@@ -8505,15 +8607,16 @@ class Runtime:
         else:
             if src is None:
                 return {"failed": True, "changed": False, "msg": "%s: src is required" % name}
-            key = self._baked_source_key(task, src)
+            if self._uses_baked_role_traversal(task, src):
+                key, meta = self._baked_role_traversal(task, src)
+            else:
+                key = self._baked_source_key(task, src)
+                meta = (task.get("_baked_meta") or {}).get(key) or {}
             raw = baked.get(key)
-            meta = (task.get("_baked_meta") or {}).get(key) or {}
-            lookup_task_id = None
-            direct_role_src = (task.get("_baked_tree") and isinstance(src, str)
-                               and not os.path.isabs(src) and ".." not in src.split("/"))
-            if direct_role_src:
-                lookup_task_id = task.get("runtime_id")
-            if raw is None and self.controller_source_fn and (key is not None or lookup_task_id):
+            relative_role_src = task.get("_baked_tree") and isinstance(src, str) and not os.path.isabs(src)
+            direct_role_src = relative_role_src and ".." not in src.split("/")
+            lookup_task_id = task.get("runtime_id") if relative_role_src else None
+            if raw is None and key is not None and self.controller_source_fn and (not relative_role_src or lookup_task_id):
                 try:
                     fetched = (self.controller_source_fn(src, lookup_task_id) if lookup_task_id
                                else self.controller_source_fn(src))
