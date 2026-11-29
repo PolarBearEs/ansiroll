@@ -492,10 +492,13 @@ with cli._hold_compile_diagnostics(lambda info: False):
     assert log.read_bytes() == b"..stdoutstderr"
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires Linux descriptor identity query")
-@pytest.mark.parametrize("fallback", [False, True])
-def test_file_compile_preserves_shell_merged_diagnostic_order(monkeypatch, tmp_path, fallback):
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
+@pytest.mark.parametrize("identity_query", ["dupfd", "kcmp", "seek"])
+def test_file_compile_preserves_shell_merged_diagnostic_order(monkeypatch, tmp_path, identity_query):
     import fcntl
+
+    if identity_query != "seek" and not sys.platform.startswith("linux"):
+        pytest.skip("requires Linux descriptor identity query")
 
     query = getattr(fcntl, "F_DUPFD_QUERY", 1027)
     log = tmp_path / "diagnostics"
@@ -506,7 +509,9 @@ import os
 import sys
 from ansiroll import cli
 
-if sys.argv[2] == "True":
+if sys.argv[2] == "seek":
+    cli._shares_open_file_description = lambda *args: None
+elif sys.argv[2] == "kcmp":
     original_fcntl = fcntl.fcntl
 
     def fcntl_without_dupfd_query(fd, command, *args):
@@ -527,7 +532,9 @@ raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
 """
     output = tmp_path / "compiled.py"
     with log.open("wb") as stdout:
-        if fallback:
+        stdout.write(b"existing\n")
+        stdout.flush()
+        if identity_query == "kcmp":
             original_fcntl = fcntl.fcntl
 
             def fcntl_without_dupfd_query(fd, command, *args):
@@ -539,19 +546,21 @@ raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
                 patch.setattr(fcntl, "fcntl", fcntl_without_dupfd_query)
                 if cli._shares_open_file_description(stdout.fileno(), stdout.fileno()) is None:
                     pytest.skip("the kernel blocks kcmp or does not implement it")
-        else:
+        elif identity_query == "dupfd":
             try:
                 fcntl.fcntl(stdout.fileno(), query, stdout.fileno())
             except OSError:
                 pytest.skip("the kernel does not support F_DUPFD_QUERY")
-        subprocess.run([sys.executable, "-c", driver, str(output), str(fallback)], stdout=stdout,
+        subprocess.run([sys.executable, "-c", driver, str(output), identity_query], stdout=stdout,
                        stderr=subprocess.STDOUT, check=True, timeout=10)
     assert output.read_bytes() == b"pass\n"
-    assert log.read_bytes().splitlines()[:3] == [b"first", b"second", b"third"]
+    assert log.read_bytes().splitlines()[:4] == [b"existing", b"first", b"second", b"third"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
 @pytest.mark.parametrize("mode", ["positioned", "append", "positioned_large", "low_fds"])
-def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_path, mode):
+@pytest.mark.parametrize("identity_query", ["kernel", "seek"])
+def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_path, mode, identity_query):
     if mode == "low_fds" and not sys.platform.startswith("linux"):
         pytest.skip("requires Linux procfs")
     log = tmp_path / "diagnostics"
@@ -563,6 +572,11 @@ def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_p
 import os
 import sys
 from ansiroll import cli
+
+if sys.argv[2] == "seek":
+    import ctypes  # The real identity query already imports this before spooling.
+
+    cli._shares_open_file_description = lambda *args: None
 
 if sys.argv[1] == "positioned_large":
     import resource
@@ -581,9 +595,9 @@ with cli._hold_compile_diagnostics(lambda info: False):
 """
     open_mode = "ab" if mode == "append" else "r+b"
     with log.open(open_mode) as stdout, log.open(open_mode) as stderr:
-        if cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
+        if identity_query == "kernel" and cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
             pytest.skip("the OS cannot verify independent open file descriptions")
-        subprocess.run([sys.executable, "-c", driver, mode], stdout=stdout, stderr=stderr,
+        subprocess.run([sys.executable, "-c", driver, mode, identity_query], stdout=stdout, stderr=stderr,
                        check=True, timeout=10)
         if mode == "append":
             assert log.read_bytes() == b"originalerroutend"
