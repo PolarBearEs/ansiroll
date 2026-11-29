@@ -830,42 +830,50 @@ class StrategyModule(StrategyBase):
                         if ex.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) or attempt == 4:
                             raise
                         time.sleep(0.05)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        return {"error": "controller source %r is not a regular file" % path}
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        data = fh.read()
+                finally:
+                    os.close(fd)
             else:
-                from ansiroll.loader import _open_linked_role_source, _role_source_roots, _visible_below
+                from ansiroll.loader import _checked_role_source, _open_linked_role_source
+                from ansiroll.loader import _role_source_path_allowed, _role_source_roots, _visible_below
 
                 loader = role_task._loader
-                subdir = "templates" if role_task.action.rsplit(".", 1)[-1] == "template" else "files"
+                action = role_task.action.rsplit(".", 1)[-1]
+                is_template = action == "template"
+                subdir = "templates" if is_template else "files"
                 fullpath = loader.path_dwim_relative_stack(role_task.get_search_path(), subdir, path)
-                realpath = os.path.realpath(fullpath)
-                absolute = os.path.abspath(fullpath)
-                if realpath != absolute or archive_decrypt is not None:
-                    roots = {os.path.abspath(root): os.path.realpath(root)
-                             for root in _role_source_roots(role_task, loader.get_basedir())}
+                traversed = os.path.realpath(fullpath)
+                if archive_decrypt is None:
+                    absolute = loader.path_dwim(fullpath)
+                    realpath = os.path.realpath(absolute)
+                else:
+                    absolute = os.path.abspath(fullpath)
+                    realpath = traversed
+                roots = {os.path.abspath(root): os.path.realpath(root)
+                         for root in _role_source_roots(role_task, loader.get_basedir())}
                 if archive_decrypt is not None and not any(
                         _visible_below(absolute, root) and _visible_below(realpath, real_root)
                         for root, real_root in roots.items()):
                     return {"error": "controller archive %r is outside its task's source directories" % path}
-                if realpath != absolute:
-                    # Declared roots may themselves be reached through links.
-                    ordinary = any(
-                        os.path.commonpath((absolute, root)) == root
-                        and os.path.join(real_root, os.path.relpath(absolute, root)) == realpath
-                        for root, real_root in roots.items()
-                    )
-                    if not ordinary and (not any(_visible_below(fullpath, root) for root in roots)
-                                         or not any(_visible_below(realpath, root) for root in roots.values())):
-                        return {"error": "controller role source %r is excluded" % path}
-                fd = _open_linked_role_source(realpath)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    return {"error": "controller source %r is not a regular file" % path}
-                with os.fdopen(fd, "rb", closefd=False) as fh:
+                if not all(_role_source_path_allowed(absolute, target, roots) for target in {traversed, realpath}):
+                    return {"error": "controller role source %r is excluded" % path}
+                normalized_info = os.stat(absolute) if archive_decrypt is None else None
+                raw_info = os.stat(traversed) if traversed != realpath else None
+                if raw_info is not None and action == "copy" and stat.S_ISDIR(raw_info.st_mode):
+                    return {"error": "controller role source %r is a directory" % path}
+                with _checked_role_source(realpath, opener=_open_linked_role_source) as (fh, st):
+                    if normalized_info is not None and not os.path.samestat(normalized_info, st):
+                        raise OSError("normalized source changed during lookup")
                     data = fh.read()
-            finally:
-                os.close(fd)
-            if archive_decrypt:
-                data, _ = _decrypt_controller_file(loader, fullpath, data)
+                if is_template and raw_info is not None and not os.path.samestat(raw_info, st):
+                    st = raw_info
+                if archive_decrypt:
+                    data, _ = _decrypt_controller_file(loader, fullpath, data)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {
