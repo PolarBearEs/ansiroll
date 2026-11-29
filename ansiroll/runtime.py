@@ -7072,7 +7072,11 @@ class Runtime:
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
-                        res.set_executor_field("break_when_result", str(ex))
+                        message = str(ex)
+                        res.set_executor_field("break_when_result", message)
+                        res.callback_diagnostics = dict(
+                            res.callback_diagnostics or {}, exception={"event": {"msg": message}},
+                        )
                         stop = True
                     else:
                         if _core_at_least(2, 21):

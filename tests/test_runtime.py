@@ -4913,6 +4913,35 @@ def test_controller_error_diagnostics_follow_task_conditions(monkeypatch, keywor
     assert "exception" in diagnostics
 
 
+def test_break_when_error_replaces_controller_exception_in_callbacks(monkeypatch):
+    from ansiroll.runtime import _ExecutorResult
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    diagnostics = {
+        "exception": {"event": {"msg": "original controller failure"}},
+        "warnings": [{"event": {"msg": "fixture warning"}}],
+        "deprecations": [{"event": {"msg": "fixture deprecation"}}],
+    }
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"failed": True, "exception": "original controller failure"}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
+                 loop=["one"], loop_break_when=["missing_condition"])
+    rt.run_play({"tasks": [task], "gather_facts": False})
+
+    item, aggregate = by_name(frames, "Synchronize")
+    assert item["status"] == aggregate["status"] == "failed"
+    error = item["callback_diagnostics"]["exception"]["event"]["msg"]
+    assert "missing_condition" in error
+    expected = dict(diagnostics, exception={"event": {"msg": error}})
+    assert item["callback_diagnostics"] == expected
+    assert aggregate["loop_diagnostics"]["0"]["summaries"] == expected
+    assert diagnostics["exception"]["event"]["msg"] == "original controller failure"
+
+
 def test_retry_conditions_see_current_facts_and_arguments_are_stable(monkeypatch):
     rt = Runtime({}, "", {})
     rendered = []
