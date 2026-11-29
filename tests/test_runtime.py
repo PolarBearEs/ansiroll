@@ -2169,6 +2169,39 @@ def test_eager_template_packer_rejects_cycles_through_lazy_wrappers():
         runtime_mod._pack_eager_template_value(value)
 
 
+def test_eager_delegated_template_captures_ordinary_member_errors(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+
+    class Mapping(dict):
+        def __getitem__(self, key):
+            if key == "broken":
+                raise ZeroDivisionError("fixture failure")
+            return super().__getitem__(key)
+
+    value = Mapping(keep="ready", broken=None, optional=runtime_mod._NATIVE_OMIT)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": value}, template_metadata=metadata)
+    assert sent["data"]["keep"] == "ready"
+    assert sent["data"]["broken"] is None
+    assert metadata["data"]["errors"] == [(("broken",), "ZeroDivisionError: fixture failure")]
+
+
+def test_eager_delegated_template_marks_literal_text_in_hostvars(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    literal = runtime_mod._UntrustedConditionValue("{{ fixture }}")
+    hostvars = {"local": {"omit": runtime_mod._NATIVE_OMIT, "literal": literal}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars, "literal": literal},
+                                      template_metadata=metadata, template_host="local")
+    encoded = {"__ansiroll_unsafe__": "{{ fixture }}"}
+    assert sent["literal"] == encoded
+    assert sent["hostvars"]["local"]["literal"] == encoded
+
+
 def test_explicit_native_omit_blocks_gather_default_before_setup_default(monkeypatch):
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {})
@@ -2199,6 +2232,24 @@ def test_delegation_resolves_selected_action_variables():
     sent = _delegate_vars(values, rt.templater, {"ansible_rsync_path"})
     assert sent["ansible_rsync_path"] == "/usr/bin/rsync"
     assert sent["unused"] == "{{ rsync_binary }}"
+
+
+@pytest.mark.parametrize("task_vars", [False, True], ids=["play", "task"])
+def test_delegated_template_sends_literal_collections_inline(task_vars):
+    from ansiroll.runtime import _delegate_vars
+
+    rt = Runtime({}, "", {})
+    data = {"labels": ["first", "second"], "metadata": {"size": 2, "empty": None}}
+    values = rt.template_vars({
+        "literal": data,
+        "templated": {"labels": ["{{ missing }}"]},
+        "typed_keys": {1: "numeric", "1": "string"},
+        "template_keys": {"{{ 'sample' }}": "literal"},
+    }, {}, dynamic=not task_vars, defer=task_vars)
+    deferred = {}
+    sent = _delegate_vars(values, rt.templater, {"omit"}, deferred, inline_literals=True)
+    assert sent["literal"] == data
+    assert deferred == dict.fromkeys(("templated", "typed_keys", "template_keys"), "task" if task_vars else "play")
 
 
 def test_delegated_play_fallback_renders_each_member_once():
