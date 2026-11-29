@@ -1309,20 +1309,20 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _omit_debug_args(args, legacy_token):
-    compare_legacy_text = legacy_token is not None and (
-        legacy_token is not _OMIT or legacy_token is _STANDALONE_LEGACY_OMIT
+def _is_debug_omit(value, legacy_token):
+    return (
+        isinstance(value, _Omit) or value is _KEYWORD_OMIT
+        or (legacy_token is not None and isinstance(value, str) and value == legacy_token
+            and (legacy_token is not _OMIT or legacy_token is _STANDALONE_LEGACY_OMIT))
     )
 
-    def omitted(value):
-        return (isinstance(value, _Omit) or value is _KEYWORD_OMIT
-                or compare_legacy_text and isinstance(value, str) and value == legacy_token)
 
+def _omit_debug_args(args, legacy_token):
     def clean(value):
         if isinstance(value, dict):
-            return {key: clean(member) for key, member in value.items() if not omitted(member)}
+            return {key: clean(member) for key, member in value.items() if not _is_debug_omit(member, legacy_token)}
         if legacy_token is None and isinstance(value, (list, tuple)):
-            members = [clean(member) for member in value if not omitted(member)]
+            members = [clean(member) for member in value if not _is_debug_omit(member, legacy_token)]
             return tuple(members) if isinstance(value, tuple) else members
         if isinstance(value, list):
             # Legacy Core visits mappings directly inside lists.
@@ -5043,6 +5043,7 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        debug_arguments = ctx.get(_DEBUG_ARGUMENTS_TEMPLATE) if file_newline is None else None
         native_keyword = keyword_template is True
         legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
@@ -5185,6 +5186,16 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if (expr is not None and text != stripped and isinstance(debug_arguments, str)
+                    and isinstance(result, str) and _is_debug_omit(result, debug_arguments)):
+                # The bare-expression path discards any surrounding text.
+                # Retain the padding left by Jinja's whitespace controls before
+                # debug compares the complete result with the legacy token.
+                tokens = list(env.lex(text))
+                prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                if prefix or suffix or text.endswith("\n"):
+                    result = _restore_legacy_native_newlines(prefix + str(result) + suffix, text)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
@@ -5198,8 +5209,7 @@ class _Templater:
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
                     result = result == "True"
-            debug_arguments = file_newline is None and ctx.get(_DEBUG_ARGUMENTS_TEMPLATE)
-            if (loop_control or debug_arguments) and isinstance(result, str) and not isinstance(result, _Omit):
+            if (loop_control or debug_arguments is True) and isinstance(result, str) and not isinstance(result, _Omit):
                 missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
                 if missing > 0:
                     result = type(result)(result + "\n" * missing)
@@ -8262,10 +8272,13 @@ class Runtime:
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
         args_ctx = ctx
-        if name == "debug" and not _legacy_templating():
-            # Use native keyword segments while retaining authored message newlines.
-            args_ctx = self._check_mode_template_context(ctx)
-            args_ctx[_DEBUG_ARGUMENTS_TEMPLATE] = True
+        if name == "debug":
+            if _legacy_templating():
+                args_ctx = {**ctx, _DEBUG_ARGUMENTS_TEMPLATE: self._legacy_omit_token}
+            else:
+                # Use native keyword segments while retaining authored message newlines.
+                args_ctx = self._check_mode_template_context(ctx)
+                args_ctx[_DEBUG_ARGUMENTS_TEMPLATE] = True
         args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.

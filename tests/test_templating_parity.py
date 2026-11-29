@@ -5561,6 +5561,47 @@ def test_debug_omits_rendered_arguments(tmp_path, monkeypatch, use_strategy, nat
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["text", "native"])
+def test_debug_legacy_omit_preserves_rendered_padding(tmp_path, monkeypatch, use_strategy, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    path = _write(tmp_path, r"""
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: '{{ omit }} '}
+      register: padded
+    - debug:
+        msg:
+          leading: ' {{ omit }}'
+          trailing: '{{ omit }} '
+          newline: "{{ omit }}\n"
+          trimmed_newline: "{{ omit -}}\n"
+          tab: "{{ omit }}\t"
+          trimmed: ' {{- omit -}} '
+          bare: '{{ omit }}'
+      register: saved
+    - assert:
+        that:
+          - padded.msg == (omit ~ ' ')
+          - saved.msg.leading == (' ' ~ omit)
+          - saved.msg.trailing == (omit ~ ' ')
+          - saved.msg.newline == (omit ~ '\n')
+          - saved.msg.trimmed_newline == (omit ~ '\n')
+          - saved.msg.tab == (omit ~ '\t')
+          - saved.msg.trimmed is undefined
+          - saved.msg.bare is undefined
+""")
+    _, expected = _ansible(path, tmp_path)
+    if use_strategy:
+        _, actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
+    else:
+        _, actual = _ansiroll(path, tmp_path)
+    assert actual == expected == ("3", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_strategy):
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
