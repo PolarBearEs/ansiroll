@@ -2794,6 +2794,34 @@ def test_delegated_template_looks_up_omit_keys_saved_by_a_loop(tmp_path):
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_strategy_dynamic_inventory_keeps_omit_keys_from_ordinary_task_expression(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - add_host:
+        name: added
+        ansible_connection: local
+        mapping: "{{ {omit: 'kept', '__omit_place_holder__ansiroll': 'literal'} }}"
+      register: saved
+    - assert:
+        that:
+          - saved.add_host.host_vars.mapping[omit] == 'kept'
+          - saved.add_host.host_vars.mapping['__omit_place_holder__ansiroll'] == 'literal'
+- hosts: added
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['__omit_place_holder__ansiroll'] == 'literal'
+""")
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _ansible(path, tmp_path, strategy=strategy, raw=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
 def test_delegated_template_does_not_replace_undefined_omit_override(tmp_path):
     path = _write(tmp_path, """
 - hosts: localhost

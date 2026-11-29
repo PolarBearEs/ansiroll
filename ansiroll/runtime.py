@@ -10836,6 +10836,31 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False,
     return result
 
 
+def _has_omit_mapping_key(value):
+    # Already resolved aliases keep their keys in raw storage. Do not
+    # evaluate unrelated lazy members just to decide how to serialize them.
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if id(member) in seen:
+            continue
+        seen.add(id(member))
+        if isinstance(member, dict):
+            if any(_is_native_omit_key(key) for key in dict.keys(member)):
+                return True
+            pending.extend(dict.values(member))
+        elif isinstance(member, list):
+            pending.extend(list.__iter__(member))
+        elif isinstance(member, tuple):
+            pending.extend(tuple.__iter__(member))
+        elif isinstance(member, (_RawSnapshotMapping, _RawSnapshotList)):
+            pending.append(member._owner)
+        elif isinstance(member, _SnapshotBinding):
+            pending.append(member._value if member._resolved else member.source)
+    return False
+
+
 def _contains_typed_mapping_keys(value):
     pending = [value]
     seen = set()
@@ -11419,6 +11444,9 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
+        if action == "add_host" and _has_omit_mapping_key(args):
+            frame["inventory_args"] = _pack_delegated_value(args, preserve_scalars=True)
+            frame["args"] = None
         if missing_archive:
             frame["var_metadata"] = var_metadata
             host_metadata = {}
@@ -11497,6 +11525,8 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
+        if action == "add_host" and reply.get("inventory_result") is not None:
+            return _restore_agent_rescue_value(reply["inventory_result"])
         result = reply.get("result", {})
         diagnostics = reply.get("callback_diagnostics")
         return _ExecutorResult(result, callback_diagnostics=diagnostics) if diagnostics else result
