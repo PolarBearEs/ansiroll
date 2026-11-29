@@ -1088,8 +1088,10 @@ def _mark_unsafe_key(key, **options):
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
                  preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False,
-                 preserve_native_text=False):
+                 preserve_native_text=False, *, fail_on_undefined=False):
     """Deep-copy `value`, marking template-looking strings as never-templated."""
+    if fail_on_undefined and _is_undef(value):
+        value._fail_with_undefined_error()
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
         return value
     if preserve_included_vars and isinstance(value, _IncludedVars):
@@ -1121,7 +1123,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
             out = {}
             _seen[id(value)] = (value, out)
             # Lazy views render on access; plain containers are read raw.
-            if reject_vault and isinstance(value, _LazyTplDict):
+            if (fail_on_undefined and isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping))
+                    or reject_vault and isinstance(value, _LazyTplDict)):
                 items = ((key, value[key]) for key in value)
             elif isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping)):
                 items = value.items()
@@ -1130,19 +1133,23 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
             for key, item in items:
                 marked_key = _mark_unsafe_key(
                     key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views,
-                    reject_vault=reject_vault, preserve_native_text=preserve_native_text)
+                    reject_vault=reject_vault, preserve_native_text=preserve_native_text,
+                    fail_on_undefined=fail_on_undefined)
                 out[marked_key] = _mark_unsafe(item, _seen, preserve_included_vars, condition_text, preserve_views,
-                                               preserve_lookup_hostvars, reject_vault, preserve_native_text)
+                                               preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                               fail_on_undefined=fail_on_undefined)
             return out
         if isinstance(value, (list, _LazyMappingEntries, _RawSnapshotList)):
             out = []
             _seen[id(value)] = (value, out)
             items = iter(value) if isinstance(value, (_LazyTplList, _LazyMappingEntries, _RawSnapshotList)) else list.__iter__(value)
             out.extend(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                    preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in items)
+                                    preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                    fail_on_undefined=fail_on_undefined) for v in items)
             return out
         return tuple(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                  preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in value)
+                                  preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                  fail_on_undefined=fail_on_undefined) for v in value)
     return value
 
 
@@ -2142,7 +2149,11 @@ def _setup_builtin_lookup(name):
 
 
 class _SetupLookupError(ValueError):
-    pass
+    """A setup lookup error that must abort even if its result is unused."""
+
+
+class _SetupFileLookupError(_SetupLookupError):
+    """A file read failure whose enclosing lookup may handle it."""
 
 
 class _SetupLookupUndefined(_SetupLookupError, jinja2.UndefinedError):
@@ -2165,12 +2176,16 @@ def _warn_setup_template(ctx, message, *, key=None):
     sys.stderr.write("[WARNING]: %s\n" % message)
 
 
+def _setup_lookup_error_mode(value):
+    return value if isinstance(value, str) and value in ("ignore", "warn") else "strict"
+
+
 def _recover_legacy_lookup_error(ctx, name, kwargs, error):
     if _LEGACY_SETUP_TEMPLATE not in ctx:
         return False
     if isinstance(error, (jinja2.UndefinedError, _SetupLookupError)):
         return False
-    mode = kwargs.get("errors")
+    mode = _setup_lookup_error_mode(kwargs.get("errors"))
     message = "lookup plugin %r failed: %s" % (name, error)
     if mode == "warn":
         _warn_setup_template(ctx, message)
@@ -2324,7 +2339,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
-            mode = kwargs.get("errors", "strict")
+            mode = _setup_lookup_error_mode(kwargs.get("errors"))
             for term in map(str, args):
                 if term in failures:
                     message = "lookup plugin %r failed for controller file %r: %s" % (
@@ -2332,6 +2347,8 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     if mode == "warn":
                         _warn_setup_template(ctx, message, key=(term, failures[term]))
                     elif mode != "ignore":
+                        if _legacy_templating():
+                            raise _SetupFileLookupError(message)
                         raise _SetupLookupError(message)
                     return None
                 if term not in files:
@@ -2993,7 +3010,9 @@ class _PlayVarScope(dict):
         self.task_containers = {}
         self.active_task_bindings = []
         self.resolved_snapshot = {}
-        if ctx.get(_DEFER_LOOKUP_NAMES) or any(isinstance(value, _DelegatedTemplateValue) for value in ctx.values()):
+        if _LEGACY_SETUP_TEMPLATE in ctx:
+            view = _PlayVarView
+        elif ctx.get(_DEFER_LOOKUP_NAMES) or any(isinstance(value, _DelegatedTemplateValue) for value in ctx.values()):
             view = _DeferredPlayVarView
         else:
             view = _ModernPlayVarView if _core_at_least(2, 19) else _PlayVarView
@@ -3074,9 +3093,10 @@ class _PlayVarView(dict):
 
     _preserve_legacy_sources = True
 
-    def __init__(self, snapshot, scope, loop_snapshot=False):
+    def __init__(self, snapshot, scope, loop_snapshot=False, *, resolve_setup_vars=False):
         super().__init__(snapshot)
         self.scope = scope
+        self._resolve_setup_vars = resolve_setup_vars
         self._loop_snapshot = loop_snapshot or isinstance(snapshot, _LoopVarsSnapshot)
         self._templates = {}
         if self._preserve_legacy_sources and not _core_at_least(2, 19):
@@ -3092,7 +3112,7 @@ class _PlayVarView(dict):
         return self._read_variable(key, dict.__getitem__(self, key))
 
     def _read_variable(self, key, value):
-        if key == "vars":
+        if key == "vars" or (_LEGACY_SETUP_TEMPLATE in self.scope and not self._resolve_setup_vars):
             return value
         source = self._templates.get(key, value)
         if isinstance(source, _PlayVarTemplate) and _legacy_templating():
@@ -4836,25 +4856,57 @@ class _Templater:
             return result
         return wrapped
 
-    def _lookup_ctx(self, name, terms):
+    def _lookup_ctx(self, name, terms, kwargs):
         """The vars lookup templates trusted values like a variable reference."""
         ctx = self._current_ctx
+        qualified_name = str(name)
+        legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
         override = self._setup_lookup_override(name)
         if override is not None:
             if override not in self._lookup_sources and override not in self._lookup_loaded:
                 raise _SetupLookupError("setup requires a bundled controller lookup %r" % name)
             raise _UnsupportedLookup(name)
-        if (_LEGACY_SETUP_TEMPLATE in ctx and name in self._lookup_sources
-                and not _legacy_setup_supports_lookup(name)):
-            raise _UnsupportedLookup(name)
-        if str(name).rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
+        if legacy_setup and not _legacy_setup_supports_lookup(qualified_name):
+            if qualified_name in self._lookup_sources:
+                raise _UnsupportedLookup(qualified_name)
+            return ctx
+        if qualified_name.rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
             return ctx
         view = dict(ctx)
         for term in terms:
             key = str(term)
-            if key in ctx and not key.startswith("__ansiroll"):
+            if key not in ctx:
+                if legacy_setup and "default" not in kwargs:
+                    break
+                continue
+            if key.startswith("__ansiroll"):
+                continue
+            try:
                 value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
-                view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
+                if legacy_setup:
+                    if key == "vars" and isinstance(value, _PlayVarView):
+                        # Direct magic vars reads expose source text. The vars
+                        # lookup resolves its selected variable before returning it.
+                        value = _PlayVarView(dict.copy(value), value.scope, value._loop_snapshot,
+                                             resolve_setup_vars=True)
+                    value = _mark_unsafe(value, fail_on_undefined=True)
+            except _SetupFileLookupError as error:
+                mode = _setup_lookup_error_mode(kwargs.get("errors"))
+                if not legacy_setup or mode == "strict":
+                    raise
+                if mode == "warn":
+                    _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
+                return None
+            except _CapturedTemplateError:
+                raise
+            except jinja2.UndefinedError:
+                if not legacy_setup:
+                    raise
+                view.pop(key, None)
+                if "default" not in kwargs:
+                    break
+                continue
+            view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
         return view
 
     def _setup_lookup_override(self, name):
@@ -4883,8 +4935,11 @@ class _Templater:
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
+            ctx = self._lookup_ctx(name, a, k)
+            if ctx is None:
+                return [] if k.get("wantlist", False) else None
             # Lookup output is data and is never templated again.
-            return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
+            return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=ctx, **k), k)
         except _FileLookupOptionError as error:
             return self._file_lookup_option_failure(name, error, k.get("errors"), k.get("wantlist", False))
         except _UnsupportedLookup:
@@ -4904,7 +4959,10 @@ class _Templater:
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
-            return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
+            ctx = self._lookup_ctx(name, a, k)
+            if ctx is None:
+                return []
+            return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=ctx, **k), k)
         except _FileLookupOptionError as error:
             return self._file_lookup_option_failure(name, error, k.get("errors"), True)
         except _UnsupportedLookup:
@@ -5098,7 +5156,7 @@ class _Templater:
         hostvars = ctx.get("hostvars")
         task_host = (dict.get(hostvars, self._runtime.host)
                      if self._runtime is not None and isinstance(hostvars, dict) else None)
-        if (isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
+        if (_LEGACY_SETUP_TEMPLATE in ctx or isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
                 or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
                 or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
                        for value in ctx.values())):
