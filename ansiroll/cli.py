@@ -519,9 +519,12 @@ def _python_stream_fd(stream):
         return None  # In-memory streams and closed streams have no descriptor.
 
 
-def _check_file_diagnostics(destinations):
+def _check_file_diagnostics(destinations, *, stderr_only=False):
     # Check both paths against stderr before reporting a stdout conflict.
-    for stream, inherited, python_stream in (("stderr", 2, sys.stderr), ("stdout", 1, sys.stdout)):
+    streams = [("stderr", 2, sys.stderr)]
+    if not stderr_only:
+        streams.append(("stdout", 1, sys.stdout))
+    for stream, inherited, python_stream in streams:
         descriptors = {inherited, _python_stream_fd(python_stream)} - {None}
 
         for name, path, info, destination_fd in destinations:
@@ -544,17 +547,33 @@ def _check_file_diagnostics(destinations):
                     raise _FileDiagnosticConflict(stream, "%s points to %s: %s" % (name, stream, path))
 
 
+def _file_diagnostic_stats(paths, *, strict=False):
+    destinations = []
+    for name, path in paths:
+        try:
+            info = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            # Missing and invalid paths cannot identify an open destination.
+            info = None
+        except OSError:
+            if strict:
+                raise
+            info = None
+        destinations.append((name, path, info, None))
+    return destinations
+
+
 def _guard_file_compile(compile_command):
     @wraps(compile_command)
     def compile_with_separate_diagnostics(args, stdout=None):
         if stdout is not None:
             return compile_command(args, stdout)
 
+        paths = [("output path", args.output)]
+        if args.manifest:
+            paths.append(("manifest path", args.manifest))
         try:
-            destinations = [("output path", args.output, _try_stat(args.output), None)]
-            if args.manifest:
-                destinations.append(("manifest path", args.manifest, _try_stat(args.manifest), None))
-            _check_file_diagnostics(destinations)
+            _check_file_diagnostics(_file_diagnostic_stats(paths))
             return compile_command(args, stdout)
         except _FileDiagnosticConflict as ex:
             # An error on the conflicting stderr would also reach the artifact.
@@ -562,9 +581,11 @@ def _guard_file_compile(compile_command):
                 try:
                     fd = _python_stream_fd(sys.stderr)
                     if fd is None or not _fd_is_read_only(fd):
+                        # Descriptor validation can fail after either path changes.
+                        _check_file_diagnostics(_file_diagnostic_stats(paths, strict=True), stderr_only=True)
                         sys.stderr.write("ansiroll: %s\n" % ex)
-                except (OSError, ValueError):
-                    pass  # A closed or unwritable stderr cannot report the conflict.
+                except (_FileDiagnosticConflict, OSError, ValueError):
+                    pass  # Report only when stderr is available and known to be separate.
             return 2
 
     return compile_with_separate_diagnostics

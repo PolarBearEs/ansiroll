@@ -88,6 +88,48 @@ def test_file_compile_preserves_separate_redirected_diagnostics(tmp_path):
     assert f"ansiroll: compiled {playbook} -> {output}" in log.read_text()
 
 
+@pytest.mark.parametrize("manifest_identity", ["separate", "stderr", "unknown"])
+def test_file_compile_rechecks_manifest_before_reporting_late_conflict(
+    monkeypatch, cli_os, tmp_path, manifest_identity,
+):
+    args = Namespace(output=tmp_path / "compiled.py", manifest=tmp_path / "manifest.json")
+    with (tmp_path / "compile.log").open("w+") as log:
+        log_info = os.fstat(log.fileno())
+        monkeypatch.setattr(sys, "stderr", log)
+
+        def current_stat(path):
+            if path == args.manifest:
+                if manifest_identity == "stderr":
+                    return log_info
+                if manifest_identity == "unknown":
+                    raise PermissionError(errno.EACCES, "cannot inspect destination")
+            return os.stat(path)
+
+        @cli._guard_file_compile
+        def compile_command(args, stdout):
+            monkeypatch.setattr(cli_os, "stat", current_stat)
+            raise cli._FileDiagnosticConflict("stdout", "output path points to stdout")
+
+        assert compile_command(args) == 2
+        log.seek(0)
+        assert log.read() == ("ansiroll: output path points to stdout\n" if manifest_identity == "separate" else "")
+
+
+@pytest.mark.parametrize("destination", ["output", "manifest"])
+def test_file_compile_reports_invalid_destination(monkeypatch, tmp_path, capsys, destination):
+    output = str(tmp_path / "compiled.py")
+    manifest = str(tmp_path / "manifest.json")
+    if destination == "output":
+        output += "\x00"
+    else:
+        manifest += "\x00"
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: (
+        "pass\n", {"modules": [], "fallback_tasks": []},
+    ))
+    assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", output, "-m", manifest]) == 2
+    assert capsys.readouterr().err.startswith("ansiroll: ")
+
+
 def test_file_compile_rejects_stdout_alias_without_writable_stderr(tmp_path):
     output = tmp_path / "compiled.py"
     output.write_bytes(b"previous artifact\n")
