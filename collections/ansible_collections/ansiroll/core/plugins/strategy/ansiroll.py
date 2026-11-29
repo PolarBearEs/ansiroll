@@ -1350,7 +1350,7 @@ class StrategyModule(StrategyBase):
             if names or metadata:
                 from ansiroll.runtime import (
                     _DEFER_LOOKUP_NAMES,
-                    _OMIT,
+                    _NATIVE_OMIT,
                     _AnsirollUndefined,
                     _captured,
                     _DelegatedTemplateValue,
@@ -1391,7 +1391,7 @@ class StrategyModule(StrategyBase):
                     if "error" in resolved:
                         return _captured(resolved["error"])
                     if [] in resolved.get("omit_paths", ()):
-                        return _OMIT
+                        return _NATIVE_OMIT
                     if "undefined_hint" in resolved:
                         return runtime_marker(resolved["undefined_hint"], missing=True)
                     value = self._restore_play_fallback(

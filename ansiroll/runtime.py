@@ -104,9 +104,18 @@ def _vars_snapshot(ctx):
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
                 _LOOP_CONTROL_TEMPLATE}
+    if ctx.get("omit") is _NATIVE_OMIT:
+        excluded.add("omit")  # Core's modern marker is a Jinja global, not a variable.
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
+    return snapshot
+
+
+def _hostvars_snapshot(ctx):
+    snapshot = dict(ctx)
+    if snapshot.get("omit") is _NATIVE_OMIT:
+        del snapshot["omit"]
     return snapshot
 
 
@@ -185,6 +194,38 @@ class _Omit(str):
 
 
 _OMIT = _Omit("__omit_place_holder__ansiroll")
+
+
+class _NativeOmit:
+    """The modern omit marker is a distinct, non-string mapping key."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "<<Omit>>"
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+_NATIVE_OMIT = _NativeOmit()
+_KEYWORD_OMIT = _NATIVE_OMIT
+
+
+def _is_omit_marker(value):
+    return value is _NATIVE_OMIT or isinstance(value, _Omit)
+
+
+def _is_native_omit_key(value):
+    # Older loop results can still carry the internal string marker.
+    return value is _NATIVE_OMIT or (isinstance(value, _Omit) and _core_at_least(2, 19))
+
+
+def _default_omit():
+    return _NATIVE_OMIT if _core_at_least(2, 19) else _OMIT
 
 
 class _FactKeyTemplate(str):
@@ -987,7 +1028,9 @@ def _vars_file_glob_covers(pattern, name):
 
 
 def _mark_unsafe_key(key, **options):
-    return key if isinstance(key, _FactKeyTemplate) else _mark_unsafe(key, **options)
+    if isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key):
+        return key
+    return _mark_unsafe(key, **options)
 
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
@@ -1002,6 +1045,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         return value
     if reject_vault and isinstance(value, dict) and dict.keys(value) == {"__ansiroll_vault__"}:
         raise ValueError("The variable contains an undecryptable variable")
+    if value is _NATIVE_OMIT:
+        return value
     if isinstance(value, _LegacyNativeText):
         return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
     if isinstance(value, _AuthoredNativeFactText):
@@ -1089,7 +1134,7 @@ def _decode_frozen_value(value):
 def _trust_set_fact_value(value):
     if isinstance(value, _LegacyNativeUnsafeText):
         return _legacy_native_text(value, unsafe=True)
-    if isinstance(value, (_FactKeyTemplate, _LegacyNativeText, _AuthoredNativeFactText) + _NO_TEMPLATE):
+    if isinstance(value, (_FactKeyTemplate, _NativeOmit, _LegacyNativeText, _AuthoredNativeFactText) + _NO_TEMPLATE):
         return value
     if isinstance(value, str):
         return _TrustedAsTemplateValue(value)
@@ -1291,9 +1336,13 @@ def _normalized_facts(facts, preserve_local=False):
             for key, value in facts.items()}
 
 
+def _is_omit_arg(value):
+    return _is_omit_marker(value) or value == _OMIT
+
+
 def _strip_omit(args):
     if isinstance(args, dict):
-        return {k: v for k, v in args.items() if v != _OMIT and v is not _KEYWORD_OMIT}
+        return {k: v for k, v in args.items() if not _is_omit_arg(v)}
     return args
 
 
@@ -1301,9 +1350,9 @@ def _setup_omit(args):
     if not _core_at_least(2, 19):
         return _fail_on_undef(_strip_omit(args))
     if isinstance(args, dict):
-        return {key: _setup_omit(value) for key, value in args.items() if value != _OMIT and value is not _KEYWORD_OMIT}
+        return {key: _setup_omit(value) for key, value in args.items() if not _is_omit_arg(value)}
     if isinstance(args, (list, tuple)):
-        return [_setup_omit(value) for value in args if value != _OMIT and value is not _KEYWORD_OMIT]
+        return [_setup_omit(value) for value in args if not _is_omit_arg(value)]
     return _fail_on_undef(args)
 
 
@@ -2256,7 +2305,7 @@ def _read_lazy_member(container, value):
             ctx.active_task_bindings.pop()
     if binding is not None and isinstance(resolved, (_LazyTplDict, _LazyTplList)):
         resolved._task_binding = binding
-    if isinstance(resolved, _Omit):
+    if _is_omit_marker(resolved):
         templater = getattr(container._rt, "templater", None)
         if templater is not None:
             return _keyword_omit_value(resolved, templater._current_ctx)
@@ -3581,6 +3630,8 @@ def _jinja_dict(*args, **kwargs):
 
 def _type_name(value):
     """type_debug: internal wrappers report the builtin type they stand for."""
+    if value is _NATIVE_OMIT:
+        return "_OmitType"
     for internal, name in ((_LazyTplDict, "dict"), (_PlayVarView, "dict"), (_RawSnapshotMapping, "dict"),
                            (_LazyTplList, "list"), (_LazyMappingEntries, "list"), (_RawSnapshotList, "list"),
                            (_LazyTplTuple, "tuple"),
@@ -3676,23 +3727,8 @@ def _restore_legacy_native_newlines(value, source):
     return value
 
 
-class _KeywordOmit:
-    def __repr__(self):
-        return "<<Omit>>"
-
-    def __eq__(self, other):
-        # Ordinary expressions still use the internal string subclass.
-        return other is self or other is _OMIT
-
-    def __hash__(self):
-        return hash(_OMIT)
-
-
-_KEYWORD_OMIT = _KeywordOmit()
-
-
 def _keyword_omit_value(value, ctx):
-    return _KEYWORD_OMIT if isinstance(value, _Omit) and ctx.get(_CHECK_MODE_TEMPLATE) is True else value
+    return _KEYWORD_OMIT if _is_omit_marker(value) and ctx.get(_CHECK_MODE_TEMPLATE) is True else value
 
 
 def _string_filter(value):
@@ -3705,7 +3741,7 @@ def _string_filter(value):
 
 def _concat_keyword_segments(nodes):
     preserve_none = not _core_at_least(2, 19, 1)
-    parts = [_KEYWORD_OMIT if isinstance(part, _Omit) else part
+    parts = [_KEYWORD_OMIT if _is_omit_marker(part) else part
              for part in nodes if preserve_none or part is not None]
     if len(parts) < 2:
         return parts[0] if parts else None
@@ -3725,10 +3761,10 @@ def _native_output_value(value, plain_strings=False, seen=None):
     if isinstance(value, (dict, _RawSnapshotMapping)):
         result = {}
         for key, member in value.items():
-            if isinstance(member, _Omit) or member is _KEYWORD_OMIT:
+            if _is_omit_marker(member):
                 continue
             # Native rendering keeps omit keys distinct from ordinary strings.
-            if isinstance(key, _Omit):
+            if _is_omit_marker(key):
                 key = _KEYWORD_OMIT
             elif plain_strings and isinstance(key, str):
                 key = str(key)
@@ -3737,7 +3773,7 @@ def _native_output_value(value, plain_strings=False, seen=None):
             result[key] = _native_output_value(member, plain_strings, seen)
     elif isinstance(value, (list, tuple, _RawSnapshotList)):
         result = [_native_output_value(member, plain_strings, seen) for member in value
-                  if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT]
+                  if not _is_omit_marker(member)]
     else:
         return str(value) if plain_strings and isinstance(value, str) else _fail_on_undef(value)
     # Lazy containers can create temporary wrappers while materializing members.
@@ -4308,15 +4344,15 @@ def _finalize_file_value(value, *, preserve_omit=False):
     if isinstance(value, dict):
         out = {}
         for key, member in value.items():
-            if preserve_omit or not isinstance(member, _Omit):
-                key = _KEYWORD_OMIT if preserve_omit and isinstance(key, _Omit) else _fail_on_undef(key)
+            if preserve_omit or not _is_omit_marker(member):
+                key = _KEYWORD_OMIT if preserve_omit and _is_omit_marker(key) else _fail_on_undef(key)
                 out[key] = _finalize_file_value(member, preserve_omit=preserve_omit)
         return out
     if isinstance(value, (list, tuple)):
         members = [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
-                   if preserve_omit or not isinstance(member, _Omit)]
+                   if preserve_omit or not _is_omit_marker(member)]
         return tuple(members) if preserve_omit and isinstance(value, tuple) else members
-    if preserve_omit and isinstance(value, _Omit):
+    if preserve_omit and _is_omit_marker(value):
         return _KEYWORD_OMIT
     return _fail_on_undef(value)
 
@@ -5531,9 +5567,9 @@ class Runtime:
             if o:
                 d.update(o)
         self._pin_magic_vars(d)
-        d.setdefault("omit", _OMIT)
+        d.setdefault("omit", _default_omit())
         if "hostvars" not in d:
-            d["hostvars"] = {self.host: dict(d)}
+            d["hostvars"] = {self.host: _hostvars_snapshot(d)}
         if standalone_startup and self._standalone_delegated_facts:
             d["hostvars"] = self._standalone_delegated_hostvars(d, dynamic=False)
         if "vars" not in d:
@@ -5595,6 +5631,8 @@ class Runtime:
         base = dict(ctx)
         base.update(d)
         base.update(higher_vars or {})
+        if _core_at_least(2, 19):
+            base.setdefault("omit", _NATIVE_OMIT)
         self._pin_magic_vars(base)
         out = {}
         legacy = _legacy_non_native(base)
@@ -6482,7 +6520,7 @@ class Runtime:
                 for key, value in authored_flags.items()
             }
             for key, value in flags.items():
-                if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
+                if _is_omit_marker(value):
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
                     inherited = self._bound_apply_flag(inherited, ctx)
                     if key == "become":
@@ -6833,7 +6871,7 @@ class Runtime:
         ctx.update(role_vars)
         ctx.update(overlay)
         if task.get("special") in ("template", "set_fact") and _core_at_least(2, 19):
-            ctx.setdefault("omit", _KEYWORD_OMIT)
+            ctx.setdefault("omit", _default_omit())
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -6883,7 +6921,7 @@ class Runtime:
                     for key in inputs & mapping.keys()} for mapping in layers]
             merged = _f_combine(*raw, recursive=True)
             ctx.update(self.template_vars(merged, ctx, dynamic=True))
-        ctx.setdefault("omit", _OMIT)
+        ctx.setdefault("omit", _default_omit())
         if task.get("search_dirs"):
             ctx["__ansiroll_search_dirs"] = task["search_dirs"]
         if task.get("search_path"):
@@ -6896,7 +6934,8 @@ class Runtime:
         inventory_order = tuple(current)
         host_task_bindings = {}
         for key, value in ctx.items():
-            if key in ("hostvars", "vars", _INCLUDE_APPLY_FLAGS):
+            if (key in ("hostvars", "vars", _INCLUDE_APPLY_FLAGS)
+                    or key == "omit" and value is _NATIVE_OMIT):
                 continue
             if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)) or (
                     isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
@@ -7090,7 +7129,7 @@ class Runtime:
             return None, bool(ignore)
         try:
             value = _fail_on_undef(self.template(ignore, ctx))
-            if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
+            if _is_omit_marker(value):
                 value = task.get("ignore_errors_on_omit", False)
                 if not _core_at_least(2, 19):
                     # These executors restore context and skip boolean validation.
@@ -7143,9 +7182,7 @@ class Runtime:
 
     def _loop_control_bool(self, task, key, default, ctx):
         value = _fail_on_undef(self.template(task.get(key, default), ctx or {}))
-        if value is None or isinstance(value, _Omit) or value is _KEYWORD_OMIT:
-            return default
-        return _boolean(value, strict=True)
+        return default if value is None or _is_omit_marker(value) else _boolean(value, strict=True)
 
     def _loop_metadata_flags(self, task, ctx):
         return (self._loop_control_bool(task, "loop_extended", False, ctx),
@@ -7160,7 +7197,7 @@ class Runtime:
             raise
         if name is None or not _core_at_least(2, 14):
             return name
-        if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
+        if (_is_omit_marker(name)
                 or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
             return None
         if not _core_at_least(2, 15):
@@ -7259,7 +7296,7 @@ class Runtime:
                         loop_label = _fail_on_undef(self.template(
                             label_source, label_ctx, strict=modern_labels, comment_only=True
                         ))
-                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
+                        if modern_labels and _is_omit_marker(loop_label):
                             raise ValueError("A template was resolved to an Omit scalar.")
                         if _core_at_least(2, 19):
                             loop_label = _setup_omit(loop_label)
@@ -7558,11 +7595,11 @@ class Runtime:
         if task.get("delegate_to") and task["action"].rsplit(".", 1)[-1] == "set_fact":
             try:
                 flag = _fail_on_undef(self.template(task.get("delegate_facts", False), ctx))
-                delegate_facts = flag != _OMIT and _boolean(flag, strict=True)
+                delegate_facts = not _is_omit_arg(flag) and _boolean(flag, strict=True)
                 target = None
                 if delegate_facts or not self.delegate_on_target:
                     target = _fail_on_undef(self.template(task["delegate_to"], ctx))
-                    if target == _OMIT:
+                    if _is_omit_arg(target):
                         target = None
                     elif not isinstance(target, str) or not target:
                         raise ValueError("delegate_to must resolve to a nonempty host name")
@@ -7685,8 +7722,7 @@ class Runtime:
                     source = self.templater.render_string(raw_args.pop(layer), ctx)
                     if not isinstance(source, dict):
                         _fail_on_undef(source)
-                        if (source == _OMIT or source is _KEYWORD_OMIT
-                                or layer == "_variable_params" and _legacy_templating()):
+                        if _is_omit_arg(source) or layer == "_variable_params" and _legacy_templating():
                             continue
                         raise ValueError("file source arguments must resolve to a dictionary")
                     sources.append(source)
@@ -7713,7 +7749,7 @@ class Runtime:
         value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, keyword=key)
         legacy_omit = ((check_mode or become) and _legacy_templating() and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
-        omitted = isinstance(value, _Omit) or value is _KEYWORD_OMIT or legacy_omit
+        omitted = _is_omit_marker(value) or legacy_omit
         if omitted:
             fallback = applied.fallback if applied_omit else self._bound_apply_flag(
                 task.get(key + "_on_omit", default), ctx)
@@ -7793,7 +7829,7 @@ class Runtime:
             if config.get("DEFAULT_JINJA2_NATIVE") is True:
                 mode = _LEGACY_NATIVE_KEYWORD
         ctx = {**ctx, _CHECK_MODE_TEMPLATE: mode}
-        if native_keyword and ctx.get("omit") is _OMIT:
+        if native_keyword and _is_omit_marker(ctx.get("omit")):
             ctx["omit"] = _KEYWORD_OMIT
         return ctx
 
@@ -8287,7 +8323,7 @@ class Runtime:
         for entry in entries:
             if isinstance(entry, str):
                 entry = self.template(entry, ctx)
-            if _is_undef(entry) or entry is None or entry == _OMIT or entry is _KEYWORD_OMIT:
+            if _is_undef(entry) or entry is None or _is_omit_arg(entry):
                 continue
             if not isinstance(entry, dict):
                 raise RuntimeError(
@@ -8300,7 +8336,7 @@ class Runtime:
                     # gathering: Ansible skips that entry.
                     continue
                 # Test Undefined first: comparing it to the omit sentinel can raise.
-                if _is_undef(v) or v == _OMIT or v is _KEYWORD_OMIT:
+                if _is_undef(v) or _is_omit_arg(v):
                     continue
                 env[str(k)] = _as_text(v)
         return env or None
@@ -8405,7 +8441,7 @@ class Runtime:
         if name == "assert" and "_variable_params" in args:
             # Legacy Core parses a templated argument mapping into this field.
             params = args["_variable_params"]
-            if params == _OMIT or params == ctx.get("omit", _OMIT):
+            if _is_omit_arg(params) or params == ctx.get("omit", _OMIT):
                 params = {}
             if not isinstance(params, dict):
                 _fail_on_undef(params)
@@ -8485,7 +8521,7 @@ class Runtime:
             value = args[key]
             if isinstance(key, _FactKeyTemplate):
                 key = _fail_on_undef(self.template(str(key), ctx))
-                if modern and isinstance(key, _Omit):
+                if modern and _is_omit_marker(key):
                     return {"failed": True, "changed": False,
                             "msg": "Invalid variable name: fact key resolved to omit"}
             if not isinstance(key, str):
@@ -8510,7 +8546,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
+            return _is_omit_marker(value) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):
@@ -8976,7 +9012,7 @@ class Runtime:
                 tctx[_TEMPLATE_FILE_TEXT] = True
                 modern = _core_at_least(2, 19)
                 if modern:
-                    if isinstance(tctx.get("omit"), _Omit):
+                    if _is_omit_marker(tctx.get("omit")):
                         # The native marker must be distinct from plain string keys.
                         tctx["omit"] = _KEYWORD_OMIT
                 elif isinstance(tctx.get("omit"), str) and tctx["omit"] == _OMIT:
@@ -9010,7 +9046,7 @@ class Runtime:
                     raw, options, header = _template_file_options(raw, args, self.on_warning)
                     rendered = self.templater.render_string(
                         raw, tctx, file_newline=newline_sequence, file_options=options, file_header=header)
-                    if modern and (isinstance(rendered, _Omit) or rendered is _KEYWORD_OMIT):
+                    if modern and _is_omit_marker(rendered):
                         return {"failed": True, "changed": False,
                                 "msg": "Task failed: A template was resolved to an Omit scalar."}
                     rendered = _native_file_text(rendered) if modern else _as_text(rendered)
@@ -9441,7 +9477,7 @@ class Runtime:
         names = []
         for value in values:
             names.extend(value if isinstance(value, list) else [value])
-        return [name for name in names if name is not None and name is not _KEYWORD_OMIT and name != _OMIT]
+        return [name for name in names if name is not None and not _is_omit_arg(name)]
 
     def _queue_notify(self, names):
         for name in names:
@@ -9485,7 +9521,7 @@ class Runtime:
             ctx.update(scoped)
         ctx.update(handler.get("vars") or {})
         ctx.update(higher)
-        ctx.setdefault("omit", _OMIT)
+        ctx.setdefault("omit", _default_omit())
         ctx.setdefault("hostvars", {self.host: ctx})
         ctx.setdefault("vars", ctx)
         if not params:
@@ -9511,7 +9547,7 @@ class Runtime:
                 ctx = dict(handler.get("handler_name_vars") or {})
                 ctx.update(scope.get(_INCLUDE_PARAMS_KEY) or {})
                 ctx.update(self.extra_vars)
-                ctx.setdefault("omit", _OMIT)
+                ctx.setdefault("omit", _default_omit())
                 for key in ("__ansiroll_controller_env", "__ansiroll_controller_config"):
                     ctx[key] = self.vars.get(key) or {}
                 hostvars, current = self._hostvars_for_scope(self.vars.get("hostvars"), ctx,
@@ -9638,7 +9674,7 @@ class Runtime:
         if inputs is None or _vars_file_reads_blocked(blocked, paths):
             raise ValueError(error)
         value = _fail_on_undef(self.template(template["source"], scope, strict=True))
-        if value == _OMIT:
+        if _is_omit_arg(value):
             return template["omit_default"]
         if value is None:
             if not _legacy_non_native(scope):
@@ -9764,7 +9800,7 @@ class Runtime:
                     setup_args["gather_timeout"] = gather_timeout
                 if gather_defaults or setup_defaults:
                     defaults_ctx, defaults_blocks = (option_contexts or {}).get("fact_path", (ctx, ()))
-                    gather_args = {**setup_args, **{key: value for key, value in resolved_options.items() if value == _OMIT}}
+                    gather_args = {**setup_args, **{key: value for key, value in resolved_options.items() if _is_omit_arg(value)}}
                     setup_args.update(self._render_setup_defaults(gather_defaults, gather_args, defaults_ctx, defaults_blocks))
                     setup_args.pop("parallel", None)
                 setup_args = {key: value for key, value in setup_args.items() if value is not None}
@@ -10321,8 +10357,8 @@ def _standalone_inventory_alias(templater, alias, host, scope, extra_vars, play)
            }}
     if play.get("playbook_dir"):
         ctx["playbook_dir"] = play["playbook_dir"]
-    ctx.setdefault("omit", _OMIT)
-    ctx.setdefault("hostvars", {host: dict(ctx)})
+    ctx.setdefault("omit", _default_omit())
+    ctx.setdefault("hostvars", {host: _hostvars_snapshot(ctx)})
     ctx.setdefault("vars", _vars_snapshot(ctx))
     rendered = templater.render_string(alias, ctx)
     return rendered if isinstance(rendered, str) and rendered else host
@@ -10674,7 +10710,7 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
         native_text_type = scalars[2] if scalars is not None else None
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) and not _is_native_omit_key(key)
                and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
             wire_keys = keys
         else:
@@ -10743,7 +10779,7 @@ class _LegacyDatetimeKey:
 def _encode_delegated_key(key):
     from datetime import date, datetime
 
-    if key is _KEYWORD_OMIT:
+    if _is_native_omit_key(key):
         return {"omit": True}
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
         return {"datetime": key.isoformat()}
@@ -10760,16 +10796,16 @@ def _encode_delegated_key(key):
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
-_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis), _KeywordOmit)
+_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis), _NativeOmit)
 
 
 def _wire_mapping_key(key, native_text_type, *, encode=False):
     if isinstance(key, tuple):
         return [_wire_mapping_key(part, native_text_type, encode=encode) for part in key]
+    if _is_native_omit_key(key):
+        return {"omit": True}
     if isinstance(key, _FactKeyTemplate):
         return {"fact_template": str(key)}
-    if key is _KEYWORD_OMIT:
-        return _encode_delegated_key(key)
     if native_text_type is not None and isinstance(key, native_text_type):
         unsafe = isinstance(key, _LegacyNativeUnsafeText) or getattr(key, "__UNSAFE__", False)
         return {"native_text": [str.__str__(key), unsafe]}
@@ -10781,7 +10817,8 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False, preserve_unsafe=False,
                           native_text_type=None, on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
-    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ((_KeywordOmit,) if preserve_omit else ())
+    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else (
+        (_NativeOmit,) if preserve_omit else ())
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if scalar_types or native_text_type else None
@@ -10807,7 +10844,8 @@ def _contains_typed_mapping_keys(value):
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
-                if any(not isinstance(key, str) or isinstance(key, _FactKeyTemplate) for key in member):
+                if any(not isinstance(key, str) or isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key)
+                       for key in member):
                     return True
                 pending.extend(member.values())
             else:
@@ -10896,10 +10934,10 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
     if isinstance(key, list):
         return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
     if isinstance(key, dict):
-        if "omit" in key:
-            return _KEYWORD_OMIT
         if "fact_template" in key:
             return fact_template(key["fact_template"])
+        if "omit" in key:
+            return _NATIVE_OMIT
         if "bytes" in key:
             return base64.b64decode(key["bytes"], validate=True)
         if "date" in key:
@@ -11137,6 +11175,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
+    omit_types = (_NativeOmit, _Omit) if template_metadata is not None and _core_at_least(2, 19) else (_NativeOmit,)
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -11186,7 +11225,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or _contains_wire_types(value, (_KeywordOmit,))
+                    unavailable_vault or _contains_wire_types(value, omit_types)
                     or (template_native_text and (_contains_typed_mapping_keys(value)
                                                   or _contains_wire_types(
                                                       value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
@@ -11345,8 +11384,8 @@ def agent_main():
         modern_template = action == "template" and _core_at_least(2, 19)
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
-            if modern_template and isinstance(ctx.get("omit"), _Omit):
-                ctx["omit"] = _KEYWORD_OMIT
+            if modern_template and ctx.get("omit") is _OMIT:
+                ctx["omit"] = _NATIVE_OMIT
         templater = rt.templater if action == "template" or native_action else None
         resolve_keys = None
         if native_action:
