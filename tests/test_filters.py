@@ -275,16 +275,27 @@ class FilterModule:
     ("[missing_date]", "sort"),
     ("dates", "sort"),
     ("['present', missing_date]", "remove"),
+    ("dates", "remove"),
+    ("['present', missing_date]", "contains"),
+    ("dates", "contains"),
     ("[missing_date]", "add"),
+    ("dates", "add"),
     ("[missing_date]", "radd"),
+    ("dates", "radd"),
     ("[missing_date]", "read_add"),
+    ("dates", "read_add"),
+    ("['present', missing_date]", "repeat"),
+    ("dates", "repeat"),
+    ("['present', missing_date]", "read_repeat"),
+    ("dates", "read_repeat"),
+    ("[missing_date]", "mixed_add"),
     ("{'stamp': missing_date}", "ignore"),
 ])
 def test_legacy_datetime_filter_observes_inline_container_members(monkeypatch, accept_markers, argument, mode):
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
     templater = runtime.Runtime({}, "", {}).templater
     templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
-def read_date(value, mode):
+def read_date(value, mode, alternate):
     if mode == "dict":
         value.get("stamp")
     elif mode == "nested":
@@ -297,12 +308,22 @@ def read_date(value, mode):
         value.sort(key=lambda member: 0)
     elif mode == "remove":
         value.remove("present")
+    elif mode == "contains":
+        "present" in value
     elif mode == "add":
         value + ["other"]
     elif mode == "radd":
         ["other"] + value
     elif mode == "read_add":
-        (value + ["other"])[0]
+        (value + ["other"])[-2]
+    elif mode == "repeat":
+        2 * value
+        value * 2
+    elif mode == "read_repeat":
+        (value * 2)[-1]
+    elif mode == "mixed_add":
+        value + alternate
+        alternate + value
     return "kept"
 
 read_date.accept_lazy_markers = %r
@@ -311,9 +332,9 @@ class FilterModule:
     def filters(self):
         return {"to_datetime": read_date}
 """ % accept_markers}])
-    source = "{{ %s | ansible.legacy.to_datetime(%r) | default('missing') }}" % (argument, mode)
-    context = {"dates": ["{{ missing_date }}"]}
-    if mode in ("ignore", "add", "radd") or accept_markers:
+    source = "{{ %s | ansible.legacy.to_datetime(%r, dates) | default('missing') }}" % (argument, mode)
+    context = {"dates": ["present", "{{ missing_date }}"]}
+    if mode in ("ignore", "add", "radd", "repeat", "mixed_add") or accept_markers:
         assert templater.render_string(source, context) == (["fixture"] if mode == "iterate" else "kept")
     else:
         assert templater.render_string(source, context) == "missing"

@@ -2228,7 +2228,7 @@ class _DatetimeFilterMarker(Exception):
 
 def _datetime_filter_member(runtime, value):
     if (_is_undef(value)
-            and not getattr(getattr(runtime, "templater", None), "_allow_datetime_lazy_markers", True)):
+            and getattr(getattr(runtime, "templater", None), "_allow_datetime_lazy_markers", None) is False):
         raise _DatetimeFilterMarker(value)
     return value
 
@@ -3281,6 +3281,8 @@ class _LazyTplList(list):
     def __getitem__(self, i):
         v = list.__getitem__(self, i)
         if isinstance(i, slice):
+            if self._uses_datetime_members():
+                return _DatetimeFilterList(self._datetime_storage(v), self._rt, self._ctx)
             return [self._read_member(x) for x in v]
         return self._read_member(v)
 
@@ -3292,6 +3294,10 @@ class _LazyTplList(list):
             yield self._read_member(v)
 
     def pop(self, index=-1):
+        if self._uses_datetime_members():
+            value = self[index]
+            del self[index]
+            return value
         value = list.pop(self, index)
         if self._task_vars or self._lookup_member:
             return self._read_member(value)
@@ -3299,24 +3305,36 @@ class _LazyTplList(list):
 
     def copy(self):
         values = list.copy(self)
+        if self._uses_datetime_members():
+            return _DatetimeFilterList(self._datetime_storage(values), self._rt, self._ctx)
         if self._delegated or self._task_vars:
             return _LazyListSnapshot(self, [_SnapshotBinding(value) for value in values])
         return _observe_container_value(values, self._rt, self._render_ctx)
 
     def remove(self, item):
-        if not self._uses_lazy_members():
+        if self._uses_datetime_members():
+            values = list(self)
+        elif self._uses_lazy_members():
+            values = self
+        else:
             return list.remove(self, item)
-        for index, value in enumerate(self):
+        for index, value in enumerate(values):
             if value is item or value == item:
                 del self[index]
                 return
         raise ValueError("list.remove(x): x not in list")
 
     def sort(self, *, key=None, reverse=False):
-        if (self._delegated or self._task_vars
-                or not getattr(self._rt.templater, "_allow_datetime_lazy_markers", True)):
+        if self._delegated or self._task_vars or self._uses_datetime_members():
             self[:] = list(self)
         list.sort(self, key=key, reverse=reverse)
+
+    def _uses_datetime_members(self):
+        templater = getattr(self._rt, "templater", None)
+        return getattr(templater, "_allow_datetime_lazy_markers", None) is not None
+
+    def _datetime_storage(self, values):
+        return [_DatetimeFilterListMember(self, value) for value in values]
 
     def _uses_lazy_members(self):
         return self._delegated or self._task_vars
@@ -3326,6 +3344,10 @@ class _LazyTplList(list):
             isinstance(other, _LazyTplList) and other._uses_lazy_members()))
 
     def _compare_order(self, other, compare, raw_compare):
+        if self._uses_datetime_members():
+            left = list(self)
+            right = list(other) if isinstance(other, _LazyTplList) else other
+            return raw_compare(left, right)
         if self._compares_resolved_items(other):
             return _compare_list_members(self, other, compare)
         return raw_compare(self, other)
@@ -3345,19 +3367,26 @@ class _LazyTplList(list):
     def __eq__(self, other):
         if isinstance(other, _LazyMappingEntries):
             return NotImplemented
-        if self._compares_resolved_items(other):
+        if not self._uses_datetime_members() and self._compares_resolved_items(other):
             return len(self) == len(other) and _compare_list_members(self, other, operator.eq)
         return list(iter(self)) == (list(iter(other)) if isinstance(other, _LazyTplList) else other)
 
     # list's C-level operations read the raw storage; render first, like
     # Ansible's _AnsibleLazyTemplateList.
     def __contains__(self, item):
-        return item in iter(self)
+        return item in (list(self) if self._uses_datetime_members() else iter(self))
 
     def __reversed__(self):
+        if self._uses_datetime_members():
+            return (self[index] for index in range(len(self) - 1, -1, -1))
         return reversed(list(iter(self)))
 
     def __add__(self, other):
+        if self._uses_datetime_members():
+            own = self._datetime_storage(list.__iter__(self))
+            if isinstance(other, _LazyTplList):
+                other = other._datetime_storage(list.__iter__(other))
+            return _DatetimeFilterList(list.__add__(own, other), self._rt, self._ctx)
         if isinstance(other, _LazyTplList):
             other = list(iter(other))
         return list(iter(self)) + other
@@ -3365,14 +3394,24 @@ class _LazyTplList(list):
     def __radd__(self, other):
         if not isinstance(other, list):
             return NotImplemented
+        if self._uses_datetime_members():
+            own = self._datetime_storage(list.__iter__(self))
+            if isinstance(other, _LazyTplList):
+                other = other._datetime_storage(list.__iter__(other))
+            return _DatetimeFilterList(list.__add__(other, own), self._rt, self._ctx)
         return list(other) + list(iter(self))
 
     def __mul__(self, other):
+        if self._uses_datetime_members():
+            own = self._datetime_storage(list.__iter__(self))
+            return _DatetimeFilterList(list.__mul__(own, other), self._rt, self._ctx)
         return list.__mul__(list(iter(self)), other)
 
     __rmul__ = __mul__
 
     def index(self, *args):
+        if self._uses_datetime_members():
+            return list(self).index(*args)
         if not 1 <= len(args) <= 3:
             return [].index(*args)
         value = args[0]
@@ -3423,6 +3462,8 @@ class _LazyListSnapshot(_LazyTplList):
         return _read_snapshot_member(self, value)
 
     def pop(self, index=-1):
+        if self._uses_datetime_members():
+            return super().pop(index)
         return self._read_member(list.pop(self, index))
 
     def _uses_lazy_members(self):
@@ -3985,40 +4026,28 @@ class _DatetimeFilterDict(_LazyTplDict):
         return type(self)(dict.items(self), self._rt, self._ctx)
 
 
+class _DatetimeFilterListMember:
+    """Keep each raw member tied to its source list after a list operation."""
+
+    def __init__(self, source, value):
+        self.source = source
+        self.value = value
+
+    def resolve(self):
+        return self.source._read_member(self.value)
+
+
 class _DatetimeFilterList(_LazyTplList):
     def _read_member(self, value):
+        if isinstance(value, _DatetimeFilterListMember):
+            return value.resolve()
         return _datetime_filter_member(self._rt, value)
 
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return type(self)(list.__getitem__(self, index), self._rt, self._ctx)
-        return super().__getitem__(index)
+    def _uses_datetime_members(self):
+        return True
 
-    def copy(self):
-        return self[:]
-
-    def pop(self, index=-1):
-        value = self[index]
-        del self[index]
-        return value
-
-    def remove(self, value):
-        self[:] = list(self)
-        list.remove(self, value)
-
-    def __add__(self, other):
-        if isinstance(other, _LazyTplList) and not isinstance(other, _DatetimeFilterList):
-            return super().__add__(other)
-        return type(self)(list.__add__(self, other), self._rt, self._ctx)
-
-    def __radd__(self, other):
-        if not isinstance(other, list):
-            return NotImplemented
-        return type(self)(list.__add__(other, self), self._rt, self._ctx)
-
-    def sort(self, *, key=None, reverse=False):
-        self[:] = list(self)
-        list.sort(self, key=key, reverse=reverse)
+    def _datetime_storage(self, values):
+        return list(values)
 
 
 class _DatetimeFilterTuple(_LazyTplTuple):
@@ -4506,7 +4535,7 @@ class _Templater:
         self._datetime_plugin_candidates = []
         self._inactive_datetime_roles = {}
         self._active_datetime_roles = {}
-        self._allow_datetime_lazy_markers = True
+        self._allow_datetime_lazy_markers = None
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
@@ -4710,7 +4739,7 @@ class _Templater:
                     if _is_undef(value):
                         return value
             previous = self._allow_datetime_lazy_markers
-            self._allow_datetime_lazy_markers = accept_lazy
+            self._allow_datetime_lazy_markers = accept_lazy if modern else previous
             try:
                 result = invoke(*args, **kwargs)
                 if isinstance(result, (Iterator, ItemsView, KeysView, ValuesView, range)):

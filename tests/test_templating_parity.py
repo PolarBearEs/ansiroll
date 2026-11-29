@@ -1483,6 +1483,47 @@ class FilterModule:
                         else ["undefined argument", "undefined member"])
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_datetime_filter_preserves_native_lazy_list_operations(tmp_path, use_strategy):
+    operations = ("remove", "contains", "index", "equal", "order", "add", "repeat", "read")
+    tasks = []
+    for value in ("['present', missing_date]", "dates"):
+        for mode in operations:
+            tasks.append({"debug": {"msg": (
+                "{{ %s | ansible.legacy.to_datetime(%r) | default('missing') }}" % (value, mode)
+            )}})
+    play = {"hosts": "localhost", "gather_facts": False,
+            "vars": {"dates": ["present", "{{ missing_date }}"]}, "tasks": tasks}
+    messages, _ = _assert_parity(tmp_path, json.dumps([play]), {"filter_plugins/dates.py": """
+def to_datetime(dates, mode):
+    if mode == "remove":
+        dates.remove("present")
+    elif mode == "contains":
+        "present" in dates
+    elif mode == "index":
+        dates.index("present")
+    elif mode == "equal":
+        dates == []
+    elif mode == "order":
+        dates < ["later"]
+    elif mode == "add":
+        combined = dates + ["other"]
+        assert combined[0] == "present"
+    elif mode == "repeat":
+        repeated = 2 * dates
+        assert len(repeated) == 4
+    elif mode == "read":
+        (dates + ["other"])[1]
+    return "kept"
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+"""}, use_strategy=use_strategy)
+    assert messages == (["missing"] * 5 + ["kept", "kept", "missing"]) * 2
+
+
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 def test_legacy_to_datetime_does_not_bundle_unused_configured_sources(tmp_path, monkeypatch):
     from ansible.plugins.loader import filter_loader
