@@ -6950,6 +6950,45 @@ def test_standalone_legacy_become_keyword_keeps_typed_values_and_newline(tmp_pat
     assert observed == ([] if expected is None else [expected])
 
 
+def test_compiled_legacy_native_become_uses_controller_macro_capture(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+    from jinja2.nativetypes import NativeEnvironment
+
+    if _core_version() >= (2, 19):
+        pytest.skip("requires legacy templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ping:
+      become: >-
+        {% macro flag(value) %}{{ value }}{% endmacro %}{{ flag("False") is string }}
+""")
+    source, _ = compile_playbook(str(playbook))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(source, encoding="utf-8")
+    probe = """import json, runpy, sys
+compiled = runpy.run_path(sys.argv[1])
+play, = compiled["PLAYS"]
+runtime = compiled["Runtime"]({}, "", {"inventory_hostname": "localhost"}, on_result=lambda frame: None)
+observed = []
+
+def run_module(action, args, become=False):
+    observed.append(become)
+    return {"changed": False}
+
+runtime.run_module = run_module
+runtime.run_play(play)
+print(json.dumps([play["controller_config"]["ansiroll_native_capture"], observed, runtime.failed]))
+"""
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(artifact)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    native_capture = hasattr(NativeEnvironment, "concat")
+    assert json.loads(result.stdout) == [native_capture, [not native_capture], False]
+
+
 def test_strategy_distinguishes_null_and_unset_check_mode(tmp_path):
     from ansiroll.loader import _core_version
 

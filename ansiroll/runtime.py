@@ -4225,10 +4225,15 @@ def _finalize_file_value(value, *, preserve_omit=False):
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
-        self.writeline("concat = environment.concat")
+        if self.environment._ansiroll_legacy_text_capture:
+            # Jinja 2.11's generated buffers use the global text concatenator.
+            self.writeline("concat = ''.join")
+        else:
+            self.writeline("concat = environment.concat")
 
     def _output_child_to_const(self, node, frame, finalize):
-        if not isinstance(node, jinja2.nodes.TemplateData):
+        if not isinstance(node, jinja2.nodes.TemplateData) and not (
+                frame.buffer is not None and self.environment._ansiroll_legacy_text_capture):
             raise jinja2.nodes.Impossible()
         return super()._output_child_to_const(node, frame, finalize)
 
@@ -4985,9 +4990,11 @@ class _Templater:
             config = ctx.get("__ansiroll_controller_config") or {}
             string_filters = (frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                               if legacy_native_keyword else None)
-            key = (env, native_keyword, string_filters)
+            text_capture = legacy_native_keyword and not config.get("ansiroll_native_capture", True)
+            key = (env, native_keyword, string_filters, text_capture)
             if key not in self._keyword_environments:
                 keyword_env = env.overlay()
+                keyword_env._ansiroll_legacy_text_capture = text_capture
                 if native_keyword:
                     keyword_env.context_class = _KeywordContext
                     keyword_env.getattr = partial(self._keyword_member, env.getattr)

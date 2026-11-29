@@ -980,6 +980,11 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     if core_version >= (2, 19):
         config_names.add("DISPLAY_TRACEBACK")
     controller_config = _controller_config_values(config_names)
+    if core_version < (2, 19) and controller_config.get("DEFAULT_JINJA2_NATIVE") is True:
+        from jinja2.nativetypes import NativeEnvironment
+
+        # The artifact's bundled Jinja may have different buffer semantics.
+        controller_config["ansiroll_native_capture"] = hasattr(NativeEnvironment, "concat")
     from ansible.plugins.loader import connection_loader
 
     restricted = set(C.RESTRICTED_RESULT_KEYS).union(C.COMMON_CONNECTION_VARS)

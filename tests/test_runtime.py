@@ -95,14 +95,26 @@ def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):
         rt._execution_flag(task, "become_override", rt.ctx(), False)
 
 
-def test_legacy_native_become_converts_macro_output_before_comparison(monkeypatch):
+@pytest.mark.parametrize("native_capture", [False, True])
+@pytest.mark.parametrize(("source", "text_capture_result", "native_capture_result"), [
+    ("{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag('False') is string }}", True, False),
+    ("{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag(false) is string }}", None, False),
+    ("{% set flag %}{{ false }}{% endset %}{{ flag is string }}", True, False),
+])
+def test_legacy_native_become_uses_controller_capture_semantics(
+        monkeypatch, native_capture, source, text_capture_result, native_capture_result):
     from ansiroll import runtime
 
-    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.20")
-    rt = Runtime({}, "", {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True}})
-    source = "{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag('False') != flag(false) }}"
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.10.17")
+    config = {"DEFAULT_JINJA2_NATIVE": True, "ansiroll_native_capture": native_capture}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config})
     task = {"become_override": source}
-    assert rt._execution_flag(task, "become_override", rt.ctx(), False) == (False, False)
+    expected = native_capture_result if native_capture else text_capture_result
+    if expected is None:
+        with pytest.raises(TypeError, match="expected str instance"):
+            rt._execution_flag(task, "become_override", rt.ctx(), False)
+    else:
+        assert rt._execution_flag(task, "become_override", rt.ctx(), False) == (expected, False)
 
 
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
