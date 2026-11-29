@@ -1704,6 +1704,22 @@ def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, f
     assert templater.render_string(unused, {"nested_alias": alias}, file_newline="\n") == 1
 
 
+def test_modern_file_calls_do_not_compare_custom_callables(monkeypatch):
+    from ansiroll import runtime
+
+    class Callable:
+        def __call__(self):
+            return "called"
+
+        def __eq__(self, other):
+            raise TypeError("callable equality is undefined")
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    templater.env.filters["make_callable"] = lambda value: Callable()
+    assert templater.render_string("{{ (0 | make_callable)() }}", {}, file_newline="\n") == "called"
+
+
 def test_modern_file_view_preserves_mutable_member_with_undefined(monkeypatch):
     from ansiroll import runtime
 

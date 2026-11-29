@@ -36,7 +36,7 @@ from functools import partial, wraps
 from itertools import groupby
 from threading import local
 from numbers import Number
-from types import BuiltinMethodType
+from types import BuiltinMethodType, MethodType
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -4390,8 +4390,9 @@ class _FileContext(_AnsirollContext):
         if _is_undef(__obj):
             return _file_undefined(__obj)
         templater = __self.environment._ansiroll_templater
-        if not isinstance(__obj, jinja2.runtime.Macro) and __obj not in (
-                templater._g_lookup, templater._g_query, _jinja_undef):
+        lookup = (isinstance(__obj, MethodType) and __obj.__self__ is templater
+                  and (__obj.__func__ is _Templater._g_lookup or __obj.__func__ is _Templater._g_query))
+        if not (lookup or isinstance(__obj, jinja2.runtime.Macro) or __obj is _jinja_undef):
             for arg in (*args, *kwargs.values()):
                 if _is_undef(arg):
                     return _file_undefined(arg)
