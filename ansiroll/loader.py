@@ -3367,8 +3367,12 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
     role_defaults, role_vars = _role_vars(task)
 
     args = _clean_args(task.args)
-    unarchive = action.rsplit(".", 1)[-1] == "unarchive"
-    builtin_unarchive = unarchive and _is_builtin_unarchive(action)
+    action_name = action.rsplit(".", 1)[-1]
+    legacy_copy = action == "ansible.legacy.copy"
+    legacy_file_action = action in ("ansible.legacy.copy", "ansible.legacy.unarchive")
+    custom_file_action = legacy_file_action and not _is_builtin_legacy_file_action(task, action_name)
+    unarchive = action_name == "unarchive"
+    builtin_unarchive = unarchive and not custom_file_action and _is_builtin_unarchive(action)
     if builtin_unarchive and "copy" in args:
         literal_copy = _source_flag(args["copy"])
         if literal_copy is not None:
@@ -3456,8 +3460,13 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
         node["delegate_to"] = _tag_untrusted(delegate, template_syntax_only=True)
         node["delegate_facts"] = _boolean_or_template(node["delegate_facts"])
 
-    if builtin_unarchive or (action in BAKED_ACTIONS and not unarchive):
-        source_action = action.rsplit(".", 1)[-1]
+    if custom_file_action:
+        node["special"] = None
+        node["_custom_file_source_action"] = True
+        node["fallback"] = True
+        node["fallback_reason"] = "custom %s requires its Ansible action plugin" % action
+    elif builtin_unarchive or ((legacy_file_action or action in BAKED_ACTIONS) and not unarchive):
+        source_action = action_name
         unknown_defaults = False
         argument_layers = []
         if source_action in ("copy", "unarchive"):
@@ -3472,8 +3481,23 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
                 node["_file_source_inherited_args"] = sorted(node["args"].keys() - explicit)
                 node["fallback"] = True
                 node["fallback_reason"] = "templated file source arguments require controller selection"
-        _bake_sources(node, task, basedir, controller_execution=controller_execution,
-                      unknown_defaults=unknown_defaults or bool(argument_layers), source_walk_cache=source_walk_cache)
+        if legacy_copy:
+            remote = _remote_src(node["args"])
+            may_use_controller = (remote is not True or argument_layers or node["args"].get("content") is not None
+                                  or (unknown_defaults and "content" not in explicit))
+            if unknown_defaults and "_file_source_defaults" not in node:
+                node["_legacy_copy_native_fallback"] = "defaults"
+                node["fallback_reason"] = "legacy copy module defaults require Core's action"
+            elif may_use_controller and not node["async_val"] and _legacy_copy_has_module_overrides():
+                node["_legacy_copy_native_fallback"] = "modules"
+                node["fallback_reason"] = "legacy copy has a copy, file, stat, or slurp module override"
+            if node.get("_legacy_copy_native_fallback"):
+                node["fallback"] = True
+        if not (legacy_copy and (node["async_val"] or node.get("_legacy_copy_native_fallback")
+                                or not isinstance(node["args"].get("src", ""), str))):
+            _bake_sources(node, task, basedir, controller_execution=controller_execution,
+                          unknown_defaults=unknown_defaults or bool(argument_layers),
+                          source_walk_cache=source_walk_cache)
         decrypt = node["args"].get("decrypt", True)
         # With Vault secrets available, a live dynamic source may need decryption.
         # Let Core select the source on the controller in that case.
@@ -3502,7 +3526,8 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
             # official copy and file modules.
             actions.update(COPY_ACTION_MODULES)
             node.update(_copy_action_settings())
-            if node["special"] == "copy" and (argument_layers or _remote_src(node["args"]) is not False):
+            if node["special"] == "copy" and (argument_layers or _remote_src(node["args"]) is not False
+                                              or (legacy_copy and unknown_defaults and "remote_src" not in explicit)):
                 # remote_src copies run the copy module on the target, like the
                 # copy action plugin's remote_src path.
                 actions.add(action)
@@ -3739,7 +3764,7 @@ def _special_of(action):
 
 
 def _apply_file_source_defaults(task, action, node):
-    """Lower source-affecting module defaults without running their templates."""
+    """Lower applicable module defaults without running their templates."""
     from ansible.plugins.loader import action_loader, module_loader
 
     args = node["args"]
@@ -3777,11 +3802,14 @@ def _apply_file_source_defaults(task, action, node):
         source_keys.update(("copy", "creates"))
     else:
         source_keys.update(("content", "mode"))
+    legacy_copy = task.action == "ansible.legacy.copy"
     missing = source_keys - args.keys()
-    if missing and any(not isinstance(entry, dict) for entry in entries):
+    if (legacy_copy or missing) and any(not isinstance(entry, dict) for entry in entries):
         node["_file_source_defaults"] = _tag_untrusted(entries)
-        node["_file_source_default_keys"] = sorted(missing)
+        node["_file_source_default_keys"] = None if legacy_copy else sorted(missing)
         return True
+    if legacy_copy:
+        missing = {key for entry in entries if isinstance(entry, dict) for key in entry} - args.keys()
     for entry in entries:
         if isinstance(entry, dict):
             args.update({key: entry[key] for key in missing & entry.keys()})
@@ -3816,9 +3844,10 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     # Template exposes source metadata (template_fullpath, template_mtime, template_uid) and copy reads the source
     # mode for mode=preserve; otherwise it is left out, since mtimes would make compiles differ across checkouts.
     mode = args.get("mode")
+    default_keys = node.get("_file_source_default_keys", ())
     with_meta = name == "template" or (name == "copy" and (
         mode == "preserve" or _contains_dynamic_value(mode)
-        or "mode" in node.get("_file_source_default_keys", ())
+        or default_keys is None or "mode" in default_keys
         or (node.get("_file_source_argument_layers") and (
             "mode" not in args or "mode" in node["_file_source_inherited_args"]))
     ))
@@ -3965,6 +3994,31 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         node["_baked_meta"] = meta
 
 
+def _is_builtin_legacy_file_action(task, name):
+    """Resolve the handler selected for an explicit ansible.legacy file action."""
+    from ansible.plugins.loader import action_loader, module_loader
+
+    builtin = "ansible.builtin." + name
+    collections = getattr(task, "collections", None)
+    module = module_loader.find_plugin_with_context(task.action, collection_list=collections)
+    handler = getattr(module, "action_plugin", None) if module.resolved else None
+    actual = action_loader.find_plugin_with_context(handler or task.action, collection_list=collections)
+    expected = action_loader.find_plugin_with_context(builtin)
+    return (actual.resolved and expected.resolved
+            and os.path.realpath(actual.plugin_resolved_path) == os.path.realpath(expected.plugin_resolved_path))
+
+
+def _legacy_copy_has_module_overrides():
+    # Core's stock copy action invokes these legacy modules, while staged
+    # native copy uses the builtins and the worker's stat operation.
+    for name in ("copy", "file", "stat", "slurp"):
+        actual, _ = find_module("ansible.legacy." + name)
+        builtin, _ = find_module("ansible.builtin." + name)
+        if not actual or not builtin or os.path.realpath(actual) != os.path.realpath(builtin):
+            return True
+    return False
+
+
 def _is_builtin_unarchive(action):
     path, resolved = find_module(action)
     if resolved == "ansible.builtin.unarchive":
@@ -4107,6 +4161,7 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     baked = {}
     meta = {}
     size = 0
+    legacy_copy = node.get("action") == "ansible.legacy.copy"
     for walk_root, dirs, files in os.walk(tree_dir, followlinks=True):
         real_root = os.path.realpath(walk_root)
         if not _visible_below(real_root, root):
@@ -4125,10 +4180,9 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
                 continue
             try:
                 opener = _open_linked_role_source
-                selected = None
+                # Match the candidate selected through the authored path.
+                selected = os.stat(path) if tree_info is not None or legacy_copy else None
                 if tree_info is not None:
-                    # Match the candidate selected through the authored path.
-                    selected = os.stat(path)
                     if _visible_below(resolved, tree_root):
                         anchor, anchor_info = tree_root, tree_info
                     else:
@@ -4138,6 +4192,8 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
                         anchor_info = os.stat(anchor, follow_symlinks=False)
                     opener = partial(_open_portable_absolute_tree_source, authored=path, selected=selected,
                                      root=root, anchor=anchor, anchor_info=anchor_info)
+                if legacy_copy:
+                    opener = partial(_open_role_source, opener=opener)
                 with _checked_role_source(resolved, opener=opener) as (fh, st):
                     if selected is not None and not os.path.samestat(selected, st):
                         raise OSError("source changed during lookup")
