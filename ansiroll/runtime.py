@@ -3379,8 +3379,12 @@ class _LazyTplList(list):
     def _mutate_datetime_list(self, method, *args, **kwargs):
         view = self._datetime_view()
         if method in (list.extend, list.__iadd__) and len(args) == 1 and args[0] is self:
-            # Copy raw slots since older Python versions can iterate a list subclass here.
-            args = (list.copy(self if view is None else view),)
+            # Snapshot raw slots to avoid iterating a growing list on older Python.
+            target = self if view is None else view
+            slots = list.copy(target)
+            if isinstance(target, _DatetimeFilterList):
+                slots = target._datetime_storage(slots)
+            args = (slots,)
         if view is None:
             return method(self, *args, **kwargs)
         lists = self._rt.templater._datetime_filter_lists
@@ -5035,14 +5039,22 @@ class _Templater:
 
     @staticmethod
     def _load_jinja_plugin(plugin, method):
+        from types import ModuleType
+
         kind, name = plugin.get("kind"), plugin.get("name")
+        path = "%s_plugins/%s.py" % (kind, name)
+        module = ModuleType("ansiroll_%s_%s" % (kind, name))
+        module_name = "%s_%x" % (module.__name__, id(module))
+        module.__name__ = module_name
+        module.__file__ = path
+        # Dataclasses and deferred type hints resolve names through sys.modules.
+        sys.modules[module_name] = module
         try:
-            path = "%s_plugins/%s.py" % (kind, name)
-            ns = {"__name__": "ansiroll_%s_%s" % (kind, name), "__file__": path}
-            exec(compile(plugin.get("source"), "<%s>" % path, "exec"), ns)
-            module_cls = ns.get("FilterModule" if kind == "filter" else "TestModule")
+            exec(compile(plugin.get("source"), "<%s>" % path, "exec"), vars(module))
+            module_cls = getattr(module, "FilterModule" if kind == "filter" else "TestModule", None)
             return getattr(module_cls(), method)() if module_cls is not None else {}
         except Exception:
+            sys.modules.pop(module_name, None)
             return {}  # a whole-file failure cannot be attributed to a name
 
     def _resolve_legacy_datetime_filter(self):
@@ -5826,7 +5838,8 @@ class Runtime:
                  extra_vars=None, skip_run_once=False, pretty=False,
                  module_bundle=None, resource_reader=None,
                  host_var_overrides=None, native_only=False, inventory_defaults=None, inventory_host=None,
-                 inventory_alias_play=None, standalone_delegated_facts=None, delegated_ansible_facts_overrides=None):
+                 inventory_alias_play=None, standalone_delegated_facts=None, delegated_ansible_facts_overrides=None,
+                 standalone_play=None, active_datetime_roles=None):
         self.modules = modules
         # Standalone defaults are available to tasks without entering the host
         # state that deferred vars-file selectors read and later plays inherit.
@@ -5914,9 +5927,12 @@ class Runtime:
         self.stats = {"ok": 0, "changed": 0, "failures": 0, "skipped": 0,
                       "unreachable": 0, "rescued": 0, "ignored": 0}
         self.host = inventory_host or self._initial_host_vars.get("inventory_hostname") or _hostname()
-        self._inventory_alias_play = inventory_alias_play
+        if active_datetime_roles is not None:
+            self.templater._active_datetime_roles = active_datetime_roles
+        self._registered_play = standalone_play if standalone_play is not None else inventory_alias_play
+        if self._registered_play is not None:
+            self._register_play_plugins(self._registered_play)
         if inventory_alias_play is not None:
-            self._register_play_plugins(inventory_alias_play)
             self.host = _standalone_inventory_alias(self.templater, self.vars["inventory_hostname"], self.host,
                                                     self._task_host_vars(), self.extra_vars, inventory_alias_play)
             self.vars["inventory_hostname"] = _mark_unsafe(self.host)
@@ -6423,9 +6439,9 @@ class Runtime:
         invocation_check_mode = self.check_mode
         self._playbook_dir = play.get("playbook_dir")
         self._pin_magic_vars(self.vars)
-        if play is not self._inventory_alias_play:
+        if play is not self._registered_play:
             self._register_play_plugins(play)
-        self._inventory_alias_play = None
+        self._registered_play = None
         self.handlers = []
         self._handler_blocks = []
         self._handler_names.clear()
@@ -10815,7 +10831,8 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
                      native_only=native_only, inventory_defaults=inventory_defaults, inventory_host=host,
                      inventory_alias_play=play if pending_alias is not None else None,
                      standalone_delegated_facts=delegated_fact_writes,
-                     delegated_ansible_facts_overrides=delegated_ansible_facts_overrides)
+                     delegated_ansible_facts_overrides=delegated_ansible_facts_overrides,
+                     standalone_play=play, active_datetime_roles=active_datetime_roles)
         if pending_alias is not None:
             pending_alias = None
             host = rt.host
@@ -10824,7 +10841,6 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
             vars_file_host_vars = {**inventory_defaults, **host_state}
         rt._include_vars_layer = dict(include_vars_layer)
         rt._module_fact_layer = dict(module_fact_layer)
-        rt.templater._active_datetime_roles = active_datetime_roles
         rt._standalone_host_state = host_state
         rt._vars_file_host_vars = vars_file_host_vars
         engine_profile["runtime_init"] += time.monotonic() - init_started

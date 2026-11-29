@@ -1590,6 +1590,10 @@ def test_legacy_datetime_filter_keeps_observed_slots_through_jinja_list_changes(
             "{% set first = dates[0] %}{% set ignored = dates.extend(dates) %}"
             "{{ dates | ansible.legacy.to_datetime }}"
         )}},
+        {"debug": {"msg": (
+            "{% set ignored = dates.extend(dates) %}{% set first = dates[0] %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
     ])
     play = {"hosts": "localhost", "gather_facts": False,
             "vars": {"dates": ["present", "other", "{{ missing_date }}"]}, "tasks": tasks}
@@ -1598,7 +1602,7 @@ class FilterModule:
     def filters(self):
         return {"to_datetime": lambda dates: "count=%d" % dates.count("present")}
 """}, use_strategy=use_strategy)
-    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0", "count=2"]
+    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0", "count=2", "count=1"]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
@@ -1948,6 +1952,53 @@ class FilterModule:
             else _ansiroll(path, tmp_path))
     assert seen == wanted
     assert seen[0] == ["custom fixture date from date_filters"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("source_kind", ["annotations", "encoding"])
+def test_configured_datetime_filter_uses_python_source_semantics(tmp_path, monkeypatch, source_kind):
+    from ansible.plugins.loader import filter_loader
+
+    configured = tmp_path / "configured"
+    configured.mkdir()
+    monkeypatch.setattr(filter_loader, "config", [str(configured)])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(configured))
+    if source_kind == "annotations":
+        source = '''from __future__ import annotations
+from dataclasses import dataclass
+from typing import ClassVar, get_type_hints
+
+@dataclass
+class Fixture:
+    label: ClassVar[str] = "annotated"
+    value: str
+
+def to_datetime(value):
+    assert get_type_hints(Fixture)["value"] is str
+    return Fixture(value).label
+'''
+        expected = "annotated"
+    else:
+        source = '''# coding: latin-1
+def to_datetime(value):
+    return "café"
+'''
+        expected = "café"
+    source += '''
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+'''
+    (configured / "dates.py").write_bytes(source.encode("latin-1"))
+    messages, _ = _assert_parity(tmp_path, '''
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+''')
+    assert messages == [expected]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")

@@ -401,13 +401,15 @@ class FilterModule:
 
 @pytest.mark.parametrize("method", ["extend", "__iadd__"])
 @pytest.mark.parametrize("location", ["template", "filter"])
-def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location):
+@pytest.mark.parametrize("observed_before", [False, True])
+def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location, observed_before):
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
     rt = runtime.Runtime({}, "", {})
     rt.templater._datetime_filter_lists = {}
     source = runtime._LazyTplList(["present", "{{ undefined }}"], rt, {})
     dates = source if location == "template" else source._datetime_view()
-    assert dates[0] == "present"
+    if observed_before:
+        assert dates[0] == "present"
     original_iter = runtime._LazyTplList.__iter__
 
     def bounded_iter(value):
@@ -423,7 +425,9 @@ def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location):
         view = dates._datetime_view()
     else:
         view = dates
-    assert list.__getitem__(view, 1) is list.__getitem__(view, 3)
+    assert dates[0] == "present"
+    assert view.count("present") == (2 if observed_before else 1)
+    assert dates[2] == "present"
     assert view.count("present") == 2
 
 

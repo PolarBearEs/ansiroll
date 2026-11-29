@@ -18,6 +18,7 @@ from collections import ChainMap
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache, partial
+from importlib.util import decode_source
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -1927,14 +1928,14 @@ def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
                     opened = os.fstat(fd)
                     if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(expected, opened):
                         raise OSError("filter source changed during lookup")
-                    with os.fdopen(fd, encoding="utf-8", closefd=False) as fh:
-                        source = fh.read()
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        source = decode_source(fh.read())
                 finally:
                     os.close(fd)
             else:
                 with open(path, encoding="utf-8") as fh:
                     source = fh.read()
-        except (OSError, UnicodeError) as ex:
+        except (OSError, UnicodeError, SyntaxError, LookupError) as ex:
             if legacy_datetime_only:
                 raise ValueError("cannot bundle filter source %r for legacy to_datetime" % path) from ex
             continue

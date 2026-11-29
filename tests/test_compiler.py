@@ -292,6 +292,36 @@ def test_standalone_uses_resolved_inventory_alias_for_become_and_empty_fallback(
                     + [('launcher.example', 'launcher.example', 'launcher', ('launcher.example',), 'launcher')] * 2)
 
 
+@pytest.mark.parametrize("core_version", ["2.14", "2.21"])
+@pytest.mark.parametrize(("inventory_hostname", "expected_host"), [
+    ("literal.example", "literal.example"),
+    ("{{ 'alias.example' }}", "alias.example"),
+])
+def test_standalone_resolves_startup_become_with_play_filter(monkeypatch, core_version, inventory_hostname,
+                                                           expected_host):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
+    seen = []
+
+    def run_nodes(rt, *args, **kwargs):
+        seen.append((rt.host, rt.become_password))
+
+    monkeypatch.setattr(runtime.Runtime, "run_nodes", run_nodes)
+    plugin_source = '''
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "fixture-token"}
+'''
+    host_vars = {
+        "inventory_hostname": inventory_hostname,
+        "ansible_become_pass": "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}",
+    }
+    plays = [{"jinja_plugins": [{"kind": "filter", "name": "fixture", "source": plugin_source}]}]
+    assert runtime.main(plays, {}, "", host_vars=host_vars, launcher_host="launcher.example", pretty=True) == 0
+    assert seen == [(expected_host, "fixture-token")]
+
+
 @pytest.mark.parametrize(("persisted", "extra", "expected"), [(False, {}, True), (True, {}, False), (True, {"dry": True}, True)])
 def test_standalone_evaluates_play_check_mode_with_play_scope(monkeypatch, persisted, extra, expected):
     from ansiroll.runtime import Runtime, main
