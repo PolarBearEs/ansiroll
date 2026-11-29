@@ -20,6 +20,7 @@ import io
 import json
 import os
 import zipfile
+from functools import lru_cache
 
 from .embed import ModuleEmbedder
 from .loader import (
@@ -111,8 +112,13 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                      tree_shake=False, freeze_playbook_vars=False,
                      freeze_vars=None, on_playbook_open=None):
     """Parse, embed modules, and return (source_text, manifest_dict)."""
+    @lru_cache(maxsize=1)
+    def group_data():
+        return load_adjacent_group_vars(playbook_path, vault_password_file=vault_password_file)
+
     plays, actions = parse_playbook(playbook_path, vault_password_file=vault_password_file,
-                                   extra_vars=extra_vars, on_playbook_open=on_playbook_open)
+                                   extra_vars=extra_vars, on_playbook_open=on_playbook_open,
+                                   filter_inputs=group_data)
     for play in plays:
         for entry in play.get("deferred_vars_files") or ():
             if entry.get("unmodeled") and not entry.get("has_compile_selection"):
@@ -120,8 +126,7 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                     "ansiroll: vars_files name %r starts with a template that is only known at run time, so its "
                     "files cannot be bundled; make it resolvable at compile time (e.g. with -e)"
                     % entry["unmodeled"][0])
-    group_vars = load_adjacent_group_vars(playbook_path,
-                                          vault_password_file=vault_password_file)
+    group_vars = group_data()
     frozen_vars, freeze_info = _resolve_frozen_vars(
         plays, group_vars, extra_vars or {}, bool(freeze_playbook_vars),
         set(freeze_vars or []),

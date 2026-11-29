@@ -116,7 +116,7 @@ def load_adjacent_group_vars(playbook_path, vault_password_file=None):
     return _tag_untrusted(merged)
 
 
-def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbook_open=None):
+def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbook_open=None, filter_inputs=None):
     """Return (plays, actions) where actions is the set of module names to embed."""
     init_loader()
     from ansible.parsing.dataloader import DataLoader
@@ -142,6 +142,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     pb_dir = os.path.abspath(getattr(pb, "_basedir", None)
                              or os.path.dirname(os.path.abspath(path)))
     play_defs = pb.get_plays()
+    known_filter_inputs = filter_inputs() if filter_inputs is not None and _core_version() >= (2, 14) else None
     # Ansible's process-global loader can still contain directories from a
     # previous compile call. Retain paths added or used by this playbook.
     play_bases = [pb_dir]
@@ -162,7 +163,8 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         # independent of the compiler's working directory.
         basedir = os.path.abspath(getattr(play, "_included_path", None) or pb_dir)
         loader.set_basedir(basedir)
-        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes, filter_dirs=filter_dirs)
+        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes,
+                             filter_dirs=filter_dirs, filter_inputs=known_filter_inputs)
         compiled_play_vars = node.pop("_gather_compile_vars", None)
         hash_scope = node.pop("_gather_hash_scope", None)
         if compiled_play_vars is not None:
@@ -768,7 +770,7 @@ def _rewrite_includes(data, *, playbook=False, defer_import_fields=None):
 
 
 def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
-                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None):
+                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None, filter_inputs=None):
     from ansible import constants as C
     from .runtime import _selector_template_sources
 
@@ -908,7 +910,6 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     result = {
         "name": play.name or "",
         "hosts": hosts,
-        "jinja_plugins": _collect_jinja_plugins(play, basedir, filter_dirs),
         "gather_facts": bool(gather),
         "smart_gathering": gather_facts is None and C.DEFAULT_GATHERING == "smart",
         "gather_when": _conditions(getattr(play, "_included_conditional", None)),
@@ -958,6 +959,11 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         if gather_facts is None and scoped_options:
             result["_gather_setup_scoped"] = scoped_options
             result["_gather_setup_compile_vars"] = play_vars
+    collect_datetime_alias = core_version >= (2, 14) and _references_legacy_datetime(
+        result, play.get_ds(), play_vars, all_vars, manager.extra_vars, filter_inputs,
+    )
+    result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs,
+                                                    datetime_alias=collect_datetime_alias)
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
     lookup_sources = {
@@ -1722,7 +1728,26 @@ def _conditions(value):
     return lowered
 
 
-def _collect_jinja_plugins(play, basedir, filter_dirs=None):
+def _references_legacy_datetime(*sources):
+    """Limit extra filter discovery to the alias named in build-time inputs."""
+    from .runtime import _LEGACY_DATETIME_FILTER
+
+    pending = list(sources)
+    seen = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            if _LEGACY_DATETIME_FILTER in value:
+                return True
+        elif isinstance(value, (dict, list, tuple)) and id(value) not in seen:
+            seen.add(id(value))
+            pending.extend(value)
+            if isinstance(value, dict):
+                pending.extend(value.values())
+    return False
+
+
+def _collect_jinja_plugins(play, basedir, filter_dirs=None, *, datetime_alias=False):
     """Bake Jinja plugins, including the legacy datetime alias's search path."""
     bases = [basedir]
     for role in (getattr(play, "roles", None) or []):
@@ -1738,7 +1763,7 @@ def _collect_jinja_plugins(play, basedir, filter_dirs=None):
                 baked_filter_dirs.add(os.path.realpath(directory))
             plugins.extend(_read_jinja_plugins(directory, kind))
 
-    if _core_version() >= (2, 14):
+    if datetime_alias:
         from ansible.plugins.loader import filter_loader
 
         if filter_dirs is None:
@@ -1774,12 +1799,23 @@ def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
         path = os.path.join(directory, name)
         try:
             if legacy_datetime_only:
-                # Configured paths can contain entries other than source files.
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-                with os.fdopen(fd, encoding="utf-8") as fh:
-                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                        continue
-                    source = fh.read()
+                if name.startswith("."):
+                    continue
+                resolved = os.path.realpath(path)
+                if not _visible_below(resolved, real_dir):
+                    raise OSError("resolved source is outside its visible filter directory")
+                expected = os.stat(resolved, follow_symlinks=False)
+                if not stat.S_ISREG(expected.st_mode):
+                    continue
+                fd = _open_linked_role_source(resolved)
+                try:
+                    opened = os.fstat(fd)
+                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(expected, opened):
+                        raise OSError("filter source changed during lookup")
+                    with os.fdopen(fd, encoding="utf-8", closefd=False) as fh:
+                        source = fh.read()
+                finally:
+                    os.close(fd)
             else:
                 with open(path, encoding="utf-8") as fh:
                     source = fh.read()

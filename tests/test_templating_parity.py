@@ -1484,6 +1484,72 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_does_not_bundle_unused_configured_sources(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+    from ansiroll.loader import parse_playbook
+
+    path = _write(tmp_path, "- hosts: localhost\n  gather_facts: false\n  tasks: [{debug: {msg: fixture}}]\n", {
+        "configured/date_filters.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+
+    plays, _ = parse_playbook(str(path))
+    assert not plays[0]["jinja_plugins"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ selected }}"
+""", {
+        "group_vars/all.yml": """selected: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}" """,
+        "configured/date_filters.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    messages, _ = _ansiroll(playbook, tmp_path)
+    assert messages == ["configured fixture date"]
+
+
+def test_legacy_to_datetime_refuses_uncontained_filter_candidates(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    directory = tmp_path / "configured"
+    directory.mkdir()
+    source = directory / "fixture.py"
+    source.write_text("fixture")
+    original_realpath = os.path.realpath
+
+    def resolve(path, *args, **kwargs):
+        if path == str(source):
+            return str(tmp_path / "outside.py")
+        return original_realpath(path, *args, **kwargs)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("uncontained source path was opened")
+
+    monkeypatch.setattr(loader.os.path, "realpath", resolve)
+    monkeypatch.setattr(loader.os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="cannot bundle filter source"):
+        list(loader._read_jinja_plugins(str(directory), "filter", legacy_datetime_only=True))
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 @pytest.mark.parametrize("use_strategy", [False, True])
 @pytest.mark.parametrize("configured", [False, True])
 def test_legacy_to_datetime_finds_import_root_and_configured_filters(tmp_path, monkeypatch, use_strategy, configured):
