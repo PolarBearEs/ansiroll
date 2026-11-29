@@ -283,6 +283,8 @@ def _shadowed_var_names(plays, *, include_defaults_and_params=False):
             raw_params_is_fact=node.get("set_fact_raw_params_is_fact", False),
         ))
         names.update(_loop_shadowed_names(node))
+        if _has_dynamic_loop_index(node):
+            names.add(None)
     for play in plays:
         if "ordered_vars_file_mutable_names" in play:
             names.update(play["ordered_vars_file_mutable_names"])
@@ -582,6 +584,12 @@ def _loop_shadowed_names(node):
     ))
 
 
+def _has_dynamic_loop_index(node):
+    source = node.get("index_var")
+    return (node.get("type") == "task" and node.get("loop") is not None
+            and isinstance(source, str) and any(start in source for start in ("{{", "{%", "{#")))
+
+
 def _condition_cache_key(condition):
     if isinstance(condition, (str, bool, int, float, type(None))):
         return type(condition).__name__, condition
@@ -614,7 +622,7 @@ def _simplify_when(conditions, variables, templater, stats, cache, shadowed=froz
             continue
         key = _condition_cache_key(condition)
         if key is not None:
-            key = (key, tuple(sorted(shadowed)))
+            key = (key, shadowed)
         if key is not None and key in cache:
             value = cache[key]
         else:
@@ -668,10 +676,14 @@ def _tree_shake_nodes(nodes, variables, templater, stats, cache, recursive_loops
     kept = []
     for node in nodes or []:
         loop_names = enclosing_loops | _loop_shadowed_names(node)
-        possible, remaining = _simplify_when(
-            node.get("when"), variables, templater, stats, cache,
-            loop_names, preserve_errors=handlers,
-        )
+        if any(_has_dynamic_loop_index(child) for child in _walk_play_nodes([{"tasks": [node]}])):
+            # The resolved index can shadow any compile-time variable.
+            possible, remaining = True, node.get("when") or []
+        else:
+            possible, remaining = _simplify_when(
+                node.get("when"), variables, templater, stats, cache,
+                loop_names, preserve_errors=handlers,
+            )
         if not possible:
             stats["removed_nodes"] += 1
             if handlers:
@@ -793,7 +805,7 @@ def _specialize_accelerators(plays, variables, *, group_vars=None):
         legacy_native = _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True
         context = {**variables, "__ansiroll_controller_config": config}
         for node in _walk_play_nodes([play]):
-            if node.get("accelerator") != "dynamic":
+            if node.get("accelerator") != "dynamic" or _has_dynamic_loop_index(node):
                 continue
             args = node.get("args") or {}
             if node.get("loop") is not None and _depends_on_vars(
