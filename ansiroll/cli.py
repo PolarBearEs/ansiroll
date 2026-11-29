@@ -827,26 +827,6 @@ def _shares_open_file_description(first, second):
     return None
 
 
-def _shares_regular_file_cursor(first, second):
-    try:
-        first_offset = os.lseek(first, 0, os.SEEK_CUR)
-        second_offset = os.lseek(second, 0, os.SEEK_CUR)
-        if first_offset != second_offset:
-            return False
-        probe_offset = first_offset - 1 if first_offset else 1
-        os.lseek(first, probe_offset, os.SEEK_SET)
-    except OSError:
-        return None
-    try:
-        # A duplicate follows the seek. Restore the cursor before redirecting
-        # any streams so ordinary writes retain their original position.
-        return os.lseek(second, 0, os.SEEK_CUR) == probe_offset
-    except OSError:
-        return None
-    finally:
-        os.lseek(first, first_offset, os.SEEK_SET)
-
-
 def _copy_log_range(spool, saved, start, end):
     spool.seek(start)
     with open(saved, "wb", closefd=False) as output:
@@ -940,11 +920,10 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
             shared_stdout = fcntl(1, F_GETFL) == fcntl(2, F_GETFL)
         else:
             shared_stdout = _shares_open_file_description(1, 2)
-            if stat.S_ISREG(info.st_mode) and os.name == "posix":
-                if shared_stdout is None:
-                    shared_stdout = _shares_regular_file_cursor(1, 2)
-                if shared_stdout is False:
-                    independent_log = info
+            # With unknown sharing, use separate spools. Probing by moving a
+            # cursor would also move it for any process holding a duplicate.
+            if shared_stdout is False and stat.S_ISREG(info.st_mode) and os.name == "posix":
+                independent_log = info
     with ExitStack() as buffers, ExitStack() as redirects:
         if destinations:
             _reserve_closed_standard_fds(buffers)

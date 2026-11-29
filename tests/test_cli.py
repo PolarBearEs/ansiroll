@@ -493,11 +493,11 @@ with cli._hold_compile_diagnostics(lambda info: False):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
-@pytest.mark.parametrize("identity_query", ["dupfd", "kcmp", "seek"])
-def test_file_compile_preserves_shell_merged_diagnostic_order(monkeypatch, tmp_path, identity_query):
+@pytest.mark.parametrize("identity_query", ["dupfd", "kcmp", "unknown"])
+def test_file_compile_captures_shell_merged_diagnostics(monkeypatch, tmp_path, identity_query):
     import fcntl
 
-    if identity_query != "seek" and not sys.platform.startswith("linux"):
+    if identity_query != "unknown" and not sys.platform.startswith("linux"):
         pytest.skip("requires Linux descriptor identity query")
 
     query = getattr(fcntl, "F_DUPFD_QUERY", 1027)
@@ -509,8 +509,16 @@ import os
 import sys
 from ansiroll import cli
 
-if sys.argv[2] == "seek":
+if sys.argv[2] == "unknown":
     cli._shares_open_file_description = lambda *args: None
+    original_lseek = os.lseek
+
+    def lseek_without_diagnostic_probe(fd, offset, whence):
+        if fd in (1, 2):
+            raise AssertionError("the inherited diagnostic cursor must not be probed")
+        return original_lseek(fd, offset, whence)
+
+    os.lseek = lseek_without_diagnostic_probe
 elif sys.argv[2] == "kcmp":
     original_fcntl = fcntl.fcntl
 
@@ -554,13 +562,17 @@ raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
         subprocess.run([sys.executable, "-c", driver, str(output), identity_query], stdout=stdout,
                        stderr=subprocess.STDOUT, check=True, timeout=10)
     assert output.read_bytes() == b"pass\n"
-    assert log.read_bytes().splitlines()[:4] == [b"existing", b"first", b"second", b"third"]
+    lines = log.read_bytes().splitlines()[:4]
+    assert lines[0] == b"existing"
+    if identity_query == "unknown":
+        assert sorted(lines[1:]) == [b"first", b"second", b"third"]
+    else:
+        assert lines[1:] == [b"first", b"second", b"third"]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
 @pytest.mark.parametrize("mode", ["positioned", "append", "positioned_large", "low_fds"])
-@pytest.mark.parametrize("identity_query", ["kernel", "seek"])
-def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_path, mode, identity_query):
+def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_path, mode):
     if mode == "low_fds" and not sys.platform.startswith("linux"):
         pytest.skip("requires Linux procfs")
     log = tmp_path / "diagnostics"
@@ -572,11 +584,6 @@ def test_compile_diagnostic_capture_preserves_independent_file_write_order(tmp_p
 import os
 import sys
 from ansiroll import cli
-
-if sys.argv[2] == "seek":
-    import ctypes  # The real identity query already imports this before spooling.
-
-    cli._shares_open_file_description = lambda *args: None
 
 if sys.argv[1] == "positioned_large":
     import resource
@@ -595,9 +602,9 @@ with cli._hold_compile_diagnostics(lambda info: False):
 """
     open_mode = "ab" if mode == "append" else "r+b"
     with log.open(open_mode) as stdout, log.open(open_mode) as stderr:
-        if identity_query == "kernel" and cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
+        if cli._shares_open_file_description(stdout.fileno(), stderr.fileno()) is None:
             pytest.skip("the OS cannot verify independent open file descriptions")
-        subprocess.run([sys.executable, "-c", driver, mode, identity_query], stdout=stdout, stderr=stderr,
+        subprocess.run([sys.executable, "-c", driver, mode], stdout=stdout, stderr=stderr,
                        check=True, timeout=10)
         if mode == "append":
             assert log.read_bytes() == b"originalerroutend"
