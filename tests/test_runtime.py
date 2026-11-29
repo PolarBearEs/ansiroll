@@ -1922,7 +1922,8 @@ def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
     assert inputs == {"fixture": "value"}
 
 
-def test_legacy_setup_uses_baked_lookup_plugin(capsys):
+def test_legacy_setup_uses_baked_lookup_plugin(capsys, monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError
 
     runtime = Runtime({}, "", {})
@@ -1947,6 +1948,18 @@ class LookupModule:
         runtime.template("{{ query('fixture_literal', 'bad') is none }}", scope)
     with pytest.raises(_SetupLookupError, match="lookup plugin 'dict' failed"):
         runtime.template("{{ query('dict', 'bad') is none }}", scope)
+
+
+def test_modern_baked_lookup_receives_allow_unsafe(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+
+    def lookup(terms, variables, *, allow_unsafe):
+        return [allow_unsafe]
+
+    runtime.templater._lookup_loaded["fixture_unsafe"] = lookup
+    assert runtime.template("{{ query('fixture_unsafe', allow_unsafe=true, errors='ignore', wantlist=true) }}",
+                            runtime.ctx()) == [True]
 
 
 def test_delegated_fact_writes_share_implicit_localhost_aliases():
