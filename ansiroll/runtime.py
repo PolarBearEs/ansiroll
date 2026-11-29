@@ -2013,6 +2013,10 @@ _ANSIBLE_TESTS = {
 }
 
 
+_FIRST_FOUND_FILE_OPTIONS = ("files", "paths")
+_FIRST_FOUND_OPTIONS = _FIRST_FOUND_FILE_OPTIONS + ("skip",)
+
+
 def _first_found_uses_options(terms):
     return _core_at_least(2, 12) and (
         not _core_at_least(2, 16) or _core_at_least(2, 17) or not terms
@@ -2022,11 +2026,11 @@ def _first_found_uses_options(terms):
 def _first_found_embedded_templates(call):
     nodes = jinja2.nodes
     args = call.args[1:]
-    # Modern Core treats filenames and paths passed as plugin options as literal text.
+    # Modern Core uses plugin options directly after Jinja evaluates the call.
     use_options = _first_found_uses_options(args)
     legacy_options = not _core_at_least(2, 19)
     options = (keyword.value for keyword in call.kwargs
-               if use_options and (keyword.key not in ("files", "paths") or legacy_options))
+               if use_options and (legacy_options or keyword.key not in _FIRST_FOUND_OPTIONS))
     for arg in [*args, *options]:
         literals = (arg,) if isinstance(arg, nodes.Const) else arg.find_all(nodes.Const)
         for literal in literals:
@@ -2062,11 +2066,13 @@ def _first_found_vars_file(args, kwargs, selector):
         kwargs = {}
     _fail_on_undef((args, dict(kwargs)))
     skip = kwargs.get("skip", False)
-    lazy_skip = _core_at_least(2, 19)
-    if not lazy_skip:
-        skip = _boolean(skip, strict=True)
-    path_option = kwargs.get("paths")
-    paths = tuple(split_terms((_first_found_list_option(() if path_option is None else path_option),), "[,:;]"))
+    modern_options = _core_at_least(2, 19)
+    if not modern_options:
+        skip = _boolean(skip, reject_unhashable=True)
+    path_option = kwargs.get("paths", ())
+    if path_option is None and _core_at_least(2, 14):
+        path_option = ()
+    paths = tuple(split_terms((_first_found_list_option(path_option),), "[,:;]"))
     files = _first_found_list_option(kwargs.get("files", ()))
     if not modern and args and (paths or files):
         filenames = [tuple(split_terms((files,), "[,;]"))]
@@ -2130,7 +2136,7 @@ def _first_found_vars_file(args, kwargs, selector):
                     if not covered:
                         # We cannot rule this root out before trying a later one.
                         raise ValueError("first_found selected a path outside the vars_files bundle: %r" % candidate)
-    if lazy_skip:
+    if modern_options:
         # Core reads the config boolean only after searching the candidates.
         skip = _boolean(skip)
     if skip and (modern or args):
@@ -4738,9 +4744,10 @@ class _Templater:
             modeled_first_found = selector and name == selector["plugin"]
             legacy_first_found = modeled_first_found and not _core_at_least(2, 19)
             if modeled_first_found and not _first_found_uses_options(a):
-                k = {key: value for key, value in k.items() if key not in ("files", "paths", "skip")}
+                k = {key: value for key, value in k.items() if key not in _FIRST_FOUND_OPTIONS}
             a = tuple(self._template_lookup_term(v) for v in a)
-            k = {key: value if modeled_first_found and key in ("files", "paths") else self._template_lookup_arg(value)
+            raw_options = _FIRST_FOUND_FILE_OPTIONS if legacy_first_found else _FIRST_FOUND_OPTIONS
+            k = {key: value if modeled_first_found and key in raw_options else self._template_lookup_arg(value)
                  for key, value in k.items()}
             if legacy_first_found:
                 # Core renders positional terms before entering the plugin.

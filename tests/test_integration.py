@@ -399,7 +399,10 @@ def test_first_found_vars_files_normalizes_string_options(tmp_path):
     assert runtime.vars["selected"] == "production"
 
 
-@pytest.mark.parametrize("case", ["ignored-options", "invalid-skip", "filename-separators", "null-paths", "null-path-alias"])
+@pytest.mark.parametrize("case", [
+    "ignored-options", "invalid-skip", "literal-skip", "evaluated-skip",
+    "filename-separators", "scalar-filenames", "scalar-semicolon", "null-paths", "null-path-alias",
+])
 def test_first_found_vars_files_replays_plugin_option_semantics(tmp_path, case):
     from ansiroll.loader import _core_version, _gather_timeout_dependencies
     from ansiroll.runtime import VarsFilesError
@@ -408,16 +411,28 @@ def test_first_found_vars_files_replays_plugin_option_semantics(tmp_path, case):
     core = _core_version()
     if case == "ignored-options" and core != (2, 16):
         pytest.skip("only Core 2.16 ignores options when given positional terms")
-    if case != "ignored-options" and core < (2, 19):
+    if core < (2, 12):
+        pytest.skip("Core ignores these keyword options")
+    if core < (2, 19) and case in (
+            "filename-separators", "scalar-filenames", "scalar-semicolon", "literal-skip", "evaluated-skip"):
         pytest.skip("test covers modern first_found plugin options")
+
+    filenames = "files=[profile ~ '.yml']" if core == (2, 16) else "[profile ~ '.yml']"
     arguments = {
         "ignored-options": "[profile ~ '.yml'], skip='{{ ignored / 0 }}', paths='{{ 1 / 0 }}'",
-        "invalid-skip": "[profile ~ '.yml'], skip='invalid'",
+        "invalid-skip": filenames + ", skip='invalid'",
+        "literal-skip": filenames + ", skip='{{ ignored / 0 }}'",
+        "evaluated-skip": filenames + ", skip=ignored / 0",
         "filename-separators": "files=[profile ~ ',missing.yml;prod.yml']",
-        "null-paths": "files=[profile ~ '.yml'], paths=none",
-        "null-path-alias": "files=[profile ~ '.yml'], paths=search_dirs",
+        "scalar-filenames": """files=profile ~ '.missing.yml, "prod' ~ '.yml"'""",
+        "scalar-semicolon": "files=profile ~ '.missing.yml; prod.yml'",
+        "null-paths": filenames + ", paths=none",
+        "null-path-alias": filenames + ", paths=search_dirs",
     }
-    (tmp_path / "prod.yml").write_text("selected: production\n")
+    candidate = tmp_path / (" prod.yml" if case == "scalar-semicolon" else "prod.yml")
+    candidate.write_text("selected: production\n")
+    if case == "scalar-semicolon":
+        (tmp_path / "prod.yml").write_text("selected: wrong\n")
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
@@ -429,13 +444,9 @@ def test_first_found_vars_files_replays_plugin_option_semantics(tmp_path, case):
   tasks:
     - assert: {that: selected == 'production'}
 """.replace("ARGUMENTS", arguments[case]))
-    extra = {"profile": "missing" if case == "filename-separators" else "prod"}
-    if case == "ignored-options":
+    extra = {"profile": "missing" if case in ("filename-separators", "scalar-filenames", "scalar-semicolon") else "prod"}
+    if case in ("ignored-options", "literal-skip", "evaluated-skip"):
         extra["ignored"] = 1
-        expression = "{{ lookup('first_found', %s) }}" % arguments[case]
-        scope, names = _gather_timeout_dependencies(expression, extra, selector=True, allow_controller=True)
-        assert scope == {"profile": "prod"}
-        assert names == {"profile"}
 
     def native(inputs):
         return subprocess.run(
@@ -444,20 +455,36 @@ def test_first_found_vars_files_replays_plugin_option_semantics(tmp_path, case):
         )
 
     control = native(extra)
-    assert control.returncode == 0, control.stdout + control.stderr
+    native_error = ("division by zero" if case == "evaluated-skip" else
+                    "NoneType" if core < (2, 14) and case in ("null-paths", "null-path-alias") else None)
+    if native_error is not None:
+        assert control.returncode != 0 and native_error in control.stdout + control.stderr
+    else:
+        assert control.returncode == 0, control.stdout + control.stderr
     if case == "invalid-skip":
         miss = native({"profile": "missing"})
         assert miss.returncode != 0 and "No file was found" in miss.stdout + miss.stderr
 
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
-    (tmp_path / "prod.yml").unlink()
+    candidate.unlink()
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars=extra)
-    runtime.run_play(plan)
-    assert not runtime.failed
+    if native_error is not None:
+        error = "filenames and paths must be strings" if native_error == "NoneType" else native_error
+        with pytest.raises(VarsFilesError, match=error):
+            runtime.run_play(plan)
+    else:
+        runtime.run_play(plan)
+        assert not runtime.failed
     if case == "invalid-skip":
         runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"profile": "missing"})
         with pytest.raises(VarsFilesError, match="No file was found"):
             runtime.run_play(plan)
+    if case in ("ignored-options", "literal-skip", "evaluated-skip"):
+        expression = "{{ lookup('first_found', %s) }}" % arguments[case]
+        scope, names = _gather_timeout_dependencies(expression, extra, selector=True, allow_controller=True)
+        expected = extra if case == "evaluated-skip" else {"profile": extra["profile"]}
+        assert scope == expected
+        assert names == set(expected)
 
 
 @pytest.mark.parametrize(("arguments", "minimum", "matches"), [

@@ -1488,9 +1488,26 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
             return patterns
         raise ValueError("unmodeled first_found filename")
 
+    # Keep dynamic operands distinct while normalizing the whole scalar
+    # option. NUL cannot occur in a filename and is removed before globbing.
+    dynamic_part = "\0"
+
+    def scalar_option_text(term):
+        if isinstance(term, nodes.Const) and isinstance(term.value, str) and dynamic_part not in term.value:
+            return term.value
+        if isinstance(term, nodes.Name):
+            return basedir if term.name == "playbook_dir" else dynamic_part
+        if isinstance(term, nodes.Add):
+            return scalar_option_text(term.left) + scalar_option_text(term.right)
+        if isinstance(term, nodes.Concat):
+            return "".join(scalar_option_text(part) for part in term.nodes)
+        raise ValueError("unmodeled first_found scalar option")
+
     def option_patterns(term, separators):
-        if isinstance(term, nodes.Const) and isinstance(term.value, str):
-            return [pattern for value in _first_found_list_option(term.value)
+        if isinstance(term, (nodes.Add, nodes.Concat)) or (
+                isinstance(term, nodes.Const) and isinstance(term.value, str)):
+            members = _first_found_list_option(scalar_option_text(term))
+            return [pattern.replace(dynamic_part, "*") for value in members
                     for pattern in term_patterns(nodes.Const(value), separators, keyword=True)]
         return term_patterns(term, separators, keyword=True)
 
@@ -1524,11 +1541,14 @@ def _vars_first_found_patterns(source, basedir, allow_short_name):
         else:
             separator = "[;,]" if modern else None
             filenames = [pattern for term in terms for pattern in term_patterns(term, separator)]
+        plugin = call.args[0].value
         paths = options.get("paths")
         if isinstance(paths, nodes.Const) and paths.value is None:
+            if core < (2, 14):
+                # Keep replay enabled so it reports the invalid option.
+                return plugin, [], named_homes
             paths = None
         directories = option_patterns(paths, "[,:;]") if paths is not None else []
-        plugin = call.args[0].value
         if not modern and not use_file_option:
             return plugin, [expand_home(filename) for filename in filenames], named_homes
         if option_can_be_empty(paths):
