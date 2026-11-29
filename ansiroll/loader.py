@@ -1285,8 +1285,9 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return _UNRESOLVED_SELECTOR_KEY
         return literal_scalar(node)
 
-    def values(inputs, bindings, unreachable, *, containers=False, trace=False, macro_options=False):
+    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
+        bindings, unreachable, value_branches = analysis
         empty = frozenset()
         pending = [(node, (), empty) for node in inputs]
         visited = {}
@@ -1308,6 +1309,16 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             elif isinstance(node, nodes.CondExpr):
                 for arm, chosen in ((node.expr1, True), (node.expr2, False)):
                     required = branch_decision(node.test, chosen, bindings) if trace else empty
+                    selected = merge_projection_decisions(decisions, required)
+                    if selected is not None:
+                        pending.append((arm, members, selected))
+            elif isinstance(node, (nodes.And, nodes.Or)):
+                forced = value_branches.get(id(node))
+                short_circuit = isinstance(node, nodes.Or)
+                for arm, chosen in ((node.left, short_circuit), (node.right, not short_circuit)):
+                    if forced is not None and arm is not forced:
+                        continue
+                    required = branch_decision(node.left, chosen, bindings) if trace else empty
                     selected = merge_projection_decisions(decisions, required)
                     if selected is not None:
                         pending.append((arm, members, selected))
@@ -1355,14 +1366,15 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return frozenset(((test.name, value),))
         return frozenset()
 
-    def output_projections(body, bindings, unreachable, unknown, combine, authored=None):
+    def output_projections(body, analysis, unknown, combine, authored=None):
         # Static output is inserted where the template emits it, so quoting and
         # escaping in the surrounding expression still determine its meaning.
+        bindings, unreachable, _ = analysis
         segments = []
         empty = frozenset()
 
         def project(body):
-            return output_projections(body, bindings, unreachable, unknown, combine, authored)
+            return output_projections(body, analysis, unknown, combine, authored)
 
         def with_decisions(body, required):
             if required is not None:
@@ -1382,7 +1394,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                             authored.add(part.data)
                         continue
                     alternatives = {}
-                    for value, decisions in values((part,), bindings, unreachable, trace=True):
+                    for value, decisions in values((part,), analysis, trace=True):
                         scalar = literal_scalar(value)
                         text = str(scalar) if isinstance(scalar, (bool, str, int, float)) else unknown
                         alternatives[text, decisions] = None
@@ -1415,20 +1427,13 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 segments.append(((unknown, empty),))
         return combine(segments)
 
-    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False):
+    def bounded_projections(segments, truncated, *, required=frozenset()):
         # Limit viable prefixes at each step. Filtering a Cartesian product
         # after generation would still visit exponentially many conflicts.
         outputs = [("", required)]
         for choices in segments:
-            if spread:
-                # Extend every prior prefix before retrying any of them.
-                # Rotate the first choice to retain alternatives in this guard too.
-                candidates = ((prefix, choices[(index + rank) % len(choices)])
-                              for rank in range(len(choices)) for index, prefix in enumerate(outputs))
-            else:
-                candidates = product(outputs, choices)
             extended = {}
-            for (prefix, decisions), (suffix, required) in candidates:
+            for (prefix, decisions), (suffix, required) in product(outputs, choices):
                 merged = merge_projection_decisions(decisions, required)
                 if merged is not None:
                     extended[prefix + suffix, merged] = None
@@ -1442,7 +1447,12 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         outputs = {}
 
         def complete(segments, decisions):
-            # Keep all occurrences of the same selector consistent.
+            # Apply forced choices first, including constraints in the suffix.
+            for choices in segments:
+                if len(choices) == 1:
+                    decisions = merge_projection_decisions(decisions, choices[0][1])
+                    if decisions is None:
+                        return None
             parts = []
             for choices in segments:
                 for text, required in choices:
@@ -1455,13 +1465,29 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     return None
             return "".join(parts), decisions
 
-        # The first bounded sample can fill up with suffix alternatives
-        # before it combines several guards on the left of an authored call.
-        # Give each authored call an initial sample before varying its prefix.
+        boolean = r"(?:true|false|True|False)"
+        conjunction = re.compile(rf"\s*(?:(?:{boolean}|\(\s*{boolean}\s*\))\s+and(?:\s+|$))*")
+        false_guard = re.compile(r"\b(?:false|False)\b")
+
+        def viable_conjunction(segments):
+            # When the entire prefix consists of literal conjunctions, leave
+            # the lookup reachable by selecting the non-blocking arms first.
+            result = []
+            for choices in segments:
+                if any(not conjunction.fullmatch(text) for text, _ in choices):
+                    return None
+                result.append(tuple(choice for choice in choices if not false_guard.search(choice[0])))
+            return result
+
+        # Witness one compatible projection per authored call before spending
+        # the sample budget on alternative prefixes. The normal parser still
+        # decides whether the call is reachable in the complete expression.
         authored_seeds = [(index, choice) for index, choices in enumerate(segments)
                           for choice in choices if _LOOKUP_CALL_TEXT.search(choice[0])]
         for index, seed in authored_seeds:
-            choices = [*segments[:index], (seed,), *segments[index + 1:]]
+            prefix = segments[:index]
+            viable = viable_conjunction(prefix)
+            choices = [*(prefix if viable is None else viable), (seed,), *segments[index + 1:]]
             projection = complete(choices, seed[1])
             if projection is not None:
                 outputs[projection] = None
@@ -1470,12 +1496,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         def prefix_projections(index, seed):
             text, required = seed
-            prefixes = bounded_projections(segments[:index], [], required=required, spread=True)
-            # Alternate the ends so a late variant of an early guard can
-            # enter the sample before suffix-only differences use the cap.
-            for rank in range(len(prefixes)):
-                position = rank // 2 if rank % 2 == 0 else len(prefixes) - 1 - rank // 2
-                prefix, decisions = prefixes[position]
+            for prefix, decisions in bounded_projections(segments[:index], [], required=required):
                 tail = complete(segments[index + 1:], decisions)
                 if tail is not None:
                     suffix, selected = tail
@@ -1545,8 +1566,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     for literal in tree.find_all(nodes.Const):
                         if isinstance(literal.value, str) and projected_unknown in literal.value:
                             literal.value = _UNRESOLVED_SELECTOR_KEY
+                value_branches = {}
                 bindings, unreachable, calls, _, _ = _selector_scope(
-                    tree, {}, retain_mutable=True, lookup_inputs=True)
+                    tree, {}, retain_mutable=True, lookup_inputs=True, value_branches=value_branches)
+                analysis = bindings, unreachable, value_branches
             except (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error):
                 if lexical_fallback:
                     # Interpolation may supply syntax rather than a value.
@@ -1562,14 +1585,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     condition = issubclass(evaluate_output, _LookupCondition)
                     if not condition or not _WHOLE_CONDITIONAL_TEMPLATE.match(source):
                         truncated = []
-                        outputs = output_projections(tree.body, bindings, unreachable, unknown,
+                        outputs = output_projections(tree.body, analysis, unknown,
                                                      lambda segments: bounded_projections(segments, truncated))
                         templates.extend(("{{ " + expression + " }}", env, False, first_term_only,
                                           (unknown, True, None)) for expression, _ in outputs)
                         if truncated:
                             authored = set()
                             representatives = output_projections(
-                                tree.body, bindings, unreachable, unknown, representative_projections, authored)
+                                tree.body, analysis, unknown, representative_projections, authored)
                             terms = frozenset(term for part in authored
                                               for term in projected_first_terms("{{ " + part + " }}", unknown,
                                                                                whole=True))
@@ -1584,9 +1607,9 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     accepts_list = issubclass(evaluate_output, _LookupAssertion) or (
                         condition and _core_version() < (2, 19))
                     if accepts_list and len(tree.body) == 1 and len(output) == 1:
-                        for part in values(output, bindings, unreachable):
+                        for part in values(output, analysis):
                             if isinstance(part, (nodes.List, nodes.Tuple)):
-                                for item in values(part.items, bindings, unreachable, containers=True):
+                                for item in values(part.items, analysis, containers=True):
                                     if isinstance(item, nodes.Const) and isinstance(item.value, str):
                                         templates.append((item.value, env, evaluate_output, first_term_only, None))
                 elif (all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)
@@ -1610,17 +1633,17 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     continue
                 positional = list(call.args[1:])
                 if call.args and call.dyn_args is not None:
-                    for expansion in values((call.dyn_args,), bindings, unreachable):
+                    for expansion in values((call.dyn_args,), analysis):
                         if isinstance(expansion, (nodes.List, nodes.Tuple)):
                             positional.extend(expansion.items)
                 # The runtime templates string terms and option values before dispatch.
                 inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
                 if call.dyn_kwargs is not None:
-                    for expansion in values((call.dyn_kwargs,), bindings, unreachable, macro_options=True):
+                    for expansion in values((call.dyn_kwargs,), analysis, macro_options=True):
                         if isinstance(expansion, nodes.Dict):
                             inputs.extend(pair.value for pair in expansion.items)
                 if allowed_terms is None:
-                    for arg in values(inputs, bindings, unreachable, containers=True, macro_options=True):
+                    for arg in values(inputs, analysis, containers=True, macro_options=True):
                         if isinstance(arg, nodes.Const) and _is_templated(arg.value):
                             templates.append((arg.value, env, False, first_term_only or rebound, None))
                 if (not call.args or not isinstance(call.args[0], nodes.Const)
@@ -1630,7 +1653,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 if plugin in names:
                     pattern = _CONTROLLER_LOOKUP_TERMS[plugin]
                     terms = call.args[1:2] if first_term_only or rebound else positional
-                    names[plugin].update(arg.value for arg in values(terms, bindings, unreachable)
+                    names[plugin].update(arg.value for arg in values(terms, analysis)
                                          if isinstance(arg, nodes.Const)
                                          and isinstance(arg.value, str) and pattern.fullmatch(arg.value)
                                          and (allowed_terms is None or (plugin, arg.value) in allowed_terms))

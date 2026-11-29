@@ -440,23 +440,39 @@ def test_controller_lookup_names_combines_guards_before_an_authored_overflow_loo
     }
 
 
-@pytest.mark.parametrize(("guarded", "prefix_count"), [(False, 6), (True, 6), (True, 7)],
-                         ids=["plain", "short-circuit", "short-circuit-overflow"])
-def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(guarded, prefix_count):
+@pytest.mark.parametrize(("prefix_count", "blocking", "suffix_count"), [
+    (6, (), 7), (6, (0,), 7), (7, (0,), 7), (6, (2, 4), 2), (9, (2, 4, 7), 2),
+], ids=["plain", "short-circuit", "short-circuit-overflow", "multiple-guards", "multiple-guards-overflow"])
+def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(prefix_count, blocking, suffix_count):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
 
-    prefix = "{% if pre_INDEX %}true and {% else %}(true) and {% endif %}"
+    prefix = "{% if pre_INDEX %}FIRST and {% else %}(true) and {% endif %}"
     term = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
             "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
     suffix = "{% if tail_INDEX %} and true{% else %} and (true){% endif %}"
-    first = prefix.replace("INDEX", "0")
-    if guarded:
-        first = first.replace("%}true and", "%}false and")
-    source = first + "".join(prefix.replace("INDEX", str(i)) for i in range(1, prefix_count)) + term
-    source += "".join(suffix.replace("INDEX", str(i)) for i in range(7))
+    source = "".join(prefix.replace("INDEX", str(i)).replace("FIRST", "false" if i in blocking else "true")
+                     for i in range(prefix_count)) + term
+    source += "".join(suffix.replace("INDEX", str(i)) for i in range(suffix_count))
     assert _controller_lookup_names(_lookup_expression_source(source)) == {
         "env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set(),
     }
+
+
+@pytest.mark.parametrize("guard_count", [6, 9])
+def test_controller_lookup_names_finds_a_viable_conjunction_prefix(guard_count):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if enabled_INDEX %}THEN and {% else %}ELSE and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index))
+                     .replace("THEN", "true" if index in (2, 4) else "false")
+                     .replace("ELSE", "false" if index in (2, 4) else "true")
+                     for index in range(guard_count))
+    choice = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
+              "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
+    suffix = ("{% if tail_a %} and true{% else %} and (true){% endif %}"
+              "{% if tail_b %} and true{% else %} and (true){% endif %}")
+    names = _controller_lookup_names(_lookup_expression_source(prefix + choice + suffix))
+    assert names == {"env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set()}
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
@@ -618,6 +634,47 @@ def test_controller_lookup_names_reads_authored_defaults_for_omitted_macro_argum
     template = """{% macro read(fallback="{{ lookup('env', 'SYNTHETIC_NEEDED') }}") %}
        {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}{{ CALL }}"""
     assert _controller_lookup_names(template.replace("CALL", call)) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize(("definitions", "call", "expected"), [
+    ("""{% macro forward() %}{{ read() }}{% endmacro %}
+       {% if select %}{% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+       {% endmacro %}{% else %}
+       {% macro read(fallback=SECOND) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+       {% endmacro %}{% endif %}""", "forward()", {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}),
+    ("""{% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+       {% set alias = read %}
+       {% macro read(fallback=SECOND) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}""",
+     "alias()", {"SYNTHETIC_FIRST"}),
+    ("""{% macro forward() %}{% set alias = read %}{{ alias() }}{% endmacro %}
+       {% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}""",
+     "forward()", {"SYNTHETIC_FIRST"}),
+], ids=["forwarded-variants", "assignment-time-alias", "forwarded-local-alias"])
+def test_controller_lookup_names_follows_reachable_macro_bindings(definitions, call, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    for name in ("FIRST", "SECOND"):
+        definitions = definitions.replace(name, '"{{ lookup(\'env\', \'SYNTHETIC_%s\') }}"' % name)
+    source = definitions + "{{ " + call + " }}"
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("prefix", "default", "expected"), [
+    ("", "fallback or RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "fallback and RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "LEFT and RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "LEFT or RIGHT", {"SYNTHETIC_LEFT"}),
+    ("{% set enabled = false %}", "enabled and RIGHT", set()),
+    ("{% set enabled = true %}", "enabled or RIGHT", set()),
+    ("{% set alias = LEFT %}", "alias and RIGHT", {"SYNTHETIC_RIGHT"}),
+], ids=["unknown-or", "unknown-and", "truthy-and", "truthy-or", "false-and", "true-or", "literal-alias"])
+def test_controller_lookup_names_follows_short_circuit_defaults(prefix, default, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=" + default + ") }}"
+    for name in ("LEFT", "RIGHT"):
+        source = source.replace(name, '"{{ lookup(\'env\', \'SYNTHETIC_%s\') }}"' % name)
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
 
 
 def test_controller_lookup_names_uses_effective_template_lexer_options():

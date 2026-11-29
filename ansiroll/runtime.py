@@ -392,7 +392,7 @@ class _LateMacroLookupBinding:
         self.sources = set()
 
 
-def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False):
+def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False, value_branches=None):
     nodes = jinja2.nodes
     bindings = {}
     unreachable = set()
@@ -492,30 +492,46 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if position >= positional and name not in supplied:
                 binding.sources.add(value)
 
+    def macro_targets(sources):
+        macros = set()
+        deferred = set()
+        pending = list(sources)
+        seen = set()
+        while pending:
+            source = pending.pop()
+            if id(source) in seen:
+                continue
+            seen.add(id(source))
+            if isinstance(source, nodes.Macro):
+                macros.add(source)
+            elif isinstance(source, nodes.Name):
+                # Assignments bind the value visible when their RHS is evaluated.
+                pending.extend(bindings.get(id(source), {}).get(source.name, ()))
+            elif isinstance(source, _LateMacroLookupBinding):
+                deferred.add(source)
+        return macros, deferred
+
     def record_macro_call(call, names):
         if not isinstance(call.node, nodes.Name):
             return
-        targets = names.get(call.node.name, external)
-        local_targets = targets - {None}
-        if len(local_targets) != 1:
-            return
-        target, = local_targets
+        targets, deferred = macro_targets(names.get(call.node.name, ()))
         if active_macro is not None:
-            deferred = closure_bindings[id(active_macro)][0].get(call.node.name)
-            if target is deferred or (None in targets and isinstance(target, nodes.Macro)):
-                # The closure may call a macro defined or rebound later in
-                # its lexical scope. Resolve the name when the closure runs.
-                forwarded_calls.setdefault(id(active_macro), []).append(call)
-                return
-        if None in targets or not isinstance(target, nodes.Macro):
-            return
-        pending = [(call, target)]
+            _, owner_frames = closure_positions[id(active_macro)]
+            outer = {target for target in targets
+                     if any(frame is closure_positions[id(target)][1][-1] for frame in owner_frames)}
+            rebound, _ = closure_bindings[id(active_macro)]
+            references = tuple(name for name, binding in rebound.items() if binding in deferred)
+            if outer or references:
+                forwarded_calls.setdefault(id(active_macro), []).append((call, outer, references))
+                targets -= outer
+        pending = [(call, target) for target in targets]
         visited = set()
         while pending:
             invocation, macro = pending.pop()
-            if id(invocation) in visited:
+            key = id(invocation), id(macro)
+            if key in visited:
                 continue
-            visited.add(id(invocation))
+            visited.add(key)
             _, definition_frames = closure_positions[id(macro)]
             defining_frame = definition_frames[-1]
             definition = active_frame_names.get(id(defining_frame))
@@ -525,12 +541,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             for name, binding in rebound.items():
                 binding.sources.update(definition.get(name, ()))
             record_macro_defaults(invocation, defaults)
-            for forwarded in forwarded_calls.get(id(macro), ()):
-                callees = definition.get(forwarded.node.name, ())
-                if len(callees) == 1:
-                    callee, = callees
-                    if isinstance(callee, nodes.Macro):
-                        pending.append((forwarded, callee))
+            for forwarded, known, references in forwarded_calls.get(id(macro), ()):
+                callees, _ = macro_targets(source for name in references for source in definition.get(name, ()))
+                pending.extend((forwarded, callee) for callee in known | callees)
 
     def visit(node, names, top=None):
         if not lookup_inputs:
@@ -603,6 +616,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             visit(node.left, names, top)
             left = branch_value(node.left, names)
             short_circuit_on = isinstance(node, nodes.Or)
+            if value_branches is not None and left is not None:
+                value_branches[id(node)] = node.left if left is short_circuit_on else node.right
             if left is short_circuit_on:
                 unreachable.add(id(node.right))
             else:
