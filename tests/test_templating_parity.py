@@ -1112,6 +1112,35 @@ DEFINITIONS  module_defaults:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves bare file arguments from vars files")
+def test_legacy_setup_captures_plain_alternate_filename(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  module_defaults:
+    COPY_ACTION:
+      content: '{% set unused = query("file", path_name) %}fixture'
+  tasks:
+    - debug: {msg: gathered}
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
+        "config-dev.yml": "path_name: build.txt\n",
+        "config-prod.yml": "path_name: launch.txt\n",
+        "files/build.txt": "build fixture\n",
+        "files/launch.txt": "launch fixture\n",
+    })
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"build.txt", "launch.txt"}
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(path))[0])
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                            env={**_env(), "ANSIROLL_EXTRA_VARS": '{"profile":"prod"}'},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("merge", [False, True], ids=["replace", "merge"])
 def test_implicit_setup_does_not_capture_shadowed_vars_file_lookups(tmp_path, monkeypatch, merge):
     monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge" if merge else "replace")
