@@ -5205,7 +5205,7 @@ class _Templater:
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
                 )
             except Exception as e:
-                if not has_lookup:
+                if not (has_lookup or padded_inline):
                     raise
                 return _captured_jinja_error(e)
         try:

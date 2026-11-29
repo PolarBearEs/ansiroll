@@ -3384,6 +3384,21 @@ def test_literal_false_when_short_circuits_undefined_loop_once():
     assert rt.vars["result"]["skipped"] is True
 
 
+
+@pytest.mark.parametrize("source", ["{{ 1 / 0 }}", "{{ 1 / 0 }} ", " {{ 1 / 0 }}"])
+def test_inline_expression_error_identifies_task_argument(source):
+    from ansiroll.runtime import _core_at_least
+
+    task = _task("1", "bad payload", "debug", args={"msg": source})
+    _rt, frames = run([task])
+    assert frames[0]["status"] == "failed"
+    message = frames[0]["result"]["msg"]
+    assert "division by zero" in message
+    assert "ZeroDivisionError" not in message
+    if _core_at_least(2, 19):
+        assert "msg" in message
+
+
 def test_literal_false_when_does_not_hide_loop_evaluation_error():
     task = _task("1", "broken loop", "debug", loop="{{ [1 / divisor] }}",
                  vars={"divisor": 0}, when=[False])
