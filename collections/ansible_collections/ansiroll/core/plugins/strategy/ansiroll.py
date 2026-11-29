@@ -1049,11 +1049,17 @@ class StrategyModule(StrategyBase):
             concrete.loop_with = None
             concrete.register = None
             concrete.notify = []
-            for keyword in ("check_mode", "become", "no_log"):
+            # On older Core, copy reads the PlayContext flags, which
+            # TaskExecutor resolves separately from the task's final flags.
+            preserve_copy_flags = local_delegate_only and _core_version() < (2, 17)
+            for keyword in ("become", "no_log"):
                 if keyword in frame:
                     setattr(concrete, keyword, frame[keyword])
-            if "diff_mode" in frame:
-                concrete.diff = frame["diff_mode"]
+            if not preserve_copy_flags:
+                if "check_mode" in frame:
+                    concrete.check_mode = frame["check_mode"]
+                if "diff_mode" in frame:
+                    concrete.diff = frame["diff_mode"]
             # The agent applies the original retry policy around each controller call.
             concrete.retries = 0
             concrete.until = []

@@ -13,6 +13,7 @@ This module runs only at compile time (it imports ansible-core).
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 
 from .compat import build_module, find_module, make_templar
@@ -50,15 +51,24 @@ class ModuleEmbedder:
                 "supported in v1)" % action
             )
 
-        cache_key = (
-            self.python_interpreter,
-            os.path.realpath(path),
-            fqcn,
-        )
+        module_name = fqcn
+        canonical_path = os.path.realpath(path)
+        if action == "ansible.legacy.copy":
+            from .loader import _core_version
+
+            if _core_version() < (2, 19):
+                builtin_path, _ = find_module("ansible.builtin.copy")
+                if builtin_path and canonical_path != os.path.realpath(builtin_path):
+                    # Core can package both files as ansible.modules.copy and
+                    # then reuse the wrong ZIP from its AnsiballZ cache.
+                    identity = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()
+                    module_name = "_ansiroll_legacy_copy_" + identity
+
+        cache_key = (self.python_interpreter, canonical_path, module_name)
         meta = self._canonical_cache.get(cache_key)
         if meta is None:
             wrapper_bytes, profile = build_module(
-                module_name=fqcn,
+                module_name=module_name,
                 module_path=path,
                 templar=self.templar,
                 task_vars={"ansible_python_interpreter": self.python_interpreter},

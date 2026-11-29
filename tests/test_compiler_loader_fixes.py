@@ -3977,6 +3977,44 @@ def test_strategy_delegated_legacy_copy_uses_the_controller_search_path(tmp_path
         controller.unlink()
 
 
+@pytest.mark.parametrize("keyword", ["check_mode", "diff"])
+def test_strategy_delegated_legacy_copy_preserves_native_play_context(tmp_path, monkeypatch, keyword):
+    from ansiroll.loader import _core_version
+
+    if not (2, 16) <= _core_version() < (2, 17):
+        pytest.skip("Core 2.16 copy reads the play context before task flag validation")
+    monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "0")
+    check = keyword == "check_mode"
+    inherited = "false" if check else "true"
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - block:
+        - ansible.legacy.copy:
+            content: synthetic fixture
+            dest: "{{ playbook_dir }}/copied.txt"
+          delegate_to: localhost
+          KEYWORD: "{{ omit }}"
+          register: copied
+      KEYWORD: INHERITED
+""".replace("KEYWORD", keyword).replace("INHERITED", inherited)
+    if not check:
+        play += """    - assert:
+        that: copied.diff | default([]) | length == 0
+"""
+    _write(tmp_path, {"play.yml": play})
+    target = tmp_path / "copied.txt"
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        if not check:
+            target.write_text("initial synthetic fixture")
+        _ansible(tmp_path / "play.yml", *(("--check",) if check else ()), strategy=strategy, returncode=0)
+        if check:
+            assert not target.exists(), strategy
+        else:
+            assert target.read_text() == "synthetic fixture"
+
+
 def test_strategy_delegated_legacy_copy_resolves_controller_lookups_once(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "0")
     plugins = tmp_path / "controller-plugins"
@@ -4077,22 +4115,27 @@ def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monke
 
 @pytest.mark.parametrize("override", [False, True], ids=["builtin", "local-module"])
 def test_compile_legacy_remote_copy_passes_decrypt_only_to_local_modules(tmp_path, override):
-    files = {
-        "fixture.txt": "remote source fixture\n",
-        "play.yml": """- hosts: localhost
+    header = """- hosts: localhost
+  connection: local
   gather_facts: false
   tasks:
-    - ansible.builtin.copy:
+"""
+    builtin_copy = """    - ansible.builtin.copy:
         content: builtin copy fixture
         dest: "{{ playbook_dir }}/builtin.txt"
-    - ansible.legacy.copy:
+"""
+    remote_copy = """    - ansible.legacy.copy:
         src: "{{ playbook_dir }}/fixture.txt"
         dest: "{{ playbook_dir }}/copied.txt"
         remote_src: true
         decrypt: true
-""",
+"""
+    files = {
+        "fixture.txt": "remote source fixture\n",
+        "play.yml": header + builtin_copy + remote_copy,
     }
     if override:
+        files["native.yml"] = header + remote_copy
         files["library/copy.py"] = """
 from pathlib import Path
 
@@ -4111,6 +4154,12 @@ Path(module.params["dest"]).write_text("local override: " + source)
 module.exit_json(changed=True)
 """
     _write(tmp_path, files)
+    if override:
+        _, native_recap = _ansible(tmp_path / "native.yml", strategy="linear", returncode=0)
+        assert native_recap[:4] == (1, 1, 0, 0)
+        target = tmp_path / "copied.txt"
+        assert target.read_text() == "local override: " + files["fixture.txt"]
+        target.unlink()
     _, recap = _ansiroll(tmp_path / "play.yml", tmp_path, returncode=0)
     assert recap[:4] == (2, 2, 0, 0)
     assert (tmp_path / "builtin.txt").read_text() == "builtin copy fixture"
