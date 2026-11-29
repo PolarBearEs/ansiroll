@@ -9868,7 +9868,7 @@ def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_
   gather_facts: false
   tasks:
     - set_fact:
-        stamp: "{{ now().replace(2024, 1, 1, 0, 0, 0, 123456) }}"
+        stamp: "{{ now().replace(2024, 1, 1, 0, 0, 0, 123456, fold=1) }}"
         cacheable: true
       register: saved
       no_log: NO_LOG
@@ -9895,6 +9895,7 @@ def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_
         that:
           - stamp.year == 2024
           - stamp.microsecond == 123456
+          - stamp.fold == 1
           - nested[0].stamp == stamp
           - nested[0].text == '2024-01-01 00:00:00.123456'
           - ansible_facts.stamp == stamp
@@ -9918,6 +9919,84 @@ def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_
     assert proc.returncode == 0, proc.stdout + proc.stderr
     if cache_plugin == "jsonfile":
         assert list(cache_dir.iterdir())
+
+
+def test_strategy_cacheable_datetime_keeps_other_scalars_on_public_path(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires public modern scalar transport")
+    cache = tmp_path / "fact-cache"
+    cache.mkdir()
+    proc = _run_strategy_play(tmp_path, """
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        stamp: "{{ now().replace(2024, 1, 1, 0, 0, 0, 123456) }}"
+        blob: "{{ 'abc'.encode() }}"
+        cacheable: true
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - stamp.year == 2024
+          - blob is string
+          - ansible_facts.blob == blob
+""", environment={"ANSIBLE_CACHE_PLUGIN": "jsonfile",
+                  "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_strategy_retains_promoted_datetime_from_stock_cache(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 20):
+        pytest.skip("requires stock promoted fact tags")
+    cache = tmp_path / "fact-cache"
+    cache.mkdir()
+    env = {"ANSIBLE_CACHE_PLUGIN": "jsonfile", "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache)}
+    monkeypatch.delenv("ANSIBLE_INJECT_FACT_VARS", raising=False)
+    seed = _run_strategy_play(tmp_path, """
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        stamp: "{{ now().replace(2024, 1, 1, 0, 0, 0, 123456) }}"
+        shadowed: "{{ now().replace(2025, 1, 1, 0, 0, 0, 123456) }}"
+        pinned: "{{ now().replace(2026, 1, 1, 0, 0, 0, 123456) }}"
+        cacheable: true
+""", environment={**env, "ANSIBLE_STRATEGY": "linear"})
+    assert seed.returncode == 0, seed.stdout + seed.stderr
+    assert list(cache.iterdir())
+
+    playbook = """
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    shadowed: play override
+  tasks:
+    - assert:
+        that:
+          - stamp.year == 2024
+          - stamp == ansible_facts.stamp
+          - hostvars.localhost.stamp == stamp
+          - hostvars.localhost.ansible_facts.stamp == stamp
+          - shadowed == 'play override'
+          - ansible_facts.shadowed.year == 2025
+          - pinned == 'extra override'
+          - hostvars.localhost.pinned == pinned
+          - ansible_facts.pinned.year == 2026
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, playbook, "-e", '{"pinned": "extra override"}',
+                                  environment={**env, "ANSIBLE_STRATEGY": strategy})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 @pytest.mark.parametrize("strategy", ["linear", "ansiroll.core.ansiroll"])

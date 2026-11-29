@@ -5763,18 +5763,22 @@ class Runtime:
             facts = result.get("ansible_facts")
             set_fact = (node.get("action") or "").rsplit(".", 1)[-1] == "set_fact"
             datetime_facts = set_fact and _contains_wire_types(facts, (_dt.datetime,))
+            typed_state = False
             if node.get("register") and not is_item:
-                if (no_log or node.get("loop") is not None or emitted_result is not result
-                        or _contains_typed_mapping_keys(result) or native_values or datetime_facts):
+                typed_state = (no_log or node.get("loop") is not None or emitted_result is not result
+                               or _contains_typed_mapping_keys(result) or native_values)
+                if typed_state or datetime_facts:
                     state = _result_with_module_fields(result)
             elif isinstance(facts, dict) and (no_log or node.get("loop") is not None or set_fact):
                 state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                if not no_log and not native_values and not datetime_facts and not _contains_typed_mapping_keys(state):
-                    state = None
-            if state is not None:
+                typed_state = no_log or native_values or _contains_typed_mapping_keys(state)
+            if state is not None and (typed_state or datetime_facts):
+                # A datetime alone must not change the public JSON projection of other values.
+                scalar_filter = None if typed_state else lambda value: isinstance(value, _dt.datetime)
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
-                    on_unsupported=self.on_warning if native_text is not None and not no_log else None)
+                    on_unsupported=self.on_warning if native_text is not None and not no_log else None,
+                    scalar_filter=scalar_filter)
         if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
             if _contains_typed_mapping_keys(emitted_result):
                 emitted_result = _public_loop_payload(emitted_result)
@@ -10368,7 +10372,14 @@ def _encode_delegated_key(key):
     from datetime import date, datetime
 
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
-        return {"datetime": key.isoformat()}
+        marker = {"datetime": key.isoformat()}
+        if isinstance(key, datetime):
+            if getattr(key, "fold", 0):
+                marker["fold"] = 1
+            zone = getattr(key.tzinfo, "key", None)
+            if isinstance(zone, str):
+                marker["zone"] = zone
+        return marker
     if isinstance(key, date):
         return {"date": key.isoformat()}
     if isinstance(key, bytes):
@@ -10475,7 +10486,7 @@ def _fact_datetime_ids(value):
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                        on_unsupported=None):
+                        on_unsupported=None, scalar_filter=None):
     skipped_key = False
 
     def skip_key():
@@ -10484,7 +10495,8 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
     try:
         packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
-                                       native_text_type=native_text_type, on_bad_key=skip_key)
+                                       native_text_type=native_text_type, on_bad_key=skip_key,
+                                       scalar_filter=scalar_filter)
     except (TypeError, ValueError):
         skip_key()
         packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
@@ -10494,7 +10506,7 @@ def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False,
 
 
 def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                      on_unsupported=None):
+                      on_unsupported=None, scalar_filter=None):
     """Encode the loop's generated allitems list once, with references by result index."""
     entries = result.get("results")
     shared = None
@@ -10509,7 +10521,8 @@ def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, 
                 if items is shared:
                     indices.append(i)
     pack_options = {"preserve_scalars": preserve_scalars, "preserve_unsafe": preserve_unsafe,
-                    "native_text_type": native_text_type, "on_unsupported": on_unsupported}
+                    "native_text_type": native_text_type, "on_unsupported": on_unsupported,
+                    "scalar_filter": scalar_filter}
     if not indices:
         return _pack_include_value(result, **pack_options)
     compact = list(entries)
@@ -10550,8 +10563,28 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
             return Ellipsis
         if "native_text" in key:
             return native_text(*key["native_text"])
-        return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
+        return _decode_wire_datetime(key, mapping_key=mapping_key)
     return key
+
+
+def _decode_wire_datetime(marker, *, mapping_key):
+    value = _decode_iso_datetime(marker["datetime"], mapping_key=mapping_key)
+    if not isinstance(value, _dt.datetime):
+        return value
+    if marker.get("fold") == 1 and hasattr(value, "fold"):
+        value = value.replace(fold=1)
+    zone = marker.get("zone")
+    if isinstance(zone, str) and value.tzinfo is not None:
+        try:
+            from zoneinfo import ZoneInfo
+
+            zoned = value.replace(tzinfo=ZoneInfo(zone))
+            # Keep the wire offset if local timezone data cannot reproduce it.
+            if zoned.utcoffset() == value.utcoffset():
+                return zoned
+        except (ImportError, KeyError, ValueError):
+            pass
+    return value
 
 
 def _decode_iso_datetime(timestamp, *, mapping_key=False):

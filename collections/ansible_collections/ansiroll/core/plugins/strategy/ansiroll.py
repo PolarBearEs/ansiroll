@@ -2766,8 +2766,16 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
         if snapshot:
             values["hostvars"] = snapshot
         if fact_datetime_ids is not None:
+            from ansible.vars import manager
+
+            promoted = getattr(manager, "_DEPRECATE_TOP_LEVEL_FACT_TAG", None)
             for scope in (values, *snapshot.values()):
                 fact_datetime_ids.update(_fact_datetime_ids(scope.get("ansible_facts")))
+                # Recent Core versions copy and tag promoted facts. That tag
+                # identifies the source even when the namespace has another object.
+                if promoted is not None:
+                    promoted_values = [value for value in scope.values() if promoted.get_tag(value) == promoted]
+                    fact_datetime_ids.update(_fact_datetime_ids(promoted_values))
     # Keep literal template-looking data tagged across the JSON boundary.
     # Other host values also serve as connection metadata and identifiers.
     wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()

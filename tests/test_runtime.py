@@ -448,6 +448,28 @@ def test_fact_datetime_metadata_preserves_typed_mapping_paths():
     assert restored == {"mixed": {1: stamp, "1": "text", "date": stamp, 2: str(unmarked)}}
 
 
+def test_datetime_scalar_marker_preserves_fold_and_named_zone():
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        zone = zoneinfo.ZoneInfo("America/New_York")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    stamp = datetime.datetime(2024, 11, 3, 1, 15, tzinfo=zone, fold=1)
+    naive = stamp.replace(tzinfo=None)
+    packed = runtime._pack_delegated_value([stamp, naive], preserve_scalars=True)
+    restored, naive_restored = runtime._restore_wire_scalars(packed["value"], packed["scalars"])
+    assert restored.fold == naive_restored.fold == 1
+    assert restored.tzinfo.key == zone.key
+    assert restored.utcoffset() == stamp.utcoffset()
+    assert restored.replace(month=7).utcoffset() == datetime.timedelta(hours=-4)
+    assert naive_restored.tzinfo is None
+    old_marker = {"datetime": stamp.isoformat()}
+    assert runtime._decode_delegated_key(old_marker).utcoffset() == stamp.utcoffset()
+    assert runtime._decode_delegated_key({**old_marker, "zone": "Fixture/Unavailable"}).utcoffset() == stamp.utcoffset()
+
+
 def test_lookup_followed_by_another_template_segment_renders_as_text():
     templater = Runtime({}, "", {}).templater
     calls = []
