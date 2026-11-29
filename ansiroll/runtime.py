@@ -4164,18 +4164,19 @@ def _finalize_legacy_inline_segment(context, value):
     if not isinstance(value, KeysView):
         return str(_finalize_text_segment(context, value))
     # Iterating only the keys keeps unused mapping values lazy.
-    keys = list(value)
-    if not _legacy_non_native(context):
-        return keys
-    # Non-native Core converts the rendered list back to data only when
-    # its representation is a literal. Date and datetime reprs are calls.
-    rendered = str(keys)
-    try:
-        result = ast.literal_eval(rendered)
-    except (SyntaxError, ValueError):
-        result = rendered
-    # Legacy Core marks the result unsafe when a source key was unsafe.
-    if any(isinstance(key, _NO_TEMPLATE + (_LegacyNativeUnsafeText,)) for key in keys):
+    keys = result = list(value)
+    if _legacy_non_native(context):
+        # Non-native Core converts the rendered list back to data only when
+        # its representation is a literal. Date and datetime reprs are calls.
+        rendered = str(keys)
+        try:
+            result = ast.literal_eval(rendered)
+        except (SyntaxError, ValueError):
+            result = rendered
+    # Materialized keys also carry provenance from any unsafe data read
+    # while rendering the assignments that produced the mapping.
+    templater = context.environment._ansiroll_templater
+    if templater._legacy_inline_unsafe or _contains_wire_types(keys, _NO_TEMPLATE):
         return _mark_unsafe(result, condition_text=True)
     return result
 
@@ -4467,7 +4468,7 @@ class _Templater:
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
-        self._native_inline_unsafe = None
+        self._legacy_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
@@ -4748,9 +4749,18 @@ class _Templater:
         if isinstance(value, _UntrustedConditionValue):
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
-            if self._native_inline_unsafe is not None:
-                self._native_inline_unsafe = True
+            if self._legacy_inline_unsafe is not None:
+                self._legacy_inline_unsafe = True
         return value
+
+    @contextmanager
+    def _track_legacy_inline_unsafe(self):
+        previous = self._legacy_inline_unsafe
+        self._legacy_inline_unsafe = False
+        try:
+            yield
+        finally:
+            self._legacy_inline_unsafe = None if previous is None else previous or self._legacy_inline_unsafe
 
     def render_conditional_template(self, text, ctx, strict=False):
         # A rendered alias can lose its marker when combined with literal text.
@@ -5157,15 +5167,10 @@ class _Templater:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
                     self._expr_cache[expr_key] = compiled
                 if native_bare:
-                    previous_unsafe = self._native_inline_unsafe
-                    self._native_inline_unsafe = False
-                    try:
+                    with self._track_legacy_inline_unsafe():
                         result = compiled(ctx)
-                        if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
+                        if self._legacy_inline_unsafe and isinstance(result, _LegacyNativeText):
                             result = _LegacyNativeUnsafeText(result)
-                    finally:
-                        self._native_inline_unsafe = (None if previous_unsafe is None
-                                                     else previous_unsafe or self._native_inline_unsafe)
                 else:
                     result = compiled(ctx)
             except Exception as e:
@@ -5188,7 +5193,8 @@ class _Templater:
                 elif native_keyword or legacy_native_keyword:
                     result = env.concat(tmpl.generate(ctx))
                 elif tmpl.environment.finalize is _finalize_legacy_inline_segment:
-                    result, = tmpl.generate(ctx)
+                    with self._track_legacy_inline_unsafe():
+                        result, = tmpl.generate(ctx)
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:

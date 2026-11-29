@@ -20,6 +20,34 @@ from ansiroll.runtime import (
 )
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_inline_key_view_does_not_resolve_unused_values(monkeypatch, native):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    rt = Runtime({}, "", {})
+    observed = []
+
+    def observe():
+        observed.append(True)
+        return runtime._UntrustedConditionValue("fixture")
+
+    rt.templater.env.globals["observe"] = observe
+    ctx = {"source": {"alpha": "{{ observe() }}", "beta": "{{ missing }}"},
+           "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": native}}
+    source = "{% set mapping = source %}{{ mapping.keys() }}"
+    annotated_key = ("prefix", (runtime._UntrustedConditionValue("literal"),))
+    marked_ctx = {**ctx, "source": {annotated_key: "{{ observe() }}", "plain": "{{ missing }}"}}
+    marked = rt.templater.render_string(source, marked_ctx)
+    assert marked == [("prefix", ("literal",)), "plain"]
+    assert all(type(key) is runtime._UntrustedConditionValue for key in
+               (marked[0][0], marked[0][1][0], marked[1]))
+    keys = rt.templater.render_string(source, ctx)
+    assert keys == ["alpha", "beta"]
+    assert all(type(key) is str for key in keys)
+    assert observed == []
+
+
 def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
     from ansiroll import runtime
 
