@@ -218,6 +218,29 @@ def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, 
     assert recap == ("2", "0", "0", "0", "0", "0", "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native string filter settings")
+def test_implicit_setup_captures_lookup_after_configured_string_filter(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIBLE_STRING_TYPE_FILTERS", "trim")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    monkeypatch.setattr(C, "STRING_TYPE_FILTERS", ["trim"])
+    monkeypatch.setenv("ANSIROLL_TEST_SETUP_SELECTED", "min")
+    monkeypatch.setenv("ANSIROLL_TEST_SETUP_ALTERNATE", "distribution")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    alias: "{{ ' 42 ' | trim }}"
+  gather_subset: >-
+    {{ lookup('env', 'ANSIROLL_TEST_SETUP_SELECTED') if alias == '42'
+       else lookup('env', 'ANSIROLL_TEST_SETUP_ALTERNATE') }}
+  tasks:
+    - debug: {msg: gathered}
+""")
+    assert messages == ["gathered"]
+    assert recap[3] == "0"
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14.1"),
                     reason="legacy native Core preserves quoted string results")
 @pytest.mark.parametrize(("alias", "expected"), [

@@ -502,7 +502,8 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     resolve_aliases = computed is not None or unknown_lookup is not None
     key_scope = {key: _tag_untrusted(value, template_syntax_only=True) if isinstance(value, str) else value
                  for key, value in variables.items()}
-    key_scope["__ansiroll_controller_config"] = _controller_config_values(("DEFAULT_JINJA2_NATIVE",))
+    key_scope["__ansiroll_controller_config"] = _controller_config_values(
+        ("DEFAULT_JINJA2_NATIVE", "STRING_TYPE_FILTERS"))
     pending = [(source, (), None, ())]
     scope = {}
     names = set()

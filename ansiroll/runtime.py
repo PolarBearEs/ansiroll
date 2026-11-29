@@ -763,10 +763,14 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                 except jinja2.TemplateSyntaxError:
                     return unknown
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
-                    rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
+                    expression = body[0].nodes[0]
+                    rendered = _selector_vars_key(expression, template_variables, (*aliases, node.name))
                     config = template_variables.get("__ansiroll_controller_config") or {}
                     if _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
                         if isinstance(rendered, (str, bool, int, float, type(None))):
+                            string_filters = config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)
+                            if isinstance(expression, jinja2.nodes.Filter) and expression.name in string_filters:
+                                rendered = _LegacyNativeText(rendered)
                             return _finalize_legacy_native_inline(rendered, value, padding)
                         if any(padding):
                             return unknown
