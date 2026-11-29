@@ -1221,10 +1221,11 @@ _ACTION_RESULT_FIELDS = frozenset((
 
 
 class _ExecutorResult(dict):
-    def __init__(self, result, executor_fields=()):
+    def __init__(self, result, executor_fields=(), *, callback_diagnostics=None):
         super().__init__(result)
         self.executor_fields = set(executor_fields)
         self.module_fields = {}
+        self.callback_diagnostics = callback_diagnostics
 
     def set_executor_field(self, key, value):
         if key in self and key not in self.executor_fields and _core_at_least(2, 21):
@@ -1283,24 +1284,33 @@ class _LoopItem:
 
 
 class _LoopItemResult(dict):
-    def __init__(self, result, extended):
+    def __init__(self, result, extended, *, callback_diagnostics=None, diagnostic_bindings=()):
         super().__init__(result)
         self.extended = extended if self.get("ansible_loop") is extended else None
+        self.callback_diagnostics = callback_diagnostics
+        self.diagnostic_bindings = diagnostic_bindings
 
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     executor_fields = getattr(result, "executor_fields", ())
+    module_fields = getattr(result, "module_fields", {})
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
         projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        projected = {**result, **{key: value for key, value in bindings.items()
-                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
-        projected.update(getattr(result, "module_fields", {}))
-    return _LoopItemResult(projected, item.extended)
+        bindings = {key: value for key, value in bindings.items()
+                    if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}
+        projected = {**result, **bindings, **module_fields}
+    diagnostics = getattr(result, "callback_diagnostics", None)
+    diagnostic_bindings = ()
+    if diagnostics:
+        diagnostic_bindings = tuple(key for key in ("exception", "warnings", "deprecations")
+                                    if key in bindings and key not in module_fields)
+    return _LoopItemResult(projected, item.extended, callback_diagnostics=diagnostics,
+                           diagnostic_bindings=diagnostic_bindings)
 
 
 def _public_loop_result(result):
@@ -1521,6 +1531,10 @@ class _UnsupportedLookup(Exception):
     """No built-in implementation for this lookup plugin name."""
 
 
+class _FileLookupOptionError(TypeError):
+    """The file plugin rejected a strip option."""
+
+
 def _ansible_boolean(value):
     """ansible.module_utils.parsing.convert_bool.boolean(value, strict=False)."""
     if isinstance(value, bool):
@@ -1555,7 +1569,7 @@ _BOOLEANS_TRUE = frozenset(("y", "yes", "on", "1", "true", "t", 1))
 _BOOLEANS_FALSE = frozenset(("n", "no", "off", "0", "false", "f", 0))
 
 
-def _boolean(value, strict=False):
+def _boolean(value, strict=False, *, reject_unhashable=False):
     """Keyword/action-arg coercion: ansible.module_utils.parsing.convert_bool
     .boolean, which (unlike the `bool` filter) also accepts y/t and n/f."""
     if isinstance(value, bool):
@@ -1570,6 +1584,8 @@ def _boolean(value, strict=False):
         if not strict or value in _BOOLEANS_FALSE:
             return False
     except TypeError:
+        if reject_unhashable:
+            raise
         if not strict:
             return False
     raise TypeError("Invalid boolean value")
@@ -2290,9 +2306,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
     if name == "file":
+        # Core 2.14+ falls back to the option default for explicit null.
+        if kwargs.get("rstrip", True) is None and _core_at_least(2, 14):
+            kwargs = dict(kwargs, rstrip=True)
         vals = []
         lstrip = kwargs.get("lstrip", False)
         rstrip = kwargs.get("rstrip", True)
+        # Core 2.12 began treating these as typed lookup options.
+        if _core_at_least(2, 12):
+            # Core 2.19's non-strict conversion accepts unhashable values.
+            reject_unhashable = not _core_at_least(2, 19)
+            try:
+                lstrip = _boolean(lstrip, reject_unhashable=reject_unhashable)
+                rstrip = _boolean(rstrip, reject_unhashable=reject_unhashable)
+            except TypeError as error:
+                raise _FileLookupOptionError(str(error)) from error
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
@@ -2322,12 +2350,12 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     if os.path.exists(cand):
                         path = cand
                         break
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
                 text = f.read()
             if lstrip:
                 text = text.lstrip()
             if rstrip:
-                text = text.rstrip("\r\n")
+                text = text.rstrip()
             vals.append(text)
         return vals
     if name == "pipe":
@@ -4857,6 +4885,8 @@ class _Templater:
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             # Lookup output is data and is never templated again.
             return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), k.get("wantlist", False))
         except _UnsupportedLookup:
             override = self._setup_lookup_override(name)
             vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
@@ -4875,6 +4905,8 @@ class _Templater:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), True)
         except _UnsupportedLookup:
             override = self._setup_lookup_override(name)
             vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
@@ -4887,6 +4919,17 @@ class _Templater:
             return _captured_jinja_error(e)
         except Exception as e:
             return _captured(str(e))
+
+    def _file_lookup_option_failure(self, name, error, mode, wantlist):
+        if mode not in ("warn", "ignore"):
+            return _captured(str(error))
+        if mode == "warn":
+            message = "An unhandled exception occurred while running the lookup plugin '%s': %s" % (name, error)
+            if self._runtime is None:
+                sys.stderr.write("[WARNING]: %s\n" % message)
+            else:
+                self._runtime.on_warning(message)
+        return [] if wantlist else None
 
     def _template_lookup_term(self, value):
         rendered = self._template_lookup_arg(value)
@@ -6197,6 +6240,19 @@ class Runtime:
             frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
                                    else loop_label)
         if self.on_result:
+            if not no_log:
+                diagnostics = getattr(result, "callback_diagnostics", None)
+                if diagnostics:
+                    frame["callback_diagnostics"] = diagnostics
+                entries = result.get("results") if not is_item and node.get("loop") is not None else None
+                if isinstance(entries, list):
+                    loop_diagnostics = {
+                        str(i): {"summaries": entry.callback_diagnostics, "bindings": entry.diagnostic_bindings}
+                        for i, entry in enumerate(entries)
+                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics
+                    }
+                    if loop_diagnostics:
+                        frame["loop_diagnostics"] = loop_diagnostics
             if public_loop_item is not None and controller_transport:
                 frame["loop"] = {
                     "name": public_loop_item.name,
@@ -6515,6 +6571,12 @@ class Runtime:
             # A recursive invocation also loads the referenced role's handlers.
             tasks, handlers = targets.get(node["tasks_ref"], (tasks, handlers))
 
+        def include_result(filename):
+            if _core_at_least(2, 21):
+                # UnifiedTaskResult keeps the dispatch filename off its public result.
+                return {"changed": False, "failed": False}
+            return {"changed": False, "include": filename}
+
         def select_body(ctx):
             if "include_selector" not in node:
                 return node.get("file"), tasks, handlers
@@ -6561,6 +6623,8 @@ class Runtime:
         elif items is not None:
             result = {"changed": False, "skipped": True, "results": [],
                       "msg": "No items in the list"}
+            if _core_at_least(2, 21):
+                result["failed"] = False
         if result is None and items is None:
             result, ignore = self._task_gate(node, base_ctx)
             if result is None:
@@ -6589,9 +6653,10 @@ class Runtime:
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
+        unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
-                result = {"changed": False, "include": filename}
+                result = include_result(filename)
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
@@ -6610,7 +6675,7 @@ class Runtime:
             if blocked is None:
                 try:
                     filename, body, body_handlers = select_body(ctx)
-                    result = {"changed": False, "include": filename}
+                    result = include_result(filename)
                 except Exception as error:
                     result = {"changed": False, "failed": True, "msg": str(error)}
             else:
@@ -6619,10 +6684,12 @@ class Runtime:
                 legacy_failure = (result, ignored)
                 break
             # Older executors added loop metadata directly to the result before
-            # aggregating item status. Newer executors keep status separately.
-            if not _core_at_least(2, 21):
+            # aggregating item status and omitted failed on non-failing items.
+            # Unified results keep status separate and report failed explicitly.
+            if unified_results:
+                result.setdefault("failed", False)
+            else:
                 result.update(loop_vars)
-            result.setdefault("failed", False)
             stop = False
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
@@ -6631,13 +6698,13 @@ class Runtime:
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
-                    if not _core_at_least(2, 21):
+                    if not unified_results:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored)
                         break
                     result.update(failed=True, break_when_result=str(ex))
                     stop = True
                 else:
-                    if _core_at_least(2, 21):
+                    if unified_results:
                         result["break_when_result"] = stop
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
@@ -6657,25 +6724,32 @@ class Runtime:
                 aggregate, ignored = legacy_failure
                 aggregate_no_log = aggregate_no_log or include_no_log
                 selected.clear()
+                status = _status_of(aggregate)
             else:
                 failed = any(_result_failed(outcome) for _, outcome, _, _ in results)
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
-                aggregate = {"changed": False, "failed": failed,
+                aggregate = {"changed": False,
                              "results": [reported for _, _, reported, _ in results]}
+                reports_skipped = _core_at_least(2, 11)
+                if failed or unified_results:
+                    aggregate["failed"] = failed
                 if failed:
                     aggregate["msg"] = "One or more items failed"
-                elif skipped:
+                elif skipped and reports_skipped:
                     aggregate.update(skipped=True, msg="All items skipped")
                 else:
                     aggregate["msg"] = "All items completed"
-                ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+                # Core 2.10 counts an all-skipped loop even without a register flag.
+                status = "skipped" if skipped and not failed else _status_of(aggregate)
+                ignored = ignore_loop if unified_results else failed_items_ignored
+                if not skipped and reports_skipped and not unified_results:
+                    aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
-                    status = _status_of(outcome)
-                    if status != "ok":
-                        self.emit(node, status, reported, item=item, ignored=ignored, is_item=True,
+                    item_status = _status_of(outcome)
+                    if item_status != "ok":
+                        self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
-            status = _status_of(aggregate)
             if status != "ok":
                 self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
             if status == "failed":
@@ -7525,6 +7599,11 @@ class Runtime:
                             message = "Failed to template loop_control label: %s" % ex
                             warnings = res.get("warnings")
                             res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            diagnostics = getattr(res, "callback_diagnostics", None)
+                            if diagnostics and diagnostics.get("warnings"):
+                                res.callback_diagnostics = dict(
+                                    diagnostics, warnings=[*diagnostics["warnings"], {"event": {"msg": message}}],
+                                )
                             agg.setdefault("warnings", []).append(message)
                             if not no_log:
                                 self.on_warning(message)
@@ -7558,7 +7637,11 @@ class Runtime:
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
-                        res.set_executor_field("break_when_result", str(ex))
+                        message = str(ex)
+                        res.set_executor_field("break_when_result", message)
+                        res.callback_diagnostics = dict(
+                            res.callback_diagnostics or {}, exception={"event": {"msg": message}},
+                        )
                         stop = True
                     else:
                         if _core_at_least(2, 21):
@@ -7774,8 +7857,22 @@ class Runtime:
             delay = 1
         args_cache = {}
         attempt_ctx = dict(ctx)
+        retry_diagnostics = {}
+        seen_diagnostics = set()
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
+            diagnostics = getattr(res, "callback_diagnostics", None) or {}
+            for key in ("warnings", "deprecations"):
+                for summary in diagnostics.get(key) or ():
+                    # Controller summaries have already crossed the JSON wire.
+                    entry = key, json.dumps(summary, sort_keys=True)
+                    if entry not in seen_diagnostics:
+                        seen_diagnostics.add(entry)
+                        retry_diagnostics.setdefault(key, []).append(summary)
+            if retry_diagnostics:
+                if not isinstance(res, _ExecutorResult):
+                    res = _ExecutorResult(res)
+                res.callback_diagnostics = dict(diagnostics, **retry_diagnostics)
             if (res.pop("_ansiroll_action_skipped", False) or res.pop("_ansiroll_unknown_outcome", False)
                     or res.get("unreachable") or attempts <= 1):
                 return res
@@ -8073,7 +8170,8 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
+                              callback_diagnostics=getattr(res, "callback_diagnostics", None))
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -8299,8 +8397,11 @@ class Runtime:
         cw = task.get("changed_when")
         fw = task.get("failed_when")
         module_failed = res.get("failed", False)
-        module_exception = res.get("exception") or res.get("msg")
+        action_exception = res.get("exception")
+        module_exception = action_exception or res.get("msg")
         changed_when_failed = False
+        rejected_condition = False
+        failed_when_diagnostic = None
         try:
             if cw is not None:
                 try:
@@ -8347,8 +8448,11 @@ class Runtime:
                             "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
+                    failed_when_diagnostic = "A 'failed_when' expression failed: %s" % ex
                 else:
                     res["failed"] = fw_result
+                    if fw_result:
+                        failed_when_diagnostic = "A 'failed_when' expression evaluated to 'True'."
                     res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
                         res.set_executor_field(
@@ -8357,8 +8461,16 @@ class Runtime:
                         if not fw_result:
                             res.pop("exception", None)
         except UntrustedConditional as ex:
+            rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
+        if failed_when_diagnostic is not None and _core_at_least(2, 21):
+            res.callback_diagnostics = dict(res.callback_diagnostics or {}, exception=failed_when_diagnostic)
+        elif res.callback_diagnostics and (
+                rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
+            res.callback_diagnostics = {
+                name: value for name, value in res.callback_diagnostics.items() if name != "exception"
+            }
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
@@ -11258,7 +11370,9 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
-        return reply.get("result", {})
+        result = reply.get("result", {})
+        diagnostics = reply.get("callback_diagnostics")
+        return _ExecutorResult(result, callback_diagnostics=diagnostics) if diagnostics else result
 
     rt.unarchive_fallback_fn = _delegate
     if not delegate_on_target:
