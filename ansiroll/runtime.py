@@ -2137,6 +2137,17 @@ def _warn_setup_template(ctx, message, *, key=None):
     sys.stderr.write("[WARNING]: %s\n" % message)
 
 
+def _ignore_legacy_lookup_error(ctx, name, kwargs, error):
+    if _LEGACY_SETUP_TEMPLATE not in ctx:
+        return False
+    if isinstance(error, (jinja2.UndefinedError, _UncapturedSetupLookup)):
+        return False
+    mode = kwargs.get("errors")
+    if mode == "warn":
+        _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
+    return mode in ("warn", "ignore")
+
+
 def _lookup_values(name, args, kwargs, ctx=None):
     ctx = ctx or {}
     qualified_name = str(name)
@@ -2238,7 +2249,14 @@ def _lookup_values(name, args, kwargs, ctx=None):
                                    "rc=%d: %s" % (a, proc.returncode, proc.stderr.strip()))
             vals.append(proc.stdout.rstrip("\n"))
         return vals
-    return _loop_lookup(name, list(args))
+    try:
+        return _loop_lookup(name, list(args))
+    except _UnsupportedLookup:
+        raise
+    except Exception as error:
+        if _ignore_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+            return None
+        raise
 
 
 def _flatten_deep(terms):
@@ -4361,6 +4379,8 @@ class _Templater:
             return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
+            if vals is None:
+                return []
             return vals if _is_undef(vals) else self._mark_lookup_result(vals, k)
         except _UncapturedSetupLookup:
             raise
@@ -4431,7 +4451,11 @@ class _Templater:
                     options = _custom_plugin_arg(kwargs, converted)
                     result = list(self._lookup_loaded[name](terms, variables, **options))
                 return _restore_plugin_result(result, converted)
+            except _UncapturedSetupLookup:
+                raise
             except Exception as e:
+                if _ignore_legacy_lookup_error(self._current_ctx, name, kwargs, e):
+                    return None
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
         if name in self._lookup_errors:
             return _captured("lookup plugin '%s' failed to load: %s"
