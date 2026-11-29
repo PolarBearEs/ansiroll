@@ -2023,6 +2023,21 @@ def test_legacy_setup_config_normalizes_modes_by_core_version(monkeypatch, versi
         assert value == [False]
 
 
+@pytest.mark.parametrize(("version", "pair_type"), [("2.18.20", tuple), ("2.19.15", list), ("2.20.11", list)])
+def test_setup_scoped_config_preserves_origin_pair_type(monkeypatch, version, pair_type):
+    from ansiroll.runtime import _lookup_values
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    context = {"__ansiroll_setup_controller_lookups": {
+        "plugin_config": {"shell": {"sh": {"remote_tmp": ["fixture", "var: ansible_remote_tmp"]}}},
+    }}
+    options = {"plugin_type": "shell", "plugin_name": "sh"}
+    assert _lookup_values("config", ["remote_tmp"], options, context) == ["fixture"]
+    assert _lookup_values("config", ["remote_tmp"], dict(options, show_origin=True), context) == [
+        pair_type(("fixture", "var: ansible_remote_tmp")),
+    ]
+
+
 @pytest.mark.parametrize("confirmed_failure", [False, True])
 def test_legacy_setup_propagates_strict_file_errors_before_an_identity_test(monkeypatch, confirmed_failure):
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError

@@ -2235,11 +2235,16 @@ def _lookup_values(name, args, kwargs, ctx=None):
                 if term in controller_config:
                     entry = controller_config[term]
                     if plugin_config and isinstance(entry, dict):
+                        if "options_error" in entry:
+                            raise _SetupLookupError(entry["options_error"])
                         error = ValueError(entry["error"])
                         if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
                             return None
                         raise error
-                    value = tuple(entry) if plugin_config else (entry, None)
+                    if plugin_config:
+                        value = list(entry) if _core_at_least(2, 19) else tuple(entry)
+                    else:
+                        value = (entry, None)
                     values.append(value if show_origin else value[0])
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)

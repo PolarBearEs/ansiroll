@@ -867,6 +867,7 @@ def test_legacy_setup_captures_global_config_when_plugin_scope_is_inactive(tmp_p
 @pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with plugin-scoped config")
 @pytest.mark.parametrize("plugin_scope,failures", [
     ("plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'", "0"),
+    ("plugin_type='ansiroll_invalid_fixture_type', plugin_name='sh'", "1"),
     ("plugin_type='shell'", "1"),
 ])
 def test_legacy_setup_replays_scoped_config_error_policy(tmp_path, plugin_scope, failures):

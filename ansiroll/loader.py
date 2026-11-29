@@ -476,7 +476,7 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
 
 def _capture_setup_plugin_config(play, requests, variables):
     """Snapshot only the explicitly requested plugin options."""
-    from ansible.errors import AnsibleError
+    from ansible.errors import AnsibleError, AnsibleOptionsError
     from ansible.plugins import loader as plugin_loader
 
     if not requests or _core_version() < (2, 12):
@@ -490,6 +490,8 @@ def _capture_setup_plugin_config(play, requests, variables):
         try:
             values = plugin.run([term], variables=variables, plugin_type=plugin_type, plugin_name=plugin_name,
                                 show_origin=with_origin, on_missing="skip")
+        except AnsibleOptionsError as error:
+            entry = {"options_error": str(error)}
         except AnsibleError as error:
             entry = {"error": str(error)}
         else:
