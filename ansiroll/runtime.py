@@ -596,7 +596,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             visit(child, local, top if local is names else context)
         if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
                 and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
-                     or _is_selector_string_call(node.node))):
+                     or _is_selector_string_call(node.node)
+                     or (_LEGACY_SETUP_TEMPLATE in variables and _is_magic_vars_lookup(node.node, names)))):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -624,6 +625,12 @@ def _is_literal_vars_lookup(call):
     )
 
 
+def _is_magic_vars_lookup(node, names):
+    return (isinstance(node, jinja2.nodes.Call) and _is_literal_vars_lookup(node)
+            and len(node.args) == 2 and node.args[1].value == "vars"
+            and None in names.get(node.node.name, (None,)))
+
+
 def _selector_input_paths(expression, remaining=(), variables=None, computed=None, unknown_lookup=None,
                           *, resolve_aliases=False, analysis=None, retain_mutable=False,
                           legacy_setup_vars=None):
@@ -644,14 +651,27 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
     computed_member = object()
 
     def magic_vars_lookup(node):
-        return (legacy_setup_vars is not None and isinstance(node, nodes.Call)
-                and _is_literal_vars_lookup(node) and len(node.args) == 2 and node.args[1].value == "vars")
+        return legacy_setup_vars is not None and _is_magic_vars_lookup(node, bindings.get(id(node), {}))
 
     def magic_vars_receiver(node):
-        if magic_vars_lookup(node):
-            return node.node.name == "lookup"
-        return (isinstance(node, nodes.Getitem) and magic_vars_lookup(node.node)
-                and isinstance(node.arg, nodes.Const) and node.arg.value in (0, -1))
+        # A mapping can have been assigned directly, or selected from the
+        # query result before it was assigned.
+        pending = [(node, False)]
+        seen = set()
+        while pending:
+            receiver, indexed = pending.pop()
+            key = (id(receiver), indexed)
+            if key in seen:
+                continue
+            seen.add(key)
+            if magic_vars_lookup(receiver) and (indexed or receiver.node.name == "lookup"):
+                return True
+            if isinstance(receiver, nodes.Name):
+                pending.extend((source, indexed) for source in bindings.get(id(receiver), {}).get(receiver.name, ()))
+            elif (not indexed and isinstance(receiver, nodes.Getitem)
+                  and isinstance(receiver.arg, nodes.Const) and receiver.arg.value in (0, -1)):
+                pending.append((receiver.node, True))
+        return False
 
     pending = [(expression, ())]
     if remaining and len(expression.body) == 1 and isinstance(expression.body[0], nodes.Output):
@@ -707,9 +727,8 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             pending.extend((kw.value, suffix if kw.key == "default_value" else ()) for kw in node.kwargs)
             pending.extend((value, ()) for value in (node.dyn_args, node.dyn_kwargs) if value is not None)
             continue
-        if isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name) and node.node.name in (
-            "lookup", "query", "q",
-        ):
+        if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
+                and node.node.name in ("lookup", "query", "q") and not magic_vars_lookup(node)):
             pending.extend((child, ()) for child in node.iter_child_nodes() if child is not node.node)
             plugin = resolve_key(node.args[0]) if node.args else None
             vars_lookup = plugin in ("vars", "ansible.builtin.vars", "ansible.legacy.vars")
@@ -766,7 +785,8 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             path = tuple(reversed(path)) + suffix
             local = bindings.get(id(root), {}).get(root.name, ())
             pending.extend((source, path) for source in local
-                           if isinstance(source, (nodes.Name, nodes.Getattr, nodes.Getitem)))
+                           if isinstance(source, (nodes.Name, nodes.Getattr, nodes.Getitem))
+                           or magic_vars_lookup(source))
             if local and None not in local:
                 continue
             if root.name == "vars" and path and isinstance(path[0], str):

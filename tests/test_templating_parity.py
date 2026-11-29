@@ -1261,12 +1261,15 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
-@pytest.mark.parametrize(("member", "captured"), [
-    ("query('vars', 'vars')[0].label", {"selected.txt"}),
-    ("q('vars', 'vars')[0][selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
-    ("lookup('vars', 'vars').label", {"selected.txt"}),
+@pytest.mark.parametrize(("assignment", "member", "captured"), [
+    ("", "query('vars', 'vars')[0].label", {"selected.txt"}),
+    ("", "q('vars', 'vars')[0][selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
+    ("", "lookup('vars', 'vars').label", {"selected.txt"}),
+    ("{% set vars_map = lookup('vars', 'vars') %}", "vars_map.label", {"selected.txt"}),
+    ("{% set vars_list = query('vars', 'vars') %}{% set vars_map = vars_list[0] %}",
+     "vars_map[selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
 ])
-def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, member, captured):
+def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, assignment, member, captured):
     playbook = """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
@@ -1282,7 +1285,7 @@ def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path,
       content: CONTENT
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
-    expression = "{{ 'kept' if " + member + " | int == 13 else missing | mandatory }}"
+    expression = assignment + "{{ 'kept' if " + member + " | int == 13 else missing | mandatory }}"
     path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
         "files/" + name: "inert fixture\n" for name in ("selected.txt", "nested.txt", "other.txt")
     })
