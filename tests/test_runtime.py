@@ -149,6 +149,15 @@ def test_legacy_nullable_become_preserves_bare_inventory_variable_type(monkeypat
     assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (expected, True)
 
 
+def test_legacy_nullable_become_keeps_literal_inventory_text(monkeypatch):
+    from ansiroll.runtime import _UnsafeText
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    rt = Runtime({}, "", {"ansible_become": _UnsafeText("{{ mode }}"), "mode": 1.0})
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False)
+
+
 @pytest.mark.parametrize("bound,inventory,expected", [(True, False, False), (False, True, True)])
 def test_role_apply_become_uses_inventory_after_validation(monkeypatch, bound, inventory, expected):
     from ansiroll import runtime

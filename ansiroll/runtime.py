@@ -7520,7 +7520,8 @@ class Runtime:
                         raise ValueError("invalid inherited check_mode value")
                     value = value["__ansiroll_raw_apply_check_mode__"]
         become = keyword in ("become", "become_override")
-        legacy_become = become and isinstance(value, str) and _legacy_templating()
+        legacy_become = (become and isinstance(value, str) and _legacy_templating()
+                         and not isinstance(value, _NO_TEMPLATE + (_LegacyNativeText,)))
         if legacy_become:
             bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", value)
             if bare is not None:
