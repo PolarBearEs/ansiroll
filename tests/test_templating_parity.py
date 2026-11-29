@@ -2745,6 +2745,31 @@ def test_template_file_distinguishes_omit_override_from_magic_variable(tmp_path,
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("delegated", [False, True])
+def test_template_file_looks_up_an_omit_key_saved_by_set_fact(tmp_path, delegated):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        prior: "{{ {omit: 'kept', '<<Omit>>': 'marker', '__omit_place_holder__ansiroll': 'literal'} }}"
+    - assert:
+        that: "prior[omit] == 'kept'"
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else ""),
+        {"sample.j2": "{{ prior[omit] }} {{ prior['<<Omit>>'] }} {{ prior['__omit_place_holder__ansiroll'] }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == b"kept marker literal"
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual[1] == native[1]
+    assert output.read_bytes() == b"kept marker literal"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
 def test_delegated_template_does_not_replace_undefined_omit_override(tmp_path):
     path = _write(tmp_path, """
 - hosts: localhost
