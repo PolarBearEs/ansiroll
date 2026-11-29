@@ -1675,7 +1675,7 @@ def _tag_untrusted(value, template_syntax_only=False, preserve_vault=False, *, t
             if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
-            return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+            return {_FactKeyTemplate(k) if _is_templated_fact_key(k)
                     and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
@@ -1890,6 +1890,33 @@ def _is_templated(value):
     return isinstance(value, str) and ("{{" in value or "{%" in value)
 
 
+def _is_templated_fact_key(key):
+    return _is_templated(key) or (isinstance(key, str) and "{#" in key)
+
+
+def _fact_write_name(key):
+    if not _is_templated_fact_key(key):
+        return key
+    from .runtime import _FactKeyTemplate
+
+    if not isinstance(key, _FactKeyTemplate) and not isinstance(_tag_untrusted(key), str):
+        return key
+    if _is_templated(key) or key.startswith("#jinja2:"):
+        return None
+    from jinja2 import Environment, TemplateSyntaxError
+
+    try:
+        tokens = list(Environment(trim_blocks=True).lex(key))
+    except TemplateSyntaxError:
+        return None
+    if all(kind in ("data", "comment_begin", "comment", "comment_end") for _, kind, _ in tokens):
+        rendered = "".join(value for _, kind, value in tokens if kind == "data")
+        source_newlines = len(key) - len(key.rstrip("\n"))
+        rendered_newlines = len(rendered) - len(rendered.rstrip("\n"))
+        return rendered + "\n" * (source_newlines - rendered_newlines)
+    return None
+
+
 def _has_templated_vars_files(play):
     return any(_is_templated(filename)
                for entry in _as_list(getattr(play, "vars_files", None))
@@ -1927,7 +1954,7 @@ def _runtime_write_names(action, args, register, *, raw_params_is_fact=False):
     names = set(register if isinstance(register, dict) else [register]) if register else set()
     action = str(action or "").rsplit(".", 1)[-1]
     if action == "set_fact":
-        names.update(None if _is_templated(key) else key
+        names.update(_fact_write_name(key)
                      for key in args if key not in ("cacheable", "_variable_params"))
         if "_variable_params" in args or (
                 not raw_params_is_fact and set(args) == {"_raw_params"} and _is_templated(args["_raw_params"])):
@@ -3510,10 +3537,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
     elif node["special"] is None:
         actions.add(action)
     if node["special"] == "set_fact":
-        # Only top-level fact names from the authored argument mapping may
-        # be templates. Preserve their trust before serialization strips tags.
-        keys = [k for k in node["args"] if isinstance(k, str)
-                and ("{{" in k or "{%" in k)]
+        # Record trusted fact names from the explicit argument mapping
+        # before serialization strips tags.
+        keys = [k for k in node["args"] if _is_templated_fact_key(k)]
         trusted_keys = [k for k in _tag_untrusted(keys) if isinstance(k, str)]
         if trusted_keys:
             node["set_fact_key_templates"] = trusted_keys

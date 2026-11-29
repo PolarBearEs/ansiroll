@@ -4225,8 +4225,10 @@ def _file_string_filter(value):
 
 
 def _concat_file_expression(eval_ctx, values):
-    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
-    return join(_finalize_file_value(value, preserve_omit=True) for value in values)
+    values = (_finalize_file_value(value, preserve_omit=True) for value in values)
+    if eval_ctx.autoescape:
+        return jinja2.runtime.markup_join(values)
+    return "".join(map(str, values))
 
 
 def _finalize_file_value(value, *, preserve_omit=False):
@@ -4419,13 +4421,14 @@ class _Templater:
         self._legacy_native_expression_environments = {}
         self._condition_list_cache = {}
         self._template_cache = {}
-        self._file_environments = {}
+        self._template_environments = {}
         self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
+        self._legacy_fact_args_unsafe = None
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
@@ -4706,6 +4709,8 @@ class _Templater:
         if isinstance(value, _UntrustedConditionValue):
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
+            if self._legacy_fact_args_unsafe is not None:
+                self._legacy_fact_args_unsafe = True
             if self._native_inline_unsafe is not None:
                 self._native_inline_unsafe = True
         return value
@@ -4745,8 +4750,8 @@ class _Templater:
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
-            templated = _looks_templated(
-                text, comments=comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None)
+            comments = comment_only or isinstance(text, _FactKeyTemplate) or ctx.get(_CHECK_MODE_TEMPLATE) is not None
+            templated = _looks_templated(text, comments=comments)
         else:
             settings = dict(file_options)
             starts = [
@@ -4999,6 +5004,7 @@ class _Templater:
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
+        fact_key_comment = file_newline is None and isinstance(text, _FactKeyTemplate) and "{#" in text
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
         if lazy_names:
@@ -5006,6 +5012,7 @@ class _Templater:
         else:
             env = self._strict_env if strict else self.env
         native_file = file_newline is not None and not _legacy_templating()
+        native_output = native_file or (fact_key_comment and _core_at_least(2, 19))
         if native_keyword or legacy_native_keyword:
             config = ctx.get("__ansiroll_controller_config") or {}
             string_filters = (frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
@@ -5036,34 +5043,39 @@ class _Templater:
                     _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
                 self._keyword_environments[key] = keyword_env
             env = self._keyword_environments[key]
-        if file_newline is not None:
-            key = (env, file_newline, file_options, native_file)
-            if key not in self._file_environments:
-                settings = {"newline_sequence": file_newline, "keep_trailing_newline": False, **dict(file_options)}
-                file_env = env.overlay()
+        if file_newline is not None or fact_key_comment:
+            key = (env, file_newline, file_options, native_output)
+            if key not in self._template_environments:
+                settings = {"keep_trailing_newline": False}
+                if fact_key_comment:
+                    settings["trim_blocks"] = True
+                else:
+                    settings.update({"newline_sequence": file_newline, **dict(file_options)})
+                template_env = env.overlay()
                 for option, value in settings.items():
-                    setattr(file_env, option, value)
+                    setattr(template_env, option, value)
+                if native_output:
+                    template_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
+                    template_env.concat = _concat_file_output
+                    template_env.finalize = _concretize
+                    template_env._ansiroll_concat_expression = _concat_file_expression
                 if native_file:
-                    file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
-                    file_env.concat = _concat_file_output
-                    file_env.finalize = _concretize
                     file_filters = {name: _wrap_filter(_file_string_filter)
                                     for name in ("string", "ansible.builtin.string")
                                     if env.filters.get(name) is _string_filter}
                     first = jinja2.filters.FILTERS["first"]
                     if env.filters.get("first") is first:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
-                    file_env.filters = ChainMap(file_filters, env.filters)
-                    file_env._ansiroll_concat_expression = _concat_file_expression
-                self._file_environments[key] = file_env
-            env = self._file_environments[key]
+                    template_env.filters = ChainMap(file_filters, env.filters)
+                self._template_environments[key] = template_env
+            env = self._template_environments[key]
         expr = None
         legacy_header = file_header and not native_file
         if (not legacy_header and (keyword_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
-            expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
+            expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None or fact_key_comment)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword,
-                            legacy_native_keyword)
+                            legacy_native_keyword, fact_key_comment)
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
@@ -5118,9 +5130,9 @@ class _Templater:
                 if tmpl is None:
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
-                if native_file:
-                    # Bundled Jinja uses the global text concatenator in
-                    # Template.render, even when the overlay has a native one.
+                if native_output:
+                    # Template.render uses Jinja's text concatenator even
+                    # when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword or legacy_native_keyword:
                     result = env.concat(tmpl.generate(ctx))
@@ -5174,14 +5186,16 @@ class _Templater:
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
-            if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
+            if (file_newline is not None or fact_key_comment) and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
                     # Removing the header also consumed a trailing LF.
                     source_newlines += 1
                 result_newlines = len(result) - len(result.rstrip("\n"))
                 # Core 2.14–2.18 restore using the overlay's newline sequence.
-                restored_newline = env.newline_sequence if not native_file and _core_at_least(2, 14) else file_newline
+                restored_newline = file_newline
+                if fact_key_comment or (not native_file and _core_at_least(2, 14)):
+                    restored_newline = env.newline_sequence
                 result += restored_newline * (source_newlines - result_newlines)
             if self._untrusted_task_interpolation and type(result) in (dict, list, tuple):
                 # Filter-produced containers can outlive this member's tracking
@@ -8282,7 +8296,7 @@ class Runtime:
                 continue
             value = args[key]
             if isinstance(key, _FactKeyTemplate):
-                key = _fail_on_undef(self.template(str(key), ctx))
+                key = _fail_on_undef(self.template(key, ctx))
                 if modern and isinstance(key, _Omit):
                     return {"failed": True, "changed": False,
                             "msg": "Invalid variable name: fact key resolved to omit"}
@@ -8332,38 +8346,53 @@ class Runtime:
                      and not task.get("set_fact_raw_params_is_fact") and isinstance(raw["_raw_params"], str))
         if free_form:
             source = raw["_raw_params"]
-        params = {}
-        if source is not None:
-            params = self.templater.render_string(source, ctx)
-            if _is_undef(params):
-                _fail_on_undef(params)
-            if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
-                if free_form:
-                    raw["_raw_params"] = params
-                elif modern:
-                    if not omitted(params):
-                        raise ValueError("set_fact args must resolve to a dictionary")
-                elif _core_at_least(2, 14, 3) or (_core_at_least(2, 13, 8) and not _core_at_least(2, 14)):
-                    raise ValueError("invalid or malformed argument: '%s'" % _as_text(params))
-                params = {}
-            elif free_form:
-                raw.pop("_raw_params")
-        explicit_templates = set(task.get("set_fact_key_templates", ()))
-        if modern:
-            # Core sorts the combined keys before evaluating any values, including omit.
-            sorted(set(params) | raw.keys())
-        # Modern Core checks only the surviving value for a key. Keeping a
-        # lazy mapping here avoids evaluating shadowed aliases and lookups.
-        args = {}
-        for key in params:
-            if key not in raw or not modern:
-                value = finalize(params[key])
-                if value is not _OMIT:
-                    args[key] = value
+        previous_unsafe = self.templater._legacy_fact_args_unsafe
+        track_unsafe = not modern and source is not None
+        if track_unsafe:
+            self.templater._legacy_fact_args_unsafe = False
+        try:
+            params = {}
+            if source is not None:
+                params = self.templater.render_string(source, ctx)
+                if _is_undef(params):
+                    _fail_on_undef(params)
+                if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
+                    if free_form:
+                        raw["_raw_params"] = params
+                    elif modern:
+                        if not omitted(params):
+                            raise ValueError("set_fact args must resolve to a dictionary")
+                    elif _core_at_least(2, 14, 3) or (_core_at_least(2, 13, 8) and not _core_at_least(2, 14)):
+                        raise ValueError("invalid or malformed argument: '%s'" % _as_text(params))
+                    params = {}
+                elif free_form:
+                    raw.pop("_raw_params")
+            explicit_templates = set(task.get("set_fact_key_templates", ()))
+            if modern:
+                # Core sorts the combined keys before evaluating any values, including omit.
+                sorted(set(params) | raw.keys())
+            # Modern Core checks only the surviving value for a key. Keeping a
+            # lazy mapping here avoids evaluating shadowed aliases and lookups.
+            args = {}
+            for key in params:
+                if key not in raw or not modern:
+                    value = finalize(params[key])
+                    if not modern or value is not _OMIT:
+                        args[key] = value
+            expanded_unsafe = track_unsafe and self.templater._legacy_fact_args_unsafe
+        finally:
+            self.templater._legacy_fact_args_unsafe = previous_unsafe
+        if not modern and any(isinstance(key, _FactKeyTemplate) and "{#" in key for key in args):
+            # Legacy Templar marks the result of expanding a mapping unsafe
+            # when evaluating it observes unsafe data.
+            if expanded_unsafe or _condition_contains_string(args, _NO_TEMPLATE):
+                args = {str(key) if isinstance(key, _FactKeyTemplate) and "{#" in key else key: value
+                        for key, value in args.items()}
         for key, value in raw.items():
             normalized = finalize(value if free_form else self.template(value, ctx))
-            args.pop(key, None)
-            if normalized is not _OMIT:
+            if normalized is _OMIT:
+                args.pop(key, None)
+            else:
                 if (type(value) is str
                         and _legacy_templating()
                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
@@ -8372,6 +8401,9 @@ class Runtime:
                                  and _contains_wire_types(normalized, _UnsafeText)))):
                     normalized = self._preserve_authored_native_fact(value, normalized)
                 args[_FactKeyTemplate(key) if key in explicit_templates else key] = normalized
+        if not modern:
+            # The inherited key object survives an explicit value override.
+            args = {key: value for key, value in args.items() if value is not _OMIT}
         return _mark_unsafe(args)
 
     def _preserve_authored_native_fact(self, source, value):
