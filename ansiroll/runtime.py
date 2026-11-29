@@ -7578,7 +7578,12 @@ class Runtime:
                     self._render_action_args(task.get("args") or {}, ctx, args_cache, source_task=task)))
                 self._executed_task_args = args
                 res = None
-                if self._is_builtin_unarchive(task):
+                if task.get("fallback") and task["action"] in ("include_vars", "ansible.builtin.include_vars"):
+                    detail = ("Set ansiroll_delegate_on_target to false to enable controller dispatch"
+                              if self.delegate_on_target else "Standalone execution does not support this task")
+                    res = {"failed": True, "changed": False,
+                           "msg": "ansiroll: include_vars requires the Ansiroll strategy controller. " + detail}
+                elif self._is_builtin_unarchive(task):
                     if task.get("async_val"):
                         res = self._async_check_mode_error(task.get("async_options"))
                     if res is None:
