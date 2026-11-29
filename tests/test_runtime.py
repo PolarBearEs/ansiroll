@@ -1977,6 +1977,90 @@ def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
     assert inputs == {"fixture": "value"}
 
 
+def test_legacy_setup_dependency_scan_applies_alias_escaping(monkeypatch):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _legacy_setup_template_parts, _selector_scope
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    rt = Runtime({}, "", {})
+    source, env = _legacy_setup_template_parts(
+        r"{{ query('env', 'ANSIROLL_ESCAPED_ALIAS_TEST') if alias == '\n' else [] }}", rt.templater.env)
+    scope = {_LEGACY_SETUP_TEMPLATE: None, "alias": r"{{ '\n' }}"}
+    calls = _selector_scope(env.parse(source), scope)[2]
+    assert any(call.args[0].value == "env" and call.args[1].value == "ANSIROLL_ESCAPED_ALIAS_TEST" for call in calls)
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ \"{'flags': (true, None), 'other': null}\" }}", {"flags": (True, None), "other": None}),
+    ("{% if true %}\n{{ 'False' }}{% endif %}", False),
+    ("{{ 'False' }}\n", False),
+    ("{% if true %}\n{{ 'text' }}{% endif %}\n", "text\n"),
+])
+def test_legacy_setup_result_conversion_matches_native_lexing(monkeypatch, source, expected):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    rt = Runtime({}, "", {})
+    scope = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    assert rt.template(source, scope) == expected
+
+
+def test_legacy_setup_routes_qualified_filter_and_test_overrides(monkeypatch):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    rt = Runtime({}, "", {})
+    rt.templater.register_plugins([
+        {"kind": "filter", "name": "fixture_override", "source": """
+class FilterModule:
+    def filters(self):
+        return {'regex_replace': lambda *args: 'local'}
+"""},
+        {"kind": "test", "name": "fixture_override", "source": """
+class TestModule:
+    def tests(self):
+        return {'match': lambda *args: False}
+"""},
+    ])
+    scope = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    assert rt.template("{{ 'hello' | ansible.legacy.regex_replace('h', 's') }}", scope) == "local"
+    assert rt.template("{{ 'hello' | ansible.builtin.regex_replace('h', 's') }}", scope) == "sello"
+    assert rt.template("{{ 'hello' is ansible.legacy.match('h') }}", scope) is False
+    assert rt.template("{{ 'hello' is ansible.builtin.match('h') }}", scope) is True
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_preserves_concat_and_derived_lookup_types(monkeypatch, native):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    rt = Runtime({}, "", {})
+    scope = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": native},
+             "__ansiroll_setup_controller_lookups": {"env": ["ANSIROLL_SYNTHETIC"],
+                                                     "env_values": {"ANSIROLL_SYNTHETIC": "fixture"}},
+             "unsafe_alias": "{{ 'count_%s' % (query('env', 'ANSIROLL_SYNTHETIC') | length) }}",
+             "plain_alias": "prefix{{ query('env', 'ANSIROLL_SYNTHETIC', allow_unsafe=true)[0] }}",
+             "mixed_alias": "{{ plain_alias }}{{ query('env', 'ANSIROLL_SYNTHETIC')[0] }}"}
+    assert rt.template("{{ query('env', 'ANSIROLL_SYNTHETIC')[0] ~ '.txt' }}", scope) == "fixture.txt"
+    assert rt.template("{{ unsafe_alias | type_debug }}", scope) == "AnsibleUnsafeText"
+    assert rt.template("{{ plain_alias | type_debug }}", scope) == "str"
+    assert rt.template("{{ mixed_alias | type_debug }}", scope) == "AnsibleUnsafeText"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_legacy_setup_vars_undefined_reaches_render_boundary(monkeypatch, strict):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _is_undef
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    rt = Runtime({}, "", {})
+    scope = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_controller_config": {"DEFAULT_UNDEFINED_VAR_BEHAVIOR": strict}}
+    source = "{{ query('vars', 'unknown_fixture', errors='ignore') is none }}"
+    result = rt.template(source, scope)
+    if strict:
+        assert _is_undef(result)
+    else:
+        assert result == source
+
+
 def test_legacy_setup_uses_baked_lookup_plugin(capsys, monkeypatch):
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError
@@ -2017,6 +2101,7 @@ def test_legacy_setup_config_normalizes_modes_by_core_version(monkeypatch, versi
     value = _lookup_values("config", ["DEFAULT_JINJA2_NATIVE"], {"show_origin": True}, context)
     if version == "2.18.20":
         assert value == [(False, None)]
+        assert _lookup_values("config", ["DEFAULT_JINJA2_NATIVE"], {"on_missing": None}, context) == [False]
         with pytest.raises(_SetupLookupError, match="on_missing"):
             _lookup_values("config", ["ABSENT"], {"on_missing": "bogus", "errors": "ignore"}, context)
     else:
@@ -2038,17 +2123,42 @@ def test_setup_scoped_config_preserves_origin_pair_type(monkeypatch, version, pa
     ]
 
 
-@pytest.mark.parametrize("confirmed_failure", [False, True])
-def test_legacy_setup_propagates_strict_file_errors_before_an_identity_test(monkeypatch, confirmed_failure):
+@pytest.mark.parametrize("version", ["2.18.20", "2.20.11"])
+@pytest.mark.parametrize(("confirmed_failure", "mode"), [(True, "strict"), (False, "strict"), (False, "ignore")])
+def test_setup_propagates_strict_file_errors_before_an_identity_test(monkeypatch, confirmed_failure, mode, version):
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError
 
-    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
     runtime = Runtime({}, "", {})
-    context = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_setup_controller_lookups": {
+    context = {"__ansiroll_setup_controller_lookups": {
         "file_errors": {"file": {"missing.txt": "fixture not found"}} if confirmed_failure else {},
     }}
+    if version == "2.18.20":
+        context[_LEGACY_SETUP_TEMPLATE] = set()
     with pytest.raises(_SetupLookupError, match="missing.txt"):
-        runtime.template("{{ lookup('file', 'missing.txt') is none }}", context)
+        runtime.template("{{ lookup('file', 'missing.txt', errors='%s') is none }}" % mode, context)
+
+
+@pytest.mark.parametrize("kind", ["options_error", "error", "incomplete"])
+def test_modern_setup_config_honors_recorded_error_modes(monkeypatch, capsys, kind):
+    from ansiroll.runtime import _SetupLookupError, _lookup_values
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.20.11")
+    context = {"__ansiroll_setup_controller_lookups": {
+        "plugin_config": {"shell": {"sh": {"fixture": {kind: "option rejected"}}}},
+    }}
+    options = {"plugin_type": "shell", "plugin_name": "sh"}
+    if kind == "incomplete":
+        options.pop("plugin_name")
+    assert _lookup_values("config", ["fixture"], dict(options, errors="ignore"), context) is None
+    assert not capsys.readouterr().err
+    assert _lookup_values("config", ["fixture"], dict(options, errors="warn"), context) is None
+    assert "lookup plugin 'config' failed" in capsys.readouterr().err
+    with pytest.raises(_SetupLookupError):
+        _lookup_values("config", ["fixture"], options, context)
+    with pytest.raises(_SetupLookupError, match="uncaptured"):
+        _lookup_values("config", ["uncaptured"], {"plugin_type": "shell", "plugin_name": "sh", "errors": "ignore"},
+                       context)
 
 
 def test_modern_baked_lookup_receives_allow_unsafe(monkeypatch):

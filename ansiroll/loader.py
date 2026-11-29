@@ -173,7 +173,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                 node["controller_config"].update(_controller_config_values(lookups.get("config", ())))
                 scoped = lookups["unrelated_defaults"]
                 scoped_env = scoped["env"]
-                files, file_errors = _capture_setup_files(play, lookups.get("file", {}))
+                files, file_errors, file_overrides = _capture_setup_files(play, lookups.get("file", {}))
                 setup_scope = setup_layers["gather_setup_scope"]
                 setup_scope["controller_lookups"] = {
                     "env": sorted(set(node.pop("_gather_compile_env_names", ())) | set(env_names) | scoped_env),
@@ -183,6 +183,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                     "plugin_config": lookups.get("plugin_config", {}),
                     "file": files,
                     "file_errors": file_errors,
+                    "file_overrides": file_overrides,
                 }
             node.update(setup_layers)
         # The standalone file never maps back to ansible-core Task objects
@@ -507,21 +508,27 @@ def _capture_setup_files(play, terms_by_alias):
     from ansible.plugins.lookup import file as builtin_file
 
     if not terms_by_alias:
-        return {}, {}
+        return {}, {}, []
     loader = play._loader
     plugin = plugin_loader.lookup_loader.get("ansible.builtin.file", loader=loader)
     search_path = play.get_search_path() if hasattr(play, "get_search_path") else [loader.get_basedir()]
     variables = {"ansible_search_path": search_path}
     plugin_dirs = [loader.get_basedir(), *(role._role_path for role in (play.roles or ())
                                           if role._role_path and not role._role_collection)]
-    overrides_file = any(os.path.isfile(os.path.join(root, "lookup_plugins", "file.py")) for root in plugin_dirs)
+    plugin_paths = [os.path.join(root, "lookup_plugins", "file.py") for root in plugin_dirs]
+    local_overrides = {os.path.realpath(path) for path in plugin_paths if os.path.isfile(path)}
     builtin_path = os.path.realpath(builtin_file.__file__)
     captured = {}
     failures = {}
+    overrides = []
     for alias, names in sorted(terms_by_alias.items()):
         if alias != "ansible.builtin.file":
             resolved = plugin_loader.lookup_loader.find_plugin_with_context(alias).plugin_resolved_path
-            if overrides_file or not resolved or os.path.realpath(resolved) != builtin_path:
+            resolved = os.path.realpath(resolved) if resolved else None
+            if resolved in local_overrides:
+                overrides.append(alias)
+                continue
+            if local_overrides or resolved != builtin_path:
                 continue
         files = captured[alias] = {}
         for name in sorted(names):
@@ -530,7 +537,7 @@ def _capture_setup_files(play, terms_by_alias):
             except (AnsibleError, OSError) as exc:
                 # Replay a failure only for terms the controller tried to read.
                 failures.setdefault(alias, {})[name] = str(exc)
-    return captured, failures
+    return captured, failures, overrides
 
 
 def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
@@ -542,8 +549,8 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
 
     from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup,
                           _legacy_setup_template_parts,
-                          _selector_input_paths, _selector_projection_cycle, _selector_scope, _selector_template_sources,
-                          _setup_builtin_lookup)
+                          _selector_input_paths, _selector_local_values, _selector_projection_cycle, _selector_scope,
+                          _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup)
 
     env = Environment()
     resolve_aliases = computed is not None or unknown_lookup is not None
@@ -595,16 +602,18 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                 if plugin in lookups:
                     if plugin == "config" and _core_version() >= (2, 12):
                         options = {option.key: option.value for option in call.kwargs}
-                        plugin_type = options.get("plugin_type")
-                        plugin_name = options.get("plugin_name")
-                        if any(option is not None and (not isinstance(option, nodes.Const) or option.value)
-                               for option in (plugin_type, plugin_name)):
-                            if ("plugin_config" in lookups and isinstance(plugin_type, nodes.Const)
-                                    and isinstance(plugin_type.value, str) and isinstance(plugin_name, nodes.Const)
-                                    and isinstance(plugin_name.value, str)):
-                                lookups["plugin_config"].update(
-                                    (plugin_type.value, plugin_name.value, arg.value) for arg in call.args[1:]
-                                    if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                        bindings = analysis[0]
+                        local = bindings.get(id(call), {})
+                        scope_values = {**key_scope, **_selector_local_values(local, bindings, key_scope)}
+                        plugin_type, plugin_name = (
+                            _selector_vars_key(options[key], scope_values, (), template_variables=key_scope)
+                            if key in options else None for key in ("plugin_type", "plugin_name"))
+                        if ("plugin_config" in lookups and isinstance(plugin_type, str) and plugin_type
+                                and isinstance(plugin_name, str) and plugin_name):
+                            lookups["plugin_config"].update(
+                                (plugin_type, plugin_name, arg.value) for arg in call.args[1:]
+                                if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                        if any(_selector_truth(option) is True for option in (plugin_type, plugin_name)):
                             continue
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
