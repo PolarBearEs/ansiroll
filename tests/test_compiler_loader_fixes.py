@@ -3988,14 +3988,18 @@ def test_strategy_delegated_legacy_copy_resolves_controller_lookups_once(tmp_pat
         "controller-plugins/fixture_controller_file.py": """
 from pathlib import Path
 
-from ansible.plugins.lookup.file import LookupModule as FileLookup
+from ansible.errors import AnsibleError
+from ansible.plugins.lookup import LookupBase
 
 
-class LookupModule(FileLookup):
+class LookupModule(LookupBase):
     def run(self, terms, variables=None, **kwargs):
         with (Path(variables["playbook_dir"]) / "route-lookups").open("a") as log:
             log.write(terms[0] + "\\n")
-        return super().run(terms, variables=variables, **kwargs)
+        source = self.find_file_in_search_path(variables, "files", terms[0], ignore_missing=True)
+        if source is None:
+            raise AnsibleError("fixture route file is missing")
+        return [Path(source).read_text().rstrip()]
 """,
         "play.yml": """- hosts: localhost
   connection: local
@@ -4011,7 +4015,7 @@ class LookupModule(FileLookup):
       loop_control:
         loop_var: route
       loop:
-        - {name: present, input: present-route.txt, fallback: localhost}
+        - {name: present, input: present-route.txt, fallback: fixture-nonlocal}
         - {name: absent, input: absent-route.txt, fallback: localhost}
         - {name: refused, input: refused-route.txt, fallback: fixture-nonlocal}
 """,
