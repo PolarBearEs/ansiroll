@@ -55,6 +55,71 @@ def _load_strategy_module():
     return mod
 
 
+@pytest.mark.parametrize("shadowed", [False, True], ids=["task-binding", "loop-binding"])
+def test_delegated_template_uses_inline_hostvars_without_requests(tmp_path, shadowed):
+    from ansible.parsing.dataloader import DataLoader
+    from ansiroll.runtime import _core_at_least
+
+    if not _core_at_least(2, 19):
+        pytest.skip("ordinary task alias deferral requires modern Ansible")
+    agent = """
+import sys
+from ansiroll import runtime
+task = {
+    "type": "task", "uuid": "sample", "name": "Render", "action": "template",
+    "special": "template", "delegate_to": "localhost",
+    "args": {"src": "sample.j2", "dest": "sample.txt"},
+    "vars": {"alias": "{{ 'ready' | upper }}", "labels": ["item"] * 25,
+             "config": {"labels": ["base"]}, "inventory_hostname": "shadow"},
+    "when": ["hostvars['target'].alias == 'READY'"],
+}
+if sys.argv[1] == "True":
+    task.update(loop=[["loop"]], loop_var="labels")
+runtime.PLAYS = [{"gather_facts": False, "tasks": [task]}]
+runtime.MODULES = {}
+runtime.ANSIBALLZ_CODE = ""
+runtime._INJECTED_HOST = "target"
+runtime.agent_main()
+"""
+    reply = json.dumps({"t": "delegate_result", "result": {"changed": False}}).encode()
+    result = subprocess.run([sys.executable, "-c", agent, str(shadowed)],
+                            input=len(reply).to_bytes(4, "big") + reply,
+                            capture_output=True, timeout=15, check=True)
+    frames = {}
+    stream = io.BytesIO(result.stdout)
+    while header := stream.read(4):
+        frame = json.loads(stream.read(int.from_bytes(header, "big")))
+        frames[frame["t"]] = frame
+    assert not frames["done"]["failed"], frames["result"]
+    assert "alias" in frames["delegate"]["lazy_template_vars"]
+    if shadowed:
+        assert frames["delegate"]["vars"]["labels"] == ["loop"]
+        assert frames["delegate"]["inline_hostvars"]["inline"] == ["config"]
+        return
+
+    (tmp_path / "sample.j2").write_text(
+        "{% set _ = hostvars['target'].config.labels.append('added') %}"
+        "{{ hostvars['target'].labels | join(',') }}|{{ hostvars['target'].config.labels | join(',') }}"
+    )
+    strategy_type = _load_strategy_module().StrategyModule
+    strategy = strategy_type.__new__(strategy_type)
+    strategy._loader = DataLoader()
+    strategy._loader.set_basedir(str(tmp_path))
+    strategy._local_rt = Runtime({}, "", {})
+    copied = []
+
+    def copy(task, args, data, *options):
+        copied.append(data)
+        return {"changed": True}
+
+    def resolve_alias(name, **kwargs):
+        pytest.fail("unexpected delegated variable request: %r" % (name,))
+
+    strategy._local_rt._copy_single_file = copy
+    assert strategy._run_local_template(frames["delegate"], None, resolve_alias) == {"changed": True}
+    assert copied == [b",".join([b"item"] * 25) + b"|base,added"]
+
+
 def _compiled_plays(src, tmp_path):
     artifact = tmp_path / "compiled.py"
     artifact.write_text(src, encoding="utf-8")
