@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from functools import wraps
 
 from .compiler import compile_playbook
 
@@ -89,7 +91,13 @@ def main(argv=None, *, _standalone=False):
             return 2
         if args.output == "-":
             parser.error("use the ansiroll command for -o -, or compile_playbook() from Python")
-        return _cmd_compile(args)
+        try:
+            return _cmd_compile(args)
+        except OSError as ex:
+            if not _standalone:
+                raise
+            _report_file_compile_diagnostic(args, "ansiroll: %s\n" % ex)
+            return 2
     if args.command == "run":
         return _cmd_run(args)
     parser.error("unknown command")
@@ -103,7 +111,12 @@ def _same_stream(first, second):
 
 
 def _discard_stream(stream):
-    return stat.S_ISCHR(stream.st_mode) and _same_stream(stream, os.stat(os.devnull))
+    if not stat.S_ISCHR(stream.st_mode):
+        return False
+    try:
+        return _same_stream(stream, os.stat(os.devnull))
+    except OSError:
+        return False
 
 
 def _manifest_for_stdout(path, stdout_fd):
@@ -130,7 +143,7 @@ def _linux_terminal_device(fd):
         return None
 
 
-def _same_manifest_stream(path, info, fd, destination_fd=None):
+def _same_manifest_stream(path, info, fd, destination_fd=None, *, name="manifest path"):
     stream = os.fstat(fd)
     if not (sys.platform.startswith("linux") and stat.S_ISCHR(info.st_mode) and stat.S_ISCHR(stream.st_mode)):
         return _same_stream(info, stream)
@@ -142,7 +155,7 @@ def _same_manifest_stream(path, info, fd, destination_fd=None):
             return False
         # TIOCGDEV reports the tty opened, which can differ from the device
         # receiving writes after a TIOCCONS redirection.
-        raise ValueError("cannot verify redirected console for manifest path %s" % path)
+        raise ValueError("cannot verify redirected console for %s %s" % (name, path))
 
     controlling_alias = os.makedev(5, 0)
     destination_alias = info.st_rdev == controlling_alias
@@ -155,7 +168,7 @@ def _same_manifest_stream(path, info, fd, destination_fd=None):
 
     if 1 in (os.major(info.st_rdev), os.major(stream.st_rdev)):
         return False
-    probe_error = "cannot verify terminal for manifest path %s" % path
+    probe_error = "cannot verify terminal for %s %s" % (name, path)
     stream_device = _linux_terminal_device(fd) if stream_alias else stream.st_rdev
     if stream_device is None:
         raise ValueError(probe_error)
@@ -202,7 +215,7 @@ def _same_manifest_stream(path, info, fd, destination_fd=None):
         destination_controlled = controls_terminal(destination_fd)
         stream_controlled = controls_terminal(fd)
         if not (destination_controlled or stream_controlled):
-            raise ValueError("cannot distinguish terminal for manifest path %s from a redirected stream" % path)
+            raise ValueError("cannot distinguish terminal for %s %s from a redirected stream" % (name, path))
         return destination_controlled and stream_controlled
 
 
@@ -648,12 +661,151 @@ def _open_private_compile_destination(path, validate, *, prepare):
             pass
 
 
+class _FileDiagnosticConflict(Exception):
+    def __init__(self, stream, message):
+        super().__init__(message)
+        self.stream = stream
+
+
+def _check_file_diagnostics(destinations=None, *, paths=(), stderr_only=False):
+    # Check both paths against stderr before reporting a stdout conflict.
+    path_error = None
+    streams = [("stderr", 2, sys.stderr)]
+    if not stderr_only:
+        streams.append(("stdout", 1, sys.stdout))
+    for stream, inherited, python_stream in streams:
+        descriptors = {inherited, _stream_fd(python_stream)} - {None}
+
+        for fd in descriptors:
+            try:
+                if _fd_is_read_only(fd) or (destinations is None and _discard_stream(os.fstat(fd))):
+                    continue
+            except OSError as ex:
+                if ex.errno != errno.EBADF:
+                    raise
+                continue
+            if destinations is None:
+                # Only a live, non-discarding descriptor needs a pathname check.
+                destinations, path_error = _file_diagnostic_stats(paths)
+            for name, path, info, destination_fd in destinations:
+                if info is None or fd == destination_fd:
+                    continue  # The writer can reuse a previously closed standard descriptor.
+                try:
+                    shares_stream = _same_manifest_stream(path, info, fd, destination_fd, name=name)
+                except OSError as ex:
+                    if ex.errno != errno.EBADF:
+                        raise
+                    continue
+                except ValueError as ex:
+                    raise _FileDiagnosticConflict(stream, str(ex)) from ex
+                if shares_stream and not _discard_stream(info):
+                    raise _FileDiagnosticConflict(stream, "%s points to %s: %s" % (name, stream, path))
+    return path_error
+
+
+def _file_diagnostic_stats(paths):
+    destinations = []
+    path_error = None
+    for name, path in paths:
+        try:
+            info = os.stat(path)
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            # Missing and invalid paths cannot identify an open destination.
+            info = None
+        except OSError as ex:
+            if ex.errno not in (errno.ENAMETOOLONG, errno.ELOOP):
+                raise
+            # A bad manifest path must fail after the Python output is written.
+            if name == "output path":
+                path_error = ex
+            info = None
+        destinations.append((name, path, info, None))
+    return destinations, path_error
+
+
+def _discard_failed_stderr_write(stderr, fd):
+    # Prevent shutdown from retrying the buffered write and replacing the
+    # intended exit status. Leave the inherited descriptor unchanged.
+    try:
+        with ExitStack() as cleanup, open(os.devnull, "wb", buffering=0) as sink:
+            saved = os.dup(fd)
+            cleanup.callback(os.close, saved)
+            inheritable = os.get_inheritable(fd)
+            os.dup2(sink.fileno(), fd, inheritable=False)
+            cleanup.callback(os.dup2, saved, fd, inheritable=inheritable)
+            stderr.flush()
+    except OSError:
+        # The process may have no descriptors left to open a drain. Close the
+        # non-owning stream layer without closing the inherited descriptor.
+        binary = getattr(stderr, "buffer", None)
+        raw = getattr(binary, "raw", binary)
+        if isinstance(raw, io.FileIO) and not raw.closefd:
+            raw.close()
+
+
+def _write_optional_compile_diagnostic(message):
+    stderr = sys.stderr
+    if stderr is None:
+        return
+    try:
+        fd = _stream_fd(stderr)
+        if fd is not None and _fd_is_read_only(fd):
+            return
+        try:
+            stderr.write(message)
+        except OSError:
+            if os.name == "posix" and fd == 2 and stderr is sys.__stderr__:
+                _discard_failed_stderr_write(stderr, fd)
+    except (OSError, ValueError):
+        pass
+
+
+def _file_compile_paths(args):
+    paths = [("output path", args.output)]
+    if args.manifest:
+        paths.append(("manifest path", args.manifest))
+    return paths
+
+
+def _report_file_compile_diagnostic(args, message):
+    try:
+        _check_file_diagnostics(paths=_file_compile_paths(args), stderr_only=True)
+    except (_FileDiagnosticConflict, OSError, ValueError):
+        return
+    _write_optional_compile_diagnostic(message)
+
+
+def _guard_file_compile(compile_command):
+    @wraps(compile_command)
+    def compile_with_separate_diagnostics(args, stdout=None):
+        if stdout is not None:
+            return compile_command(args, stdout)
+
+        try:
+            try:
+                path_error = _check_file_diagnostics(paths=_file_compile_paths(args))
+            except OSError:
+                return 2  # Separation could not be established.
+            if path_error is not None:
+                _report_file_compile_diagnostic(args, "ansiroll: %s\n" % path_error)
+                return 2
+            return compile_command(args, stdout)
+        except _FileDiagnosticConflict as ex:
+            # An error on the conflicting stderr would also reach the artifact.
+            if ex.stream == "stdout":
+                _report_file_compile_diagnostic(args, "ansiroll: %s\n" % ex)
+            return 2
+
+    return compile_with_separate_diagnostics
+
+
 def _write_compile_files(output_path, manifest_path, source, manifest, validate_input):
     # Paths can change during compilation or between the check and open.
     if manifest_path:
         _check_file_destinations(output_path, manifest_path)
 
-    def validate_output(info, _fd):
+    def validate_output(info, fd):
+        _check_file_diagnostics([("output path", output_path, info, fd)])
         # The manifest lookup may block while the input pathname changes.
         if manifest_path:
             _check_manifest_path(manifest_path, info)
@@ -686,7 +838,8 @@ def _write_compile_files(output_path, manifest_path, source, manifest, validate_
         if not manifest_path:
             return
 
-        def validate_manifest(info, _fd):
+        def validate_manifest(info, fd):
+            _check_file_diagnostics([("manifest path", manifest_path, info, fd)])
             try:
                 current_output = os.stat(output_path)
             except OSError:
@@ -893,7 +1046,7 @@ def _prepare_diagnostic_log_spool(spool, initial_size, start):
 
 
 @contextmanager
-def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
+def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_replay=None):
     # Ansible may emit warnings before it opens even the first playbook.
     # Delay file and pipe diagnostics until their destination can be compared
     # with every input opened during compilation.
@@ -908,7 +1061,7 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
         info = _writable_stream_stat(fd)
         if info is not None and (stat.S_ISREG(info.st_mode) or stat.S_ISFIFO(info.st_mode)):
             destinations[fd] = info
-    independent_log = None
+    paired_log = None
     if not shared_stdout and 1 in destinations and 2 in destinations and os.path.samestat(
         destinations[1], destinations[2],
     ):
@@ -920,10 +1073,17 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
             shared_stdout = fcntl(1, F_GETFL) == fcntl(2, F_GETFL)
         else:
             shared_stdout = _shares_open_file_description(1, 2)
-            # With unknown sharing, use separate spools. Probing by moving a
-            # cursor would also move it for any process holding a duplicate.
-            if shared_stdout is False and stat.S_ISREG(info.st_mode) and os.name == "posix":
-                independent_log = info
+            if stat.S_ISREG(info.st_mode) and os.name == "posix":
+                if shared_stdout is False:
+                    paired_log = info
+                elif shared_stdout is None:
+                    from fcntl import F_GETFL, fcntl
+
+                    # Append writes share an EOF regardless of cursor identity.
+                    # For unknown positioned writers, preserve separate spools
+                    # instead of probing by moving an inherited cursor.
+                    if all(fcntl(fd, F_GETFL) & os.O_APPEND for fd in (1, 2)):
+                        paired_log = info
     with ExitStack() as buffers, ExitStack() as redirects:
         if destinations:
             _reserve_closed_standard_fds(buffers)
@@ -931,7 +1091,7 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
         log_initial_size = 0
         log_starts = {}
         log_outputs = []
-        if independent_log is not None:
+        if paired_log is not None:
             from fcntl import F_GETFL, F_SETFL, fcntl
 
             for fd in (1, 2):
@@ -946,13 +1106,13 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
                 fcntl(spool_fd, F_SETFL, fcntl(spool_fd, F_GETFL) | os.O_APPEND)
             if mixed:
                 # Only a mixed pair needs the original EOF in the spool.
-                log_initial_size = independent_log.st_size
+                log_initial_size = paired_log.st_size
                 if not _prepare_diagnostic_log_spool(log_spool, log_initial_size, starts[0]):
                     log_spool.close()
                     log_spool = None
             if log_spool is not None:
                 spool_info = os.fstat(log_spool.fileno())
-                original_streams[(spool_info.st_dev, spool_info.st_ino)] = independent_log
+                original_streams[(spool_info.st_dev, spool_info.st_ino)] = paired_log
         for fd, info in destinations.items():
             saved = os.dup(fd)
             buffers.callback(os.close, saved)
@@ -993,7 +1153,9 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False):
                         ctypes.CDLL(None).fflush(None)
             finally:
                 redirects.close()
-            if log_spool is not None and not input_alias(independent_log):
+            if redirected and validate_replay is not None:
+                validate_replay()
+            if log_spool is not None and not input_alias(paired_log):
                 _replay_diagnostic_file_pair(log_spool, log_outputs, log_initial_size)
             for info, spool, saved in pending:
                 if spool.seek(0, os.SEEK_END) and not input_alias(info):
@@ -1057,6 +1219,7 @@ def _try_stat(path):
         return None
 
 
+@_guard_file_compile
 def _cmd_compile(args, stdout=None):
     input_paths = {}
     input_inodes = set()
@@ -1092,8 +1255,17 @@ def _cmd_compile(args, stdout=None):
         return suppress_diagnostics(_writable_stream_stat(_stream_fd(sys.stderr)))
 
     def report(message):
-        if not stderr_is_input():
+        if stderr_is_input():
+            return
+        if stdout is None:
+            _report_file_compile_diagnostic(args, message)
+        else:
             sys.stderr.write(message)
+
+    def validate_replay():
+        error = _check_file_diagnostics(paths=_file_compile_paths(args))
+        if error is not None:
+            raise error
 
     def validate_input(info, name, path, *, check_paths=True):
         if info is not None and input_alias(info, check_paths=check_paths):
@@ -1132,13 +1304,15 @@ def _cmd_compile(args, stdout=None):
         report("ansiroll: %s\n" % ex)
         return 2
     try:
+        write_diagnostic = _write_optional_compile_diagnostic if stdout is None else sys.stderr.write
         with _hold_compile_diagnostics(
             suppress_diagnostics, shared_stdout=getattr(args, "stdout_redirected_to_stderr", False),
+            validate_replay=validate_replay if stdout is None else None,
         ) as original_streams:
             try:
                 extra_vars = _load_extra_vars(args.extra_vars, args.vault_password_file)
             except Exception as ex:
-                sys.stderr.write("ansiroll: invalid extra vars: %s\n" % ex)
+                write_diagnostic("ansiroll: invalid extra vars: %s\n" % ex)
                 return 2
             try:
                 source, manifest = compile_playbook(args.playbook, python_interpreter=args.interpreter,
@@ -1154,7 +1328,7 @@ def _cmd_compile(args, stdout=None):
                 message = str(ex)
                 if not message.startswith("ansiroll: "):
                     message = "ansiroll: " + message
-                sys.stderr.write(message + "\n")
+                write_diagnostic(message + "\n")
                 return 2
     except SystemExit as ex:
         if ex.code is not None and not isinstance(ex.code, int) and stderr_is_input():
