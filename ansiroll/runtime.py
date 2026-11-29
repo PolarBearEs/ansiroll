@@ -722,6 +722,17 @@ def _selector_default_uses_fallback(value, boolean):
     return not truth if boolean is True and truth is not None else None
 
 
+def _legacy_direct_null(source, variables):
+    # Legacy Core's single-variable shortcut accepts one final newline,
+    # and a deferred alias must keep its ordinary rendering path.
+    match = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source)
+    if match is None:
+        return False
+    name = match.group(1)
+    raw = dict.get(variables, name, ...) if isinstance(variables, dict) else variables.get(name, ...)
+    return raw is None
+
+
 def _selector_alias_value(source, variables, aliases):
     unknown = _UNRESOLVED_SELECTOR_KEY
     env = jinja2.Environment(**_INLINE_TEMPLATE_OPTIONS)
@@ -750,6 +761,8 @@ def _selector_alias_value(source, variables, aliases):
         value = _rendered_number(value, source, variables)
     if source.endswith("\n"):
         if value is None and len(parts) == 1 and _legacy_non_native(variables):
+            if _legacy_direct_null(source, variables):
+                return (variables.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
             value = ""
         if isinstance(value, str) and not isinstance(value, _Omit):
             return _with_inline_newlines(source, value)
@@ -5238,6 +5251,8 @@ class _Templater:
                     # converting numbers in legacy non-native mode.
                     result = _rendered_number(result, text, ctx)
                     if result is None and expr is not None and not loop_control and _legacy_non_native(ctx):
+                        if _legacy_direct_null(text, ctx):
+                            return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
                         result = ""
                     if isinstance(result, str) and not isinstance(result, _Omit):
                         padded = _with_inline_newlines(text, result)

@@ -234,12 +234,13 @@ def test_inline_null_restores_legacy_text_newlines(tmp_path, monkeypatch, use_st
         monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
         monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
     playbook = json.dumps([{"hosts": "localhost", "gather_facts": False, "tasks": [{
-        "debug": {"msg": "{{ [plain, trimmed] | to_json }}"},
-        "vars": {"plain": "{{ none }}\n", "trimmed": "{{ none -}}\n"},
+        "debug": {"msg": "{{ [plain, trimmed, direct] | to_json }}"},
+        "vars": {"plain": "{{ none }}\n", "trimmed": "{{ none -}}\n", "nullable": None,
+                 "direct": "{{ nullable }}\n"},
     }]}])
     messages, _ = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
     expected = None if MODERN_TEMPLATING or legacy_native else "\n"
-    assert [json.loads(message) for message in messages] == [[expected, expected]]
+    assert [json.loads(message) for message in messages] == [[expected, expected, None]]
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])

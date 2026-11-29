@@ -100,6 +100,15 @@ def test_legacy_padded_inline_resolves_collection_members_once(monkeypatch, nati
     assert "first" in str(result)
 
 
+def test_legacy_selector_distinguishes_direct_null_from_evaluated_null(monkeypatch):
+    from ansiroll.runtime import _selector_alias_value
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    variables = {"nullable": None, "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    assert _selector_alias_value("{{ nullable }}\n", variables, {}) is None
+    assert _selector_alias_value("{{ none }}\n", variables, {}) == "\n"
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 
