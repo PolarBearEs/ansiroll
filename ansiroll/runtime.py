@@ -4652,6 +4652,9 @@ class _Templater:
                     file_filters = {name: _wrap_filter(_file_string_filter)
                                     for name in ("string", "ansible.builtin.string")
                                     if env.filters.get(name) is _string_filter}
+                    first = jinja2.filters.FILTERS["first"]
+                    if env.filters.get("first") is first:
+                        file_filters["first"] = wraps(first)(_wrap_filter(first))
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env

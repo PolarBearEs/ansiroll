@@ -1827,6 +1827,34 @@ def test_delegated_template_can_default_an_agent_mapping_view(tmp_path, method):
     assert output.read_text() == "fixture"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file views propagate deferred markers")
+@pytest.mark.parametrize("fallback", [False, True])
+def test_delegated_template_can_default_after_first_mapping_value(tmp_path, fallback):
+    source = "{{ alias.values() | first" + (" | default('fixture')" if fallback else "") + " }}"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      missing: "{{ absent_value }}"
+      available: ready
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    output.write_text("original")
+    native = _ansible(path, tmp_path)
+    expected = "fixture" if fallback else "original"
+    assert output.read_text() == expected
+    output.write_text("original")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
 @pytest.mark.parametrize(("source", "expected"), [
     ("{{ alias }}", "{'available': 'ready'}"),
