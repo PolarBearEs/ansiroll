@@ -340,6 +340,8 @@ class StrategyModule(StrategyBase):
         if any(item["kind"] == "vars-file-include" for item in controller_reasons):
             self._requires_linear_fallback = True
             linear_reason = "vars-file task selection requires core linear"
+        elif any(item["kind"] == "vars-file-handler" for item in controller_reasons):
+            linear_reason = "templated handler names with dynamic vars files require core linear"
         elif self._requires_linear_fallback:
             linear_reason = "dynamic role or templated action requires core linear"
         elif any(item["kind"] == "vault-source" for item in controller_reasons):
@@ -478,7 +480,7 @@ class StrategyModule(StrategyBase):
             if node.get("_missing_literal_unarchive_source")
         }
         self._deferred_vars_file_keys = (
-            set(play_node.get("vars") or {}) if play_node.get("deferred_vars_files") else None
+            set(play.vars or {}) if play_node.get("controller_vars_files") else None
         )
 
         self._ansiballz = embedder.ansiballz_code or ""
@@ -1355,6 +1357,14 @@ class StrategyModule(StrategyBase):
 
                 for name, packed in metadata.items():
                     value = _restore_rescue_scalars({"value": job_vars[name], **packed})
+                    for path in packed.get("unsafe_paths", ()):
+                        if not path:
+                            value = _mark_unsafe(value)
+                            continue
+                        container = value
+                        for key in path[:-1]:
+                            container = container[key]
+                        container[path[-1]] = _mark_unsafe(container[path[-1]])
                     job_vars[name] = self._restore_play_fallback(
                         value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()),
                         runtime_marker=runtime_marker,
@@ -1677,7 +1687,7 @@ class StrategyModule(StrategyBase):
         missing = sorted(keys - current_vars.keys(), key=str)
         mapping_keys = []
         try:
-            serialized = _json_blob(refreshed, mapping_keys, strict_keys=active_keys)
+            serialized = _json_blob(refreshed, mapping_keys, strict_keys=active_keys, play_scope=True)
         except AnsibleError as ex:
             return {"error": str(ex)}
         if snapshot is not None:
@@ -1689,8 +1699,7 @@ class StrategyModule(StrategyBase):
             "names": sorted(set(self._cur_play.vars or {}) | active_keys, key=str),
             "missing": missing,
             "mapping_keys": mapping_keys,
-            "controller_lookups": self._controller_lookups(
-                {key: current_vars[key] for key in active_keys & current_vars.keys()}),
+            "controller_lookups": self._controller_lookups(refreshed),
         }
 
     @staticmethod
@@ -1711,7 +1720,9 @@ class StrategyModule(StrategyBase):
         }
 
     def _controller_lookup_header(self, variables, selected_vars_files):
-        keys = self._vars_file_keys(selected_vars_files) & variables.keys()
+        keys = self._vars_file_keys(selected_vars_files)
+        keys.update(self._deferred_vars_file_keys or ())
+        keys.intersection_update(variables)
         if not keys:
             return ""
         sources = {key: variables[key] for key in keys}
@@ -1774,7 +1785,7 @@ class StrategyModule(StrategyBase):
         def snapshot(values, scope):
             return _json_blob(values, mapping_keys[scope],
                               scalars=scalars.setdefault(scope, []) if native_text_type or scope == "overrides" else None,
-                              native_text_type=native_text_type)
+                              native_text_type=native_text_type, preserve_vault=True)
 
         loop_items = []
         references = {}
@@ -2200,6 +2211,9 @@ def _controller_fallbacks(play_node):
             if node.get("type") == "include":
                 walk(node.get("tasks"))
                 walk(node.get("handlers"))
+            if node.get("controller_handler_name"):
+                found.append({"kind": "vars-file-handler", "task": node.get("name"),
+                              "reason": "handler name requires hostless vars-file selection"})
             if node.get("fallback"):
                 kind = "controller-fallback"
                 if node.get("_deferred_vault_source"):
@@ -2713,7 +2727,8 @@ def _compact_startup_loop_items(values, table, identities, *, private=False, nat
     return snapshot, references
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, native_text_type=None):
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_scope=False,
+               native_text_type=None, preserve_vault=False):
     from ansiroll.loader import _tag_untrusted
     from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types, _pack_delegated_value
 
@@ -2732,8 +2747,10 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, nativ
     wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()
     if native_text_type is not None:
         wire_types += (native_text_type,)
+    preserve_vault = preserve_vault or play_scope
     try:
-        tagged = _tag_untrusted(values, template_syntax_only=True, native_text_type=native_text_type)
+        tagged = _tag_untrusted(values, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
+                                native_text_type=native_text_type)
         if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
                 and (not wire_types or not _contains_wire_types(tagged, wire_types))):
             return json.dumps(tagged, default=str)
@@ -2742,7 +2759,8 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, nativ
     safe = {}
     for k, v in (values or {}).items():
         try:
-            v = _tag_untrusted(v, template_syntax_only=True, native_text_type=native_text_type)
+            v = _tag_untrusted(v, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
+                                native_text_type=native_text_type)
             typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
             typed_values = bool(wire_types) and _contains_wire_types(v, wire_types)
             if typed_keys or typed_values:
