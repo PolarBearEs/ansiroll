@@ -6200,6 +6200,7 @@ class Runtime:
                 result.update(loop_vars)
             label = loop_vars[loop_var] if unified_results or loop_var == loop_node.get("index_var") else item
             valid_label = True
+            register_label = None
             # Core 2.21 installs the register projection once. Later item
             # bindings can shadow it during label and break_when evaluation.
             project_register = register and (not unified_results or i == 0 or register not in loop_vars)
@@ -6210,14 +6211,17 @@ class Runtime:
                 uses_prior = (register_include_args and _core_at_least(2, 19)
                               and not _result_failed(result) and not result.get("skipped"))
                 if carries_register and project_register and not uses_prior:
-                    label_ctx[register] = self._include_item_register(
+                    projection = self._include_item_register(
                         node, result, result_vars, include_args, shared_items=shared_register_items)
+                    label_ctx[register] = projection
+                    if unified_results and register == loop_var:
+                        register_label = projection
                 if unified_results:
                     label = label_ctx[loop_var]
             if label_source:
                 try:
                     rendered = _fail_on_undef(self.template(label_source, label_ctx, strict=True, comment_only=True))
-                    label = self._finalize_loop_label(rendered) if unified_results else rendered
+                    label = self._finalize_loop_label(rendered, reject_omit=_core_at_least(2, 19))
                 except Exception as ex:
                     valid_label = False
                     if unified_results:
@@ -6257,8 +6261,13 @@ class Runtime:
             if carries_register:
                 base_ctx[register] = self._include_item_register(
                     node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
+            public_label = label
+            if label is register_label and register_label is not None and loop_item.extended is not None:
+                # The implicit register-derived label can contain the same
+                # neighboring item data we suppress in the public result.
+                public_label = {**label, "ansible_loop": _public_loop_metadata(loop_item.extended)}
             presentation = (
-                _LoopItemResult({**reported, "_ansible_item_label": label}, reported.extended)
+                _LoopItemResult({**reported, "_ansible_item_label": public_label}, reported.extended)
                 if (label_source or (unified_results and label is not item))
                 and (not unified_results or label is not None) else reported
             )
@@ -7100,8 +7109,8 @@ class Runtime:
         return ctx
 
     @staticmethod
-    def _finalize_loop_label(label):
-        if _core_at_least(2, 21) and (isinstance(label, _Omit) or label is _KEYWORD_OMIT):
+    def _finalize_loop_label(label, *, reject_omit):
+        if reject_omit and (isinstance(label, _Omit) or label is _KEYWORD_OMIT):
             raise ValueError("A template was resolved to an Omit scalar.")
         return _setup_omit(label) if _core_at_least(2, 19) else label
 
@@ -7182,7 +7191,7 @@ class Runtime:
                         rendered = _fail_on_undef(self.template(
                             label_source, label_ctx, strict=modern_labels, comment_only=True
                         ))
-                        loop_label = self._finalize_loop_label(rendered)
+                        loop_label = self._finalize_loop_label(rendered, reject_omit=modern_labels)
                         if not modern_labels:
                             res["_ansible_item_label"] = loop_label
                     except Exception as ex:

@@ -3473,6 +3473,24 @@ def test_loop_control_label_is_added_to_item_results():
     assert item["item"] == {"name": "public", "secret": "hidden"}
 
 
+def test_expanded_include_default_label_keeps_neighbor_metadata_private(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
+    include = _task("1", "include", "include_tasks", type="include", file="fixture.yml",
+                    register="item", loop=["first", "second"], loop_extended=True, tasks=[
+        _task("2", "check child label", "assert", when=["item == 'first'"], args={
+            "that": ["_ansible_item_label.ansible_loop.nextitem == 'second'"],
+        }),
+    ])
+    rt, frames = run([include])
+    assert not rt.failed
+    first = next(frame for frame in frames if frame.get("is_item"))
+    label = first["result"]["_ansible_item_label"]
+    assert label["item"] == "first"
+    assert not {"allitems", "previtem", "nextitem"}.intersection(label["ansible_loop"])
+
+
 def test_no_log_censors_emitted_result_but_register_keeps_value():
     tasks = [
         _task("1", "secret", "set_fact", args={"secret_value": "hidden"},

@@ -573,13 +573,14 @@ def _uses_nondeterministic_filter(parsed):
 
 
 def _loop_shadowed_names(node):
-    """Names a looped task binds per item. They take precedence over extra
-    vars (Ansible evaluates the task's ``when`` per item with them set)."""
+    """Names a looped task or its included body may bind at runtime."""
     if node.get("loop") is None:
         return frozenset()
     names = _loop_binding_names(
         node.get("loop_var"), node.get("index_var"), node.get("loop_extended"),
     )
+    if node.get("type") == "include":
+        names.add("_ansible_item_label")
     if _has_dynamic_loop_index(node):
         names.add(None)
     return frozenset(names)

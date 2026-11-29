@@ -8897,7 +8897,7 @@ def test_expanded_include_loop_matches_undefined_label_behavior(tmp_path, runner
 
 @pytest.mark.parametrize("case", [
     "invocation", "previous-label", "current-binding", "legacy-error", "default", "null",
-    "null-item", "default-current", "omit-current", "omit-list",
+    "null-item", "default-current", "omit-current", "omit-list", "omit-legacy",
 ])
 def test_expanded_include_loop_label_and_register_context(tmp_path, case):
     from ansiroll.loader import _core_version
@@ -8905,7 +8905,9 @@ def test_expanded_include_loop_label_and_register_context(tmp_path, case):
     version = _core_version()
     if (case == "invocation" and version != (2, 17)
             or case == "previous-label" and version not in ((2, 19), (2, 20))
-            or case in ("current-binding", "null", "null-item", "default-current", "omit-current", "omit-list")
+            or case == "omit-list" and version < (2, 19)
+            or case == "omit-legacy" and version not in ((2, 19), (2, 20))
+            or case in ("current-binding", "null", "null-item", "default-current", "omit-current")
             and version < (2, 21)
             or case == "legacy-error" and version >= (2, 21)):
         pytest.skip("checks version-specific loop behavior")
@@ -8939,6 +8941,16 @@ def test_expanded_include_loop_label_and_register_context(tmp_path, case):
 - assert: {that: 'out.results[0].item is undefined'}
 """
         expected = ["processed=null", "processed=1"]
+    elif case == "omit-legacy":
+        child.write_text('- debug: {msg: unexpected included body}\n')
+        tasks = """- include_tasks: child.yml
+  loop: [first]
+  loop_control: {label: '{{ omit }}'}
+  register: out
+  ignore_errors: true
+- assert: {that: [out is failed, out.results is undefined]}
+"""
+        expected = []
     elif case in ("default-current", "omit-current", "omit-list"):
         child.write_text('- debug: {msg: "processed={{ item }} label={{ \'projection\' '
                          'if _ansible_item_label is mapping else _ansible_item_label }}"}\n')
@@ -8990,6 +9002,8 @@ def test_expanded_include_loop_label_and_register_context(tmp_path, case):
         assert all(message in proc.stdout for message in expected), (runner, proc.stdout)
         if case == "legacy-error":
             assert "processed=" not in proc.stdout
+        elif case == "omit-legacy":
+            assert "unexpected included body" not in proc.stdout
 
 
 def test_expanded_include_loop_exposes_false_condition_through_live_register(tmp_path):
