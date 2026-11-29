@@ -3900,8 +3900,12 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 different_target = resolved != os.path.realpath(path)
                 if different_target:
                     roots = _role_source_roots(task, basedir)
-                    if not (any(_visible_below(read_path, root) for root in roots)
-                            and any(_visible_below(resolved, os.path.realpath(root)) for root in roots)):
+                    leaf = os.path.basename(args["src"])
+                    hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
+                                   and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
+                    if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
+                            and any(_visible_below(resolved, os.path.realpath(root), hidden_leaf=hidden_leaf)
+                                    for root in roots)):
                         raise OSError("normalized source is outside the visible role and playbook roots")
                     if name == "template":
                         lookup_stat = os.stat(path)
@@ -4120,10 +4124,13 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     return True
 
 
-def _visible_below(path, root):
-    """Whether path lies strictly below root through no hidden (dot) component."""
+def _visible_below(path, root, *, hidden_leaf=None):
+    """Whether path lies strictly below root with only an explicitly allowed hidden leaf."""
     rel = os.path.relpath(path, root)
-    return rel != "." and not any(part.startswith(".") for part in rel.split(os.sep))
+    parts = rel.split(os.sep)
+    if parts[-1] == hidden_leaf:
+        parts.pop()
+    return rel != "." and not any(part.startswith(".") for part in parts)
 
 
 def _starts_with_jinja_dir(src):
@@ -4472,16 +4479,15 @@ def _omitted_role_parent_routes(base, parents, visible_roots, cache, remaining, 
                 continue
             entry = Runtime._omitted_role_directory(current + "/" + name)
             if linked:
-                if endpoint:
-                    target = os.path.realpath(child)
-                    if allowed(target) and any(_visible_below(target, root) for root in visible_roots):
-                        try:
-                            os.stat(child)
-                        except (FileNotFoundError, NotADirectoryError):
-                            # A dangling link inside the search root cannot shadow a later source.
-                            continue
-                        except OSError:
-                            pass
+                target = os.path.realpath(child)
+                if allowed(target) and any(_visible_below(target, root) for root in visible_roots):
+                    try:
+                        os.stat(child)
+                    except (FileNotFoundError, NotADirectoryError):
+                        # A dangling link inside the search root cannot shadow a later source.
+                        continue
+                    except OSError:
+                        pass
                 # A link not listed as a directory might be unresolved.
                 aliases[entry] = None
             if endpoint:

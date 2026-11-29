@@ -862,10 +862,13 @@ class StrategyModule(StrategyBase):
                     return {"error": "controller archive %r is outside its task's source directories" % path}
                 if not all(_role_source_path_allowed(absolute, target, roots) for target in {traversed, realpath}):
                     return {"error": "controller role source %r is excluded" % path}
+                normalized_info = os.stat(absolute) if archive_decrypt is None else None
                 raw_info = os.stat(traversed) if traversed != realpath else None
                 if raw_info is not None and action == "copy" and stat.S_ISDIR(raw_info.st_mode):
                     return {"error": "controller role source %r is a directory" % path}
                 with _checked_role_source(realpath, opener=_open_linked_role_source) as (fh, st):
+                    if normalized_info is not None and not os.path.samestat(normalized_info, st):
+                        raise OSError("normalized source changed during lookup")
                     data = fh.read()
                 if is_template and raw_info is not None:
                     st = raw_info

@@ -5877,6 +5877,56 @@ def test_strategy_checks_raw_source_directory_only_for_copy(tmp_path, action):
         assert base64.b64decode(result["data"]) == b"fixture"
 
 
+def test_strategy_requires_normalized_role_source_to_resolve(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+
+    (tmp_path / "sub/nested").mkdir(parents=True)
+    (tmp_path / "link").symlink_to("sub/nested", target_is_directory=True)
+    (tmp_path / "sub/app.zip").write_bytes(b"lookup fixture")
+    (tmp_path / "actual.zip").write_bytes(b"unselected fixture")
+    normalized = tmp_path / "app.zip"
+    normalized.symlink_to("missing/../actual.zip")
+
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    task = SimpleNamespace(_loader=loader, action="unarchive", get_search_path=lambda: [str(tmp_path)])
+    source = "link/../app.zip"
+    lookup = loader.path_dwim_relative_stack(task.get_search_path(), "files", source)
+    assert loader.path_dwim(lookup) == str(normalized)
+    assert not normalized.exists()
+
+    result = _load_strategy_module().StrategyModule._read_controller_source(source, role_task=task)
+    assert "No such file" in result["error"]
+
+
+def test_strategy_rejects_replaced_normalized_role_source_before_reading(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from ansiroll import loader
+
+    source = tmp_path / "app.zip"
+    source.write_bytes(b"first fixture")
+    replacement = tmp_path / "replacement.zip"
+    replacement.write_bytes(b"other fixture")
+    dataloader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(source),
+        path_dwim=lambda path: path,
+    )
+    task = SimpleNamespace(_loader=dataloader, action="unarchive", get_search_path=lambda: [str(tmp_path)])
+
+    @contextmanager
+    def checked_source(path, *, opener):
+        replacement.replace(source)
+        with open(path, "rb") as descriptor:
+            guarded = SimpleNamespace(read=lambda: pytest.fail("replaced source was read"))
+            yield guarded, os.fstat(descriptor.fileno())
+
+    monkeypatch.setattr(loader, "_checked_role_source", checked_source)
+    result = _load_strategy_module().StrategyModule._read_controller_source(source.name, role_task=task)
+    assert "normalized source changed during lookup" in result["error"]
+
+
 def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
     from ansible.parsing.dataloader import DataLoader
     from ansible.parsing.vault import VaultLib, VaultSecret

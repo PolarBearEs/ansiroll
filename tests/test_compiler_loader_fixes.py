@@ -120,14 +120,16 @@ def _bundle_json(source, entry="plays.json"):
 
 @pytest.mark.parametrize("action, subdir", [("template", "templates"), ("copy", "files")])
 @pytest.mark.parametrize("literal_loop", [False, True])
-def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch, action, subdir, literal_loop):
+@pytest.mark.parametrize("basename", ["app.txt", ".app.txt"])
+def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch, action, subdir, literal_loop,
+                                                         basename):
     monkeypatch.setenv("ANSIROLL_TEST_ROLE_SOURCE_NAME", "selected")
-    source = "${ANSIROLL_TEST_ROLE_SOURCE_NAME}/app.txt"
+    source = "${ANSIROLL_TEST_ROLE_SOURCE_NAME}/" + basename
     role_sources = "roles/r/" + subdir + "/"
     lookup_path = tmp_path / (role_sources + source)
-    selected_path = tmp_path / (role_sources + "selected/app.txt")
+    selected_path = tmp_path / (role_sources + "selected/" + basename)
     dest = tmp_path / "installed"
-    rendered_name = "{{ item }}/app.txt" if literal_loop else source
+    rendered_name = "{{ item }}/" + basename if literal_loop else source
     loop = "  loop: ['${ANSIROLL_TEST_ROLE_SOURCE_NAME}']\n" if literal_loop else ""
     selected = "selected payload\n"
     if action == "template":
@@ -138,7 +140,7 @@ def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch,
             f"- {action}:\n    src: '{rendered_name}'\n    dest: '{dest}'\n    mode: preserve\n" + loop
         ),
         role_sources + source: "lookup payload\n",
-        role_sources + "selected/app.txt": selected,
+        role_sources + "selected/" + basename: selected,
     })
     lookup_path.chmod(0o640)
     selected_path.chmod(0o644)
@@ -155,6 +157,34 @@ def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch,
 
     assert _ansiroll(playbook, tmp_path, returncode=0) == native
     assert (dest.read_text(), dest.stat().st_mode & 0o777) == expected
+
+
+@pytest.mark.parametrize("authored, normalized, resolved", [
+    ("link/../app.txt", "selected/.app.txt", None),
+    ("link/../.app.txt", "selected/.app.txt", "selected/.other.txt"),
+    ("link/../.app.txt", ".selected/.app.txt", None),
+    ("link/../.app.txt", "selected/.app.txt", "../outside/.app.txt"),
+])
+def test_literal_role_source_keeps_hidden_normalized_paths_excluded(tmp_path, monkeypatch, authored, normalized,
+                                                                    resolved):
+    from ansiroll import loader
+
+    root = tmp_path / "role"
+    _write(root, {"lookup.txt": "lookup fixture", resolved or normalized: "excluded fixture"})
+    if resolved:
+        spelling = root / normalized
+        spelling.parent.mkdir(parents=True, exist_ok=True)
+        spelling.symlink_to(root / resolved)
+    task = SimpleNamespace(
+        _role=SimpleNamespace(_role_path=str(root)),
+        _loader=SimpleNamespace(path_dwim=lambda _: str(root / normalized)),
+    )
+    monkeypatch.setattr(loader, "_find_needle", lambda *_: str(root / "lookup.txt"))
+    monkeypatch.setattr(loader, "_checked_role_source", lambda *_, **__: pytest.fail("excluded source was opened"))
+
+    node = {"action": "template", "args": {"src": authored}}
+    loader._bake_sources(node, task, str(root))
+    assert "outside the visible" in node["_baked"][authored]["__ansiroll_source_error__"]
 
 
 def test_literal_role_source_retries_normalized_read(tmp_path, monkeypatch):
@@ -1493,6 +1523,7 @@ def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_
 @pytest.mark.parametrize("suffix", ["app.zip", "sibling/../app.zip"])
 @pytest.mark.parametrize("layout", [
     "missing", "present", "unreadable", "outside", "dangling", "linked", "unreadable-link", "outside-link",
+    "dangling-intermediate", "unreadable-intermediate", "outside-intermediate",
 ])
 def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
         tmp_path, monkeypatch, suffix, layout):
@@ -1523,6 +1554,12 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
         endpoint.symlink_to(link_target)
         if layout == "linked":
             _write(target, {"linked.zip": "early fixture"})
+    if layout.endswith("-intermediate"):
+        endpoint = target / "dead"
+        link_target = tmp_path / "missing" if layout == "outside-intermediate" else target / "missing"
+        endpoint.symlink_to(link_target, target_is_directory=True)
+        (late / "dead").mkdir()
+        suffix = "dead/../" + suffix
     if layout == "unreadable":
         list_directory = loader._visible_role_directory
 
@@ -1539,7 +1576,7 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
         expected = link_target
     assert os.path.realpath(selected) == str(expected)
 
-    if layout == "unreadable-link":
+    if layout in ("unreadable-link", "unreadable-intermediate"):
         original_stat = os.stat
 
         def stat(path, *args, **kwargs):
@@ -1554,7 +1591,7 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
     task = {"action": "unarchive", "runtime_id": "archive-fixture"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
     task = json.loads(json.dumps(task))
-    if layout in ("missing", "dangling"):
+    if layout in ("missing", "dangling", "dangling-intermediate"):
         runtime = Runtime({}, "", {}, native_only=True)
 
         def fail_live_read(*args, **kwargs):
