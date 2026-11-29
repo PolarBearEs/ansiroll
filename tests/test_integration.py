@@ -6447,13 +6447,118 @@ def test_strategy_delegated_template_reads_one_inode(tmp_path, monkeypatch, leas
         return {"source": task["_baked"][src.name], "mode": task["_baked_meta"][src.name]["mode"]}
 
     rt = SimpleNamespace(check_mode=False, diff_mode=False, become_user="root",
-                         _copy_transfer_check_mode=None, _run_file_action=record_result)
+                         _copy_transfer_check_mode=None, _copy_content_diff_mode=None, _run_file_action=record_result)
     strategy._local_runtime = lambda _: rt
     frame = {"args": {"src": src.name, "dest": str(tmp_path / "result"), "mode": "preserve"}}
     assert strategy._run_local_template(frame, None) == {"source": "original source", "mode": 0o641}
     assert src.read_text() == "replacement source"
     assert len(source_open_flags) == (2 if leased else 1)
     assert all(flags & os.O_NONBLOCK for flags in source_open_flags)
+
+
+@pytest.mark.parametrize("pathname_is_regular", [False, True], ids=["known-special", "changed-descriptor"])
+def test_strategy_delegated_template_rejects_nonregular_sources(tmp_path, monkeypatch, pathname_is_regular):
+    from ansible.parsing.dataloader import DataLoader
+
+    plugin_type = _load_strategy_module().StrategyModule
+    strategy = plugin_type.__new__(plugin_type)
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    strategy._loader = loader
+    source = tmp_path / "source.j2"
+    source.write_text("synthetic input")
+    stat_path, open_fd, stat_fd = os.stat, os.open, os.fstat
+    opened = []
+
+    def mocked_stat(path, *args, **kwargs):
+        if not pathname_is_regular and os.fsdecode(path) == str(source):
+            return SimpleNamespace(st_mode=stat.S_IFCHR)
+        return stat_path(path, *args, **kwargs)
+
+    def checked_open(path, flags):
+        assert os.fsdecode(path) == str(source)
+        assert pathname_is_regular, "the controller opened a known special file"
+        assert flags & os.O_NONBLOCK
+        fd = open_fd(path, flags)
+        opened.append(fd)
+        return fd
+
+    def mocked_fstat(fd):
+        return SimpleNamespace(st_mode=stat.S_IFCHR) if fd in opened else stat_fd(fd)
+
+    def unexpected_reader(*args, **kwargs):
+        pytest.fail("the controller read from a nonregular file descriptor")
+
+    frame = {"args": {"src": source.name, "dest": str(tmp_path / "result")}}
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", mocked_stat)
+        patch.setattr(os, "open", checked_open)
+        patch.setattr(os, "fstat", mocked_fstat)
+        patch.setattr(os, "fdopen", unexpected_reader)
+        result = strategy._run_local_template(frame, None)
+
+    assert result["failed"] and "not a regular file" in result["msg"]
+    assert len(opened) == int(pathname_is_regular)
+    for fd in opened:
+        with pytest.raises(OSError):
+            stat_fd(fd)
+
+
+@pytest.mark.parametrize(("cli_diff", "content_changed"), [
+    pytest.param(True, True, id="enable-content-diff-from-invocation"),
+    pytest.param(False, True, id="disable-content-diff-from-invocation"),
+    pytest.param(False, False, id="preserve-module-metadata-diff"),
+])
+def test_strategy_delegated_template_diff_omit_uses_native_effective_flag(tmp_path, cli_diff, content_changed):
+    from ansiroll.loader import _core_version
+
+    original = "original synthetic input"
+    rendered = "rendered synthetic input" if content_changed else original
+    destination = tmp_path / "destination.txt"
+    destination.write_text(original + "\n")
+    destination.chmod(0o600)
+    (tmp_path / "source.j2").write_text(rendered + "\n")
+    block_diff = not cli_diff
+    expects_diff = not content_changed or (cli_diff if _core_version() < (2, 17) else block_diff)
+    if not expects_diff:
+        condition = "saved.diff | default([]) | length == 0"
+    elif content_changed:
+        condition = f"saved.diff[0].before | trim == '{original}' and saved.diff[0].after | trim == '{rendered}'"
+    else:
+        condition = "saved.diff.before.mode == '0600' and saved.diff.after.mode == '0640'"
+    mode = "" if content_changed else "            mode: '0640'\n"
+    playbook = """- hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - block:
+        - template:
+            src: source.j2
+            dest: "{{ playbook_dir }}/destination.txt"
+MODE          check_mode: true
+          diff: '{{ omit }}'
+          delegate_to: localhost
+          register: saved
+      diff: BLOCK_DIFF
+    - assert:
+        quiet: true
+        that:
+          - saved is changed
+          - CONDITION
+""".replace("BLOCK_DIFF", json.dumps(block_diff)).replace("CONDITION", json.dumps(condition)).replace("MODE", mode)
+    args = ["-e", json.dumps({"ansible_python_interpreter": sys.executable})]
+    if cli_diff:
+        args.append("--diff")
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, *args, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIROLL_NATIVE_ONLY": "0",
+        })
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, (strategy, output)
+        if not expects_diff:
+            assert original not in output and rendered not in output, (strategy, output)
+        assert destination.read_text() == original + "\n"
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize(("task_diff", "block_diff", "apply_diff", "cli_diff", "hide", "limit", "expected_diff", "legacy_native"), [

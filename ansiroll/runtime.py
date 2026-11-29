@@ -5343,6 +5343,7 @@ class Runtime:
         self.check_mode = check_mode
         self._invocation_check_mode = check_mode
         self._copy_transfer_check_mode = None
+        self._copy_content_diff_mode = None
         self.diff_mode = diff_mode
         self.on_result = on_result
         self.become_password = become_password
@@ -7665,6 +7666,7 @@ class Runtime:
         task_started = time.monotonic()
         inherited_check_mode = self.check_mode
         inherited_transfer_check_mode = self._copy_transfer_check_mode
+        inherited_content_diff_mode = self._copy_content_diff_mode
         inherited_diff_mode = self.diff_mode
         inherited_become_user = self.become_user
         provenance = {"mode": "native-agent"}
@@ -7675,13 +7677,19 @@ class Runtime:
             modes = args_cache.get("execution_modes") if args_cache is not None else None
             if modes is None:
                 check_mode, check_omitted = self._execution_flag(task, "check_mode", ctx, inherited_check_mode)
-                diff_mode, _ = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
+                diff_mode, diff_omitted = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
                 become, become_omitted = self._execution_flag(task, "become_override", ctx, become)
                 # Older copy actions gate transfer on PlayContext.
                 keep_transfer_mode = check_omitted or task.get("check_mode_null")
                 transfer_mode = (self._invocation_check_mode if keep_transfer_mode and not _core_at_least(2, 17)
                                  else inherited_transfer_check_mode)
-                modes = check_mode, diff_mode, become, transfer_mode, become_omitted
+                content_diff_mode = inherited_content_diff_mode
+                if (task.get("special") == "template" and diff_omitted
+                        and _core_at_least(2, 14) and not _core_at_least(2, 17)):
+                    # These Core releases use PlayContext.diff for template
+                    # content and the restored task flag for module calls.
+                    content_diff_mode = inherited_diff_mode
+                modes = check_mode, diff_mode, become, transfer_mode, become_omitted, content_diff_mode
                 if args_cache is not None:
                     args_cache["execution_modes"] = modes
         except Exception as ex:
@@ -7689,8 +7697,10 @@ class Runtime:
                     "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex),
                     "_ansiroll_unknown_outcome": True}
         try:
-            self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode, become_omitted = modes
-            self._task_diff_modes[id(task)] = self.diff_mode
+            (self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode,
+             become_omitted, self._copy_content_diff_mode) = modes
+            self._task_diff_modes[id(task)] = self.diff_mode or (
+                task.get("loop") is None and bool(self._copy_content_diff_mode))
             become_user = task.get("become_user")
             if become and become_omitted and not (self.delegate_fn and task.get("delegate_to")):
                 become_user = ctx.get("ansible_become_user", become_user)
@@ -7794,6 +7804,7 @@ class Runtime:
             self._module_env = None
             self.check_mode = inherited_check_mode
             self._copy_transfer_check_mode = inherited_transfer_check_mode
+            self._copy_content_diff_mode = inherited_content_diff_mode
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
@@ -8908,7 +8919,10 @@ class Runtime:
         local_checksum = hashlib.sha1(data).hexdigest()
         result = {"diff": []}
         if local_checksum != dest_status.get("checksum"):
-            if self.diff_mode and not raw:
+            content_diff_mode = self._copy_content_diff_mode
+            if content_diff_mode is None:
+                content_diff_mode = self.diff_mode
+            if content_diff_mode and not raw:
                 result["diff"].append(self._copy_diff(
                     task, dest_file, data, source_display, from_content, become))
             transfer_check_mode = self._copy_transfer_check_mode
@@ -11019,8 +11033,11 @@ def agent_main():
             frame["host_metadata"] = host_metadata
         if template_metadata:
             frame["template_metadata"] = template_metadata
-        if action == "template" and rt._copy_transfer_check_mode is not None:
-            frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+        if action == "template":
+            if rt._copy_transfer_check_mode is not None:
+                frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+            if rt._copy_content_diff_mode is not None:
+                frame["copy_content_diff_mode"] = rt._copy_content_diff_mode
         if task.get("become_omitted"):
             frame["become_omitted"] = True
         if lazy_play is not None and deferred:
