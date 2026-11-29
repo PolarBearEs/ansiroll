@@ -2923,6 +2923,12 @@ class _LazyMappingEntries(MutableSequence):
             yield self[index]
             index += 1
 
+    def __reversed__(self):
+        index = len(self) - 1
+        while 0 <= index < len(self):
+            yield self[index]
+            index -= 1
+
     def __contains__(self, item):
         if self._values is not None:
             return super().__contains__(item)

@@ -5159,6 +5159,18 @@ def test_mapping_entry_iterator_follows_mutations_after_first_read():
     assert list(iterator) == [("third", 3)]
 
 
+def test_reverse_mapping_entry_iterator_stops_after_shrink():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2, "third": 3}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=False)
+    iterator = reversed(entries)
+    assert next(iterator) == 3
+    del entries[1:]
+    assert list(iterator) == []
+
+
 @pytest.mark.parametrize("arguments, expected, seen", [
     ("'a', 0, 1", 0, ["a"]),
     ("'b', -2, -1", 1, ["b"]),
