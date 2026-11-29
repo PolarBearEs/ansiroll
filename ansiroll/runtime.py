@@ -3762,13 +3762,17 @@ def _finalize_text_segment(context, value):
     return _concretize(value)
 
 
-def _finalize_padded_legacy_segment(context, value):
-    if isinstance(value, range):
-        return list(value)
+def _finalize_legacy_inline_segment(context, value):
     allow_missing = not _core_at_least(2, 13) and _legacy_non_native(context)
     # Materialize deferred members once for both validation and string output.
     result = _mark_unsafe(_finalize_text_segment(context, value))
     return _fail_on_undef(result, allow_missing=allow_missing)
+
+
+def _finalize_padded_legacy_segment(context, value):
+    if isinstance(value, range):
+        return list(value)
+    return _finalize_legacy_inline_segment(context, value)
 
 
 def _modern_inline_collection(value, seen):
@@ -5133,8 +5137,11 @@ class _Templater:
             overlay = env.overlay()
             overlay.filters = _LegacyNativeFilters(env.filters, string_filters)
             if boolean_output:
-                # Preserve output segments until concatenation, including
-                # explicit string values emitted through a Jinja capture.
+                # Validate before continuing to the next output expression,
+                # including expressions written to a capture buffer.
+                pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                overlay.finalize = pass_context(_finalize_legacy_inline_segment)
+                # Keep explicit string values available to concatenation.
                 overlay.concat = _concat_legacy_inline_booleans
                 overlay._ansiroll_keyword_capture = overlay.concat
                 overlay._ansiroll_legacy_text_capture = False

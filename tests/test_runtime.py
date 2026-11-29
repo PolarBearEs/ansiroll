@@ -108,6 +108,31 @@ def test_legacy_selector_distinguishes_direct_null_from_evaluated_null(monkeypat
     assert _selector_alias_value("{{ nullable }}\n", variables, {}) is None
     assert _selector_alias_value("{{ none }}\n", variables, {}) == "\n"
 
+@pytest.mark.parametrize("version", ["2.13.13", "2.16.20", "2.18.20"])
+@pytest.mark.parametrize("source", [
+    "prefix {{ missing }}{{ probe() }}",
+    "{% set fragment %}{{ missing }}{{ probe() }}{% endset %}{{ fragment }}",
+    "{% macro fragment() %}{{ [missing] }}{{ probe() }}{% endmacro %}{{ fragment() }}",
+], ids=["output", "capture", "macro"])
+def test_legacy_inline_validation_stops_before_later_segments(monkeypatch, version, source):
+    from jinja2 import UndefinedError
+
+    from ansiroll.runtime import _fail_on_undef
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    runtime = Runtime({}, "", {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}})
+    calls = []
+
+    def probe():
+        calls.append(True)
+        raise ValueError("later segment")
+
+    runtime.templater.env.globals["probe"] = probe
+    with pytest.raises(UndefinedError, match="missing"):
+        _fail_on_undef(runtime.templater.render_string(source, runtime.ctx()))
+    assert not calls
+
+
 
 @pytest.mark.parametrize(("version", "expected"), [
     ("2.10.17", "True\n"),
