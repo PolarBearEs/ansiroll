@@ -2202,14 +2202,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
         if _LEGACY_SETUP_TEMPLATE in ctx:
             mode = kwargs.get("on_missing", "error")
+            raw_mode = not _core_at_least(2, 12)
+            if raw_mode and isinstance(mode, str):
+                mode = mode.lower()
             if not isinstance(mode, str) or mode not in ("error", "warn", "skip"):
-                error = ValueError('"on_missing" must be one of "error", "warn" or "skip"')
-                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                message = '"on_missing" must be one of "error", "warn" or "skip"'
+                if not raw_mode:
+                    raise _SetupLookupError(message)
+                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, ValueError(message)):
                     return None
+            show_origin = _core_at_least(2, 16) and _ansible_boolean(kwargs.get("show_origin", False))
             values = []
             for term in map(str, args):
                 if term in controller_config:
-                    values.append(controller_config[term])
+                    value = controller_config[term]
+                    values.append((value, None) if show_origin else value)
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
                 elif mode == "error":
@@ -2227,18 +2234,23 @@ def _lookup_values(name, args, kwargs, ctx=None):
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
+            mode = kwargs.get("errors", "strict")
             for term in map(str, args):
                 if term in failures:
                     message = "lookup plugin %r failed for controller file %r: %s" % (
                         qualified_name, term, failures[term])
-                    mode = kwargs.get("errors", "strict")
                     if mode == "warn":
                         _warn_setup_template(ctx, message, key=(term, failures[term]))
                     elif mode != "ignore":
+                        if _LEGACY_SETUP_TEMPLATE in ctx:
+                            raise _SetupLookupError(message)
                         raise ValueError(message)
                     return None
                 if term not in files:
-                    raise ValueError("setup requires an uncaptured controller file %r" % term)
+                    message = "setup requires an uncaptured controller file %r" % term
+                    if _LEGACY_SETUP_TEMPLATE in ctx and mode not in ("warn", "ignore"):
+                        raise _SetupLookupError(message)
+                    raise ValueError(message)
                 value = files[term]
                 if lstrip:
                     value = value.lstrip()

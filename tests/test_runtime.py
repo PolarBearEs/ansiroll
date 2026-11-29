@@ -1950,6 +1950,37 @@ class LookupModule:
         runtime.template("{{ query('dict', 'bad') is none }}", scope)
 
 
+@pytest.mark.parametrize(("version", "mode"), [("2.10.17", "SKIP"), ("2.18.20", "skip")])
+def test_legacy_setup_config_normalizes_modes_by_core_version(monkeypatch, version, mode):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError, _lookup_values
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    context = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_setup_controller_lookups": {
+        "config": ["ABSENT", "DEFAULT_JINJA2_NATIVE"], "config_values": {"DEFAULT_JINJA2_NATIVE": False},
+    }}
+    assert _lookup_values("config", ["ABSENT"], {"on_missing": mode}, context) == []
+    value = _lookup_values("config", ["DEFAULT_JINJA2_NATIVE"], {"show_origin": True}, context)
+    if version == "2.18.20":
+        assert value == [(False, None)]
+        with pytest.raises(_SetupLookupError, match="on_missing"):
+            _lookup_values("config", ["ABSENT"], {"on_missing": "bogus", "errors": "ignore"}, context)
+    else:
+        assert value == [False]
+
+
+@pytest.mark.parametrize("confirmed_failure", [False, True])
+def test_legacy_setup_propagates_strict_file_errors_before_an_identity_test(monkeypatch, confirmed_failure):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    runtime = Runtime({}, "", {})
+    context = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_setup_controller_lookups": {
+        "file_errors": {"file": {"missing.txt": "fixture not found"}} if confirmed_failure else {},
+    }}
+    with pytest.raises(_SetupLookupError, match="missing.txt"):
+        runtime.template("{{ lookup('file', 'missing.txt') is none }}", context)
+
+
 def test_modern_baked_lookup_receives_allow_unsafe(monkeypatch):
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {})
