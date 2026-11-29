@@ -800,6 +800,7 @@ def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     COPY_ACTION:
       content: >-
         {{ 'valid' if lookup('list', 1, 2) == [1, 2] and lookup('list') == []
+           and query('dict', 'fixture', errors='ignore') == []
            else missing | mandatory }}
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))

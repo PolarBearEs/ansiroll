@@ -1922,7 +1922,7 @@ def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
     assert inputs == {"fixture": "value"}
 
 
-def test_legacy_setup_uses_baked_lookup_plugin():
+def test_legacy_setup_uses_baked_lookup_plugin(capsys):
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
 
     runtime = Runtime({}, "", {})
@@ -1930,12 +1930,17 @@ def test_legacy_setup_uses_baked_lookup_plugin():
         "kind": "lookup", "name": "fixture_literal", "source": """
 class LookupModule:
     def run(self, terms, variables=None, **kwargs):
+        if terms:
+            raise ValueError("fixture failure")
         return ["fixture"]
 """,
     }])
     scope = {_LEGACY_SETUP_TEMPLATE: set()}
     assert runtime.template("{{ lookup('fixture_literal') }}", scope) == "fixture"
     assert runtime.template("{{ query('fixture_literal') | first }}", scope) == "fixture"
+    assert runtime.template("{{ lookup('fixture_literal', 'bad', errors='ignore') }}", scope) == ""
+    assert runtime.template("{{ query('fixture_literal', 'bad', errors='warn') | length }}", scope) == "0"
+    assert "fixture failure" in capsys.readouterr().err
 
 
 def test_delegated_fact_writes_share_implicit_localhost_aliases():
