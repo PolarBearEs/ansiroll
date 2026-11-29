@@ -7765,8 +7765,11 @@ class Runtime:
             key = files.get(selected) or "\0live"
             meta = (task.get("_baked_meta") or {}).get(key) or {}
             if action == "template" and key is not None:
-                raw_meta = metadata.get(traversed, meta) if traversed != selected else meta
-                meta = dict(raw_meta, fullpath=os.path.join(base, src))
+                raw_meta = metadata.get(traversed) if traversed != selected else None
+                payload_group = meta.get("inode_group")
+                if raw_meta is not None and (payload_group is None or raw_meta.get("inode_group") != payload_group):
+                    meta = raw_meta
+                meta = dict(meta, fullpath=os.path.join(base, src))
             return key, meta
         return src, {}
 

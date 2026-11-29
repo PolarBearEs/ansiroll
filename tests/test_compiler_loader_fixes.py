@@ -641,7 +641,8 @@ def test_role_traversal_keeps_earlier_sibling_route(tmp_path, monkeypatch, share
 
 
 @pytest.mark.parametrize("layout", ["different-target", "finite-cycle", "base-leaf"])
-def test_role_traversal_keeps_raw_metadata_for_linked_only_payload(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize("same_inode", [False, True], ids=["distinct", "hardlink"])
+def test_role_traversal_keeps_raw_metadata_for_linked_only_payload(tmp_path, monkeypatch, layout, same_inode):
     from types import SimpleNamespace
 
     from ansiroll import loader
@@ -664,7 +665,23 @@ def test_role_traversal_keeps_raw_metadata_for_linked_only_payload(tmp_path, mon
     (root / "shared/base/link").symlink_to(target, target_is_directory=True)
     (root / "sites").mkdir()
     (root / "sites/alias").symlink_to("../shared/base", target_is_directory=True)
-    (root / "shared/base/app.j2").chmod(0o640)
+    payload = root / "shared/base/app.j2"
+    payload.chmod(0o640)
+    if same_inode:
+        (root / raw).unlink()
+        os.link(payload, root / raw)
+        descriptor = payload.stat()
+        original_fstat = os.fstat
+
+        def payload_stat(fd):
+            info = original_fstat(fd)
+            if not os.path.samestat(info, descriptor):
+                return info
+            fields = list(info)
+            fields[stat.ST_MODE] = stat.S_IFREG | 0o640
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(os, "fstat", payload_stat)
     (root / raw).chmod(0o750)
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
 
@@ -673,7 +690,7 @@ def test_role_traversal_keeps_raw_metadata_for_linked_only_payload(tmp_path, mon
                                     str(tmp_path), "templates", source)
     key, meta = Runtime._baked_role_traversal(task, "sites/alias/link/../app.j2")
     assert task["_baked"][key] == "normalized"
-    assert meta["mode"] == 0o750
+    assert meta["mode"] == (0o640 if same_inode else 0o750)
 
 
 def test_role_traversal_reads_linked_payloads_only_for_matching_lexical_routes(tmp_path, monkeypatch):
@@ -968,7 +985,8 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("changed", [None, "directory", "source"])
-def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, monkeypatch, changed):
+@pytest.mark.parametrize("spelling", ["", "/."], ids=["canonical", "dot"])
+def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, monkeypatch, changed, spelling):
     import errno
 
     from ansiroll import loader
@@ -995,8 +1013,9 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
     monkeypatch.setattr(os, "open", open_search_only)
     monkeypatch.setattr(os, "fstat", fstat_descriptor)
     node = {"action": "template"}
-    assert loader._bake_absolute_tree(node, str(anchor / "{{ selection }}.j2"), str(tmp_path), True)
-    baked = node["_baked"][str(source)]
+    prefix = str(anchor) + spelling + "/"
+    assert loader._bake_absolute_tree(node, prefix + "{{ selection }}.j2", str(tmp_path), True)
+    baked = node["_baked"][prefix + source.name]
     if changed is None:
         assert baked == "ordinary fixture"
     else:

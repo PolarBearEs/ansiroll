@@ -4079,7 +4079,7 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     if not _visible_below(tree_root, root):
         return False
     tree_info = None
-    if _ROLE_DIRECTORY_SEARCH_FLAG is None and tree_dir == tree_root:
+    if _ROLE_DIRECTORY_SEARCH_FLAG is None and os.path.abspath(tree_dir) == tree_root:
         # os.walk already reads the fixed tree directory. Open ordinary
         # candidates from there when opening its searchable ancestors for
         # reading is unavailable. Verify the anchor and payload identities.
@@ -4110,9 +4110,9 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
             try:
                 opener = _open_linked_role_source
                 selected = None
-                if tree_info is not None and path == resolved and _visible_below(resolved, tree_dir):
+                if tree_info is not None and os.path.abspath(path) == resolved and _visible_below(resolved, tree_root):
                     selected = os.stat(path, follow_symlinks=False)
-                    opener = partial(opener, anchor=tree_dir, anchor_info=tree_info)
+                    opener = partial(opener, anchor=tree_root, anchor_info=tree_info)
                 with _checked_role_source(resolved, opener=opener) as (fh, st):
                     if selected is not None and not os.path.samestat(selected, st):
                         raise OSError("source changed during lookup")
@@ -4526,7 +4526,17 @@ def _omitted_role_parent_routes(base, parents, visible_roots, cache, remaining, 
     return markers, aliases
 
 
-def _role_traversal_template_metadata(base, names, blocked, files):
+def _baked_role_source_metadata(path, info, inode_groups):
+    metadata = {"fullpath": os.path.abspath(path), "mtime": info.st_mtime, "uid": info.st_uid,
+                "mode": stat.S_IMODE(info.st_mode)}
+    if inode_groups is not None:
+        # Bundle only a per-role group number, never the controller's inode or device.
+        inode = info.st_dev, info.st_ino
+        metadata["inode_group"] = inode_groups.setdefault(inode, len(inode_groups))
+    return metadata
+
+
+def _role_traversal_template_metadata(base, names, blocked, files, inode_groups):
     metadata = {}
     for rel in sorted(blocked.keys() | files.keys()):
         if os.path.basename(rel) not in names:
@@ -4536,6 +4546,9 @@ def _role_traversal_template_metadata(base, names, blocked, files):
         except OSError:
             continue
         metadata[rel] = {"mtime": info.st_mtime, "uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode)}
+        group = inode_groups.get((info.st_dev, info.st_ino))
+        if group is not None:
+            metadata[rel]["inode_group"] = group
     return metadata
 
 
@@ -4910,6 +4923,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     deferred_duplicates = {}
     blockers, shadowed, source_roots = {}, {}, []
     contents = {}
+    inode_groups = {} if subdir == "templates" else None
 
     def bake_source(full, rel, root_index, alternate):
         _, _, root_blocks, root_files = source_roots[root_index]
@@ -4956,12 +4970,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 shadowed[rel].discard(root_index)
             del root_files[rel]
             return
-        if alternate:
-            alternate_meta[key] = {"fullpath": os.path.abspath(full), "mtime": st.st_mtime,
-                                   "uid": st.st_uid, "mode": stat.S_IMODE(st.st_mode)}
-            return
-        meta[rel] = {"fullpath": os.path.abspath(full), "mtime": st.st_mtime, "uid": st.st_uid,
-                     "mode": stat.S_IMODE(st.st_mode)}
+        (alternate_meta if alternate else meta)[key] = _baked_role_source_metadata(full, st, inode_groups)
 
     for base, is_subdir, walk, root_dirs, root_aliases, requires_basename_head, _ in trees:
         root_index = len(source_roots)
@@ -5046,7 +5055,8 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                     deferred_duplicates.setdefault(rel, []).append((root_index, full, follows_skipped_source))
                     continue
                 bake_source(full, rel, root_index, alternate)
-    assets, metadata, direct, linked_payloads = _bake_linked_role_sources(task, basedir, subdir, src, meta, contents)
+    assets, metadata, direct, linked_payloads = _bake_linked_role_sources(
+        task, basedir, subdir, src, meta, contents, inode_groups)
     wanted_paths = {rel for _, _, _, files in source_roots for rel in files}
     wanted_paths.update(os.path.normpath(spelling) for spelling, key in direct.items() if key in assets or key in baked)
     wanted = {os.path.basename(rel) for rel in wanted_paths}
@@ -5225,7 +5235,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
          {**{path: target for path, target in sorted(root_aliases.items()) if target in root_dirs},
           **omitted_routes.get(index, ((), (), (), {}))[3]},
          dict(sorted(root_blocks.items())), root_files,
-         _role_traversal_template_metadata(base, wanted, root_blocks, root_files)
+         _role_traversal_template_metadata(base, wanted, root_blocks, root_files, inode_groups)
          if subdir == "templates" and root_aliases else {}, conditional)
         for index, ((base, *_, conditional), (root_dirs, root_aliases, root_blocks, root_files)) in enumerate(
             zip(trees, source_roots))
@@ -5597,7 +5607,7 @@ def _role_source_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _bake_linked_role_sources(task, basedir, subdir, src, ordinary, contents):
+def _bake_linked_role_sources(task, basedir, subdir, src, ordinary, contents, inode_groups):
     """Bake direct lookup candidates separately from the legacy parent-path map."""
     from collections import deque
     from pathlib import Path
@@ -5759,8 +5769,7 @@ def _bake_linked_role_sources(task, basedir, subdir, src, ordinary, contents):
                     os.close(fd)
             except OSError:
                 continue
-            metadata[key] = {"fullpath": os.path.abspath(path), "mtime": info.st_mtime, "uid": info.st_uid,
-                             "mode": stat.S_IMODE(info.st_mode)}
+            metadata[key] = _baked_role_source_metadata(path, info, inode_groups)
             payloads.setdefault(resolved_path, key)
             direct.update(dict.fromkeys(paths_to_bake, key))
     for spelling, key in direct.items():
