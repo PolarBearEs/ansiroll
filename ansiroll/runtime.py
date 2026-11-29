@@ -10844,9 +10844,13 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
     scalars = []
     undefined = []
     errors = []
+    first_error = None
+    has_omit_or_vault = False
 
     def pack(member, path):
+        nonlocal has_omit_or_vault
         if isinstance(member, _UnavailableControllerVault):
+            has_omit_or_vault = True
             errors.append((path, _CONTROLLER_VAULT_ERROR))
             return None
         backing = member._raw if isinstance(member, (_LazyTplDict, _LazyTplList)) else member
@@ -10855,6 +10859,8 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
             raise ValueError("Circular reference detected")
         if isinstance(member, (dict, _RawSnapshotMapping)):
             keys, wire_keys = _delegate_wire_keys(member, mapping_keys, path)
+            if wire_keys is not keys and _contains_wire_types(keys, (_NativeOmit,)):
+                has_omit_or_vault = True
             packed = {}
         elif isinstance(member, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
             keys = wire_keys = range(len(member))
@@ -10883,9 +10889,13 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
         member_path = (*path, wire_key)
         try:
             packed[wire_key] = pack(source[key], member_path)
+        except _UnavailableControllerVaultError as error:
+            has_omit_or_vault = True
+            errors.append((member_path, str(error)))
+            packed[wire_key] = None
         except jinja2.UndefinedError as error:
-            if not preserve_member_errors:
-                raise
+            if first_error is None:
+                first_error = error
             if isinstance(error, _CapturedTemplateError):
                 errors.append((member_path, str(error)))
             elif error.__cause__ is not None:
@@ -10894,11 +10904,14 @@ def _pack_eager_template_value(value, *, preserve_member_errors=False):
                 undefined.append(member_path)
             packed[wire_key] = None
         except Exception as error:
-            if not preserve_member_errors:
-                raise
+            if first_error is None:
+                first_error = error
             errors.append((member_path, "%s: %s" % (type(error).__name__, error)))
             packed[wire_key] = None
 
+    # A lazy member can add annotations only after earlier members failed.
+    if first_error is not None and not (preserve_member_errors or has_omit_or_vault or scalars):
+        raise first_error
     result = {"value": json.loads(json.dumps(root, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -10919,10 +10932,10 @@ def _has_omit_mapping_key(value, *, include_values=False):
         if id(member) in seen:
             continue
         seen.add(id(member))
-        # Lazy members and literal template-looking text need the eager codec.
+        # Plain JSON loses the types on lazy, undefined and annotated members.
         if include_values and (isinstance(
                 member, (_LazyTplDict, _LazyTplList, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList,
-                         _UnavailableControllerVault) + _WIRE_SCALAR_TYPES)
+                         _UnavailableControllerVault, jinja2.Undefined) + _WIRE_SCALAR_TYPES)
                 or isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True)):
             return True
         if isinstance(member, dict):
@@ -11275,7 +11288,7 @@ def _is_inline_template_data(value):
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    lazy_play=None, controller_vars=None, inline_literals=False, metadata=None,
-                   template_metadata=None, template_host=None, template_native_text=False):
+                   template_metadata=None, template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     modern_template = template_metadata is not None and not _legacy_templating()
     safe = {}
@@ -11323,30 +11336,14 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if modern_template:
-                synthetic_omit = None
-                if key == "hostvars" and type(value) is dict:
-                    local = value.get(template_host)
-                    if type(local) in (dict, _TaskHostVars) and dict.get(local, "omit") is _NATIVE_OMIT:
-                        # Carry the current host's magic binding as metadata without
-                        # sending an otherwise plain inventory through the packer.
-                        json_value = {**value, template_host: {**local, "omit": None}}
-                        if (not _has_omit_mapping_key(json_value, include_values=True)
-                                and not _contains_typed_mapping_keys(json_value)):
-                            synthetic_omit = (template_host, "omit"), {"omit": True}
-                            value = json_value
-                if (synthetic_omit is None and (eager_snapshot or _has_omit_mapping_key(value, include_values=True)
-                                                or _contains_typed_mapping_keys(value))):
-                    annotated = _has_omit_mapping_key(value) or _contains_wire_types(
-                        value, _WIRE_SCALAR_TYPES + (_UnavailableControllerVault,))
-                    packed = _pack_eager_template_value(value, preserve_member_errors=annotated)
+                if (eager_snapshot or _has_omit_mapping_key(value, include_values=True)
+                        or _contains_typed_mapping_keys(value)):
+                    packed = _pack_eager_template_value(value, preserve_member_errors=key == "hostvars")
                     safe[key] = packed.pop("value")
+                    if any(packed.values()):
+                        template_metadata[key] = packed
                 else:
-                    packed = {"undefined": []}
                     safe[key] = json.loads(json.dumps(value, default=str))
-                    if synthetic_omit is not None:
-                        packed["scalars"] = [synthetic_omit]
-                if any(packed.values()):
-                    template_metadata[key] = packed
             elif metadata is not None:
                 packed = _pack_delegated_value(value, preserve_scalars=True)
                 safe[key] = packed.pop("value")
@@ -11537,7 +11534,7 @@ def agent_main():
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
-                                   template_metadata=template_metadata, template_host=rt.host,
+                                   template_metadata=template_metadata,
                                    template_native_text=template_native_text),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
