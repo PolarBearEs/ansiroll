@@ -220,7 +220,12 @@ def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, 
 
 @pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14.1"),
                     reason="legacy native Core preserves quoted string results")
-def test_implicit_setup_replays_timeout_with_trailing_native_alias(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("alias", "expected"), [
+    ('''{{ '"min"' }} ''', '"min"'),
+    (r''' {{ "\t" != "\u0009" }}''', " True"),
+    (r'''{{ "path\x" }} ''', "path\\x "),
+])
+def test_implicit_setup_replays_timeout_with_padded_native_alias(tmp_path, monkeypatch, alias, expected):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
     monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
     messages, recap = _assert_parity(tmp_path, """
@@ -230,12 +235,14 @@ def test_implicit_setup_replays_timeout_with_trailing_native_alias(tmp_path, mon
   vars:
     seconds: 20
     alias: ALIAS
+    expected: EXPECTED
   gather_timeout: >-
-    {{ seconds if alias == '"min"' else lookup('fixture_unused_timeout') }}
+    {{ seconds if alias == expected else lookup('fixture_unused_timeout') }}
   tasks:
+    - debug: {msg: "{{ alias | to_json }}"}
     - debug: {msg: gathered}
-""".replace("ALIAS", json.dumps('''{{ '"min"' }} ''')), extra_vars={"seconds": 30})
-    assert messages == ["gathered"]
+""".replace("ALIAS", json.dumps(alias)).replace("EXPECTED", json.dumps(expected)), extra_vars={"seconds": 30})
+    assert messages == [json.dumps(expected), "gathered"]
     assert recap[3] == "0"
 
 

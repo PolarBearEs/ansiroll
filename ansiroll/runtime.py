@@ -757,16 +757,17 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                 try:
                     env = _AnsirollEnvironment()
                     body = env.parse_inline("{{ " + source + " }}").body
-                    tokens = list(env.for_inline(value).lex(value)) if value != value.strip() else []
-                    prefix = tokens[0][2] if tokens and tokens[0][1] == "data" else ""
-                    suffix = tokens[-1][2] if tokens and tokens[-1][1] == "data" else ""
+                    padding = _legacy_native_padding(value, env.for_inline(value))
                 except jinja2.TemplateSyntaxError:
                     return unknown
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
                     rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
                     config = template_variables.get("__ansiroll_controller_config") or {}
-                    if isinstance(rendered, str) and _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
-                        return _finalize_legacy_native_text(prefix + rendered + suffix, value)
+                    if _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
+                        if isinstance(rendered, (str, bool, int, float, type(None))):
+                            return _finalize_legacy_native_inline(rendered, value, padding)
+                        if any(padding):
+                            return unknown
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
@@ -3418,6 +3419,27 @@ def _finalize_legacy_native_text(value, source):
     return value
 
 
+def _legacy_native_padding(source, env):
+    if source == source.strip():
+        return "", ""
+    tokens = list(env.lex(source))
+    # Core drops one final newline from the template before concatenation.
+    if env.keep_trailing_newline and tokens and tokens[-1][1:] == ("data", "\n"):
+        tokens.pop()
+    prefix = tokens[0][2] if tokens and tokens[0][1] == "data" else ""
+    suffix = tokens[-1][2] if tokens and tokens[-1][1] == "data" else ""
+    return prefix, suffix
+
+
+def _finalize_legacy_native_inline(value, source, padding):
+    prefix, suffix = padding
+    if prefix or suffix:
+        rendered = prefix + str(_fail_on_undef(value)) + suffix
+        value = (_UntrustedConditionValue(rendered)
+                 if isinstance(value, _UntrustedConditionValue) else rendered)
+    return _finalize_legacy_native_text(value, source)
+
+
 class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
@@ -4648,14 +4670,10 @@ class _Templater:
         if expr is not None:
             try:
                 legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
-                if legacy_bare and text != stripped:
-                    tokens = list(env.lex(text))
-                    # Core's lexer drops one final newline before concatenation.
-                    if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
-                        tokens.pop()
-                    legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
+                padding = _legacy_native_padding(text, env) if legacy_bare else ("", "")
+                legacy_bare = legacy_bare and (native_bare or not any(padding))
                 if native_bare:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
@@ -4664,7 +4682,7 @@ class _Templater:
                         native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
                         self._legacy_native_expression_environments[key] = native_env
                     env = self._legacy_native_expression_environments[key]
-                if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
+                if tracking and not (native_bare and any(padding)) and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
                     sequence = self._conditional_list(stripped, env, ctx)
                     if sequence is not _NO_CONDITIONAL_LIST:
                         return sequence
@@ -4715,7 +4733,7 @@ class _Templater:
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if native_bare:
-                result = _finalize_legacy_native_text(result, text)
+                result = _finalize_legacy_native_inline(result, text, padding)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
