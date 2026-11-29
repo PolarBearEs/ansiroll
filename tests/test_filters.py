@@ -425,6 +425,71 @@ class FilterModule:
     assert all(name not in sys.modules for name in names)
 
 
+@pytest.mark.parametrize("entry_point", ["standalone", "agent", "startup-error"])
+def test_runtime_unregisters_jinja_plugins_that_keep_the_environment(monkeypatch, entry_point):
+    import sys
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    plugin = {
+        "kind": "filter", "name": "lifecycle_fixture", "legacy_datetime_only": True,
+        "source": """
+from jinja2 import pass_environment
+
+environment = None
+
+@pass_environment
+def to_datetime(env, value):
+    global environment
+    environment = env
+    return __name__
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+""",
+    }
+    plays = [{"jinja_plugins": [plugin]}]
+    names = []
+
+    def observe(templater):
+        name = templater.render_string("{{ 'fixture' | ansible.legacy.to_datetime }}", {})
+        assert sys.modules[name].environment._ansiroll_templater is templater
+        names.append(name)
+
+    def run_nodes(rt, *args, **kwargs):
+        if not names:
+            observe(rt.templater)
+
+    monkeypatch.setattr(runtime.Runtime, "run_nodes", run_nodes)
+    if entry_point == "standalone":
+        assert runtime.main(plays, {}, "", pretty=True) == 0
+    elif entry_point == "startup-error":
+        def fail_alias(templater, *args):
+            observe(templater)
+            raise RuntimeError("fixture inventory alias failure")
+
+        monkeypatch.setattr(runtime, "_standalone_inventory_alias", fail_alias)
+        with pytest.raises(RuntimeError, match="fixture inventory alias failure"):
+            runtime.main(plays, {}, "", host_vars={"inventory_hostname": "{{ fixture }}"},
+                         launcher_host="localhost", pretty=True)
+    else:
+        for name, value in {"PLAYS": plays, "MODULES": {}, "ANSIBALLZ_CODE": ""}.items():
+            monkeypatch.setattr(runtime, name, value, raising=False)
+        monkeypatch.setattr(runtime.os, "dup", lambda fd: 99)
+        monkeypatch.setattr(runtime.os, "dup2", lambda source, dest: None)
+        monkeypatch.setattr(runtime, "_chan_send", lambda fd, frame: None)
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        monkeypatch.delenv("ANSIROLL_ACCELERATED_MODULES", raising=False)
+        monkeypatch.delenv("ANSIROLL_FAST_FACTS", raising=False)
+        runtime.agent_main()
+
+    assert len(names) == 1
+    try:
+        assert names[0] not in sys.modules
+    finally:
+        sys.modules.pop(names[0], None)
+
+
 @pytest.mark.parametrize("method", ["extend", "__iadd__", "__imul__"])
 @pytest.mark.parametrize("location", ["template", "filter"])
 @pytest.mark.parametrize("observed_before", [False, True])

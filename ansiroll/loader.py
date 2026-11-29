@@ -1912,17 +1912,19 @@ def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
         return
     real_dir = os.path.realpath(directory)
     for name in sorted(os.listdir(directory)):
-        if not name.endswith(".py") or name.startswith("__"):
+        if not name.endswith(".py") or name.startswith((".", "__")):
             continue
         path = os.path.join(directory, name)
         try:
             if legacy_datetime_only:
-                if name.startswith("."):
-                    continue
                 resolved = os.path.realpath(path)
                 if not _visible_below(resolved, real_dir):
                     raise OSError("resolved source is outside its visible filter directory")
-                expected = os.stat(resolved, follow_symlinks=False)
+                try:
+                    expected = os.stat(resolved, follow_symlinks=False)
+                except FileNotFoundError:
+                    # Core skips a dangling candidate at discovery time.
+                    continue
                 if not stat.S_ISREG(expected.st_mode):
                     continue
                 fd = _open_linked_role_source(resolved)

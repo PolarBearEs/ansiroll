@@ -4819,6 +4819,7 @@ class _Templater:
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
+        self._jinja_plugin_finalizers = []
         self._local_datetime_priority = None
         self._local_datetime_source = None
         self._datetime_plugin_candidates = []
@@ -5073,10 +5074,15 @@ class _Templater:
         except Exception:
             sys.modules.pop(module_name, None)
             return {}  # a whole-file failure cannot be attributed to a name
-        # The module remains available to exported callables until the
-        # owning templater is collected.
-        finalize(self, sys.modules.pop, module_name, None)
+        self._jinja_plugin_finalizers.append(finalize(self, sys.modules.pop, module_name, None))
         return exports
+
+    def _release_jinja_plugins(self):
+        # Plugins can retain their Jinja environment. Release the module roots
+        # when the runtime finishes so those environments can be collected.
+        for finalizer in self._jinja_plugin_finalizers:
+            finalizer()
+        self._jinja_plugin_finalizers.clear()
 
     def _resolve_legacy_datetime_filter(self):
         candidates = sorted(self._datetime_plugin_candidates, key=operator.itemgetter(0))
@@ -5952,17 +5958,21 @@ class Runtime:
         if active_datetime_roles is not None:
             self.templater._active_datetime_roles = active_datetime_roles
         self._registered_play = standalone_play if standalone_play is not None else inventory_alias_play
-        if self._registered_play is not None:
-            self._register_play_plugins(self._registered_play)
-        if inventory_alias_play is not None:
-            self.host = _standalone_inventory_alias(self.templater, self.vars["inventory_hostname"], self.host,
-                                                    self._task_host_vars(), self.extra_vars, inventory_alias_play)
-            self.vars["inventory_hostname"] = _mark_unsafe(self.host)
-            short = _mark_unsafe(_inventory_hostname_short(self.host))
-            self._inventory_defaults = {**self._inventory_defaults, "inventory_hostname_short": short}
-            self.vars.setdefault("inventory_hostname_short", short)
-            self._initial_host_vars = self._task_host_vars()
-            self._vars_file_host_vars = self._initial_host_vars
+        try:
+            if self._registered_play is not None:
+                self._register_play_plugins(self._registered_play)
+            if inventory_alias_play is not None:
+                self.host = _standalone_inventory_alias(self.templater, self.vars["inventory_hostname"], self.host,
+                                                        self._task_host_vars(), self.extra_vars, inventory_alias_play)
+                self.vars["inventory_hostname"] = _mark_unsafe(self.host)
+                short = _mark_unsafe(_inventory_hostname_short(self.host))
+                self._inventory_defaults = {**self._inventory_defaults, "inventory_hostname_short": short}
+                self.vars.setdefault("inventory_hostname_short", short)
+                self._initial_host_vars = self._task_host_vars()
+                self._vars_file_host_vars = self._initial_host_vars
+        except BaseException:
+            self.templater._release_jinja_plugins()
+            raise
         self.failed = False
         self.unreachable = False
         if self.become_password is None:
@@ -10318,7 +10328,10 @@ class Runtime:
 
     # ---- module execution ------------------------------------------------
     def cleanup(self):
-        self._close_workers()
+        try:
+            self._close_workers()
+        finally:
+            self.templater._release_jinja_plugins()
 
     def _asset_bytes(self, marker):
         if isinstance(marker, dict) and "__ansiroll_source_error__" in marker:
@@ -10908,7 +10921,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
         finally:
             engine_profile["play_execution"] += time.monotonic() - play_started
             cleanup_started = time.monotonic()
-            rt.cleanup()  # shut the worker down
+            rt.cleanup()
             engine_profile["worker_cleanup"] += time.monotonic() - cleanup_started
         host_var_overrides = rt._set_fact_overrides
         include_vars_layer = rt._include_vars_layer

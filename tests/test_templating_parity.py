@@ -1939,6 +1939,22 @@ def test_configured_datetime_filter_identity_checks_precede_source_decoding(tmp_
     assert "filter source changed" in str(error.value.__cause__)
 
 
+def test_configured_datetime_filter_cannot_disappear_after_stat(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    source = tmp_path / "dates.py"
+    source.write_text("fixture")
+
+    def open_missing(path):
+        assert path == str(source)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(loader, "_open_linked_role_source", open_missing)
+    with pytest.raises(ValueError, match="cannot bundle filter source") as error:
+        list(loader._read_jinja_plugins(str(tmp_path), "filter", legacy_datetime_only=True))
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+
+
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 @pytest.mark.parametrize("use_strategy", [False, True])
 @pytest.mark.parametrize("configured", [False, True])
@@ -1975,11 +1991,14 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
-@pytest.mark.parametrize("source_kind", ["annotations", "adjacent-encoding", "configured-encoding", "invalid-candidate"])
+@pytest.mark.parametrize("source_kind", [
+    "annotations", "adjacent-encoding", "configured-encoding", "invalid-candidate",
+    "hidden-candidate", "dangling-candidate",
+])
 def test_bundled_datetime_filter_uses_python_source_semantics(tmp_path, monkeypatch, source_kind):
     from ansible.plugins.loader import filter_loader
 
-    adjacent = source_kind == "adjacent-encoding"
+    adjacent = source_kind in ("adjacent-encoding", "hidden-candidate")
     directory = tmp_path / ("filter_plugins" if adjacent else "configured")
     directory.mkdir()
     if not adjacent:
@@ -1988,6 +2007,14 @@ def test_bundled_datetime_filter_uses_python_source_semantics(tmp_path, monkeypa
         monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(directory))
     if source_kind == "invalid-candidate":
         (directory / "before.py").write_bytes(b"# coding: unregistered-fixture-encoding\n")
+    elif source_kind == "dangling-candidate":
+        (directory / "before.py").symlink_to("missing.py")
+    elif source_kind == "hidden-candidate":
+        (directory / ".before.py").write_text("""
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "hidden"}
+""")
     if source_kind == "annotations":
         source = '''from __future__ import annotations
 from dataclasses import dataclass
