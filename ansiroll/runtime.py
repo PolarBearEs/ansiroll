@@ -7658,8 +7658,9 @@ class Runtime:
                         for key, value in args.items()}
         for key, value in raw.items():
             normalized = finalize(value if free_form else self.template(value, ctx))
-            args.pop(key, None)
-            if normalized is not _OMIT:
+            if normalized is _OMIT:
+                args.pop(key, None)
+            else:
                 if (type(value) is str
                         and _legacy_templating()
                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
