@@ -8797,6 +8797,82 @@ def test_strategy_restores_deep_packed_task_state(tmp_path, monkeypatch, depth, 
             assert branch[("fixture", 1)][1].__UNSAFE__ is True
 
 
+@pytest.mark.parametrize("bounded", [False, True], ids=["full-depth", "bounded-peer"])
+def test_rescued_result_can_start_the_next_agent_play(tmp_path, monkeypatch, bounded):
+    from ansiroll import runtime
+
+    strategy = _load_strategy_module()
+    plugin = strategy.StrategyModule.__new__(strategy.StrategyModule)
+    channel = strategy._Channel.__new__(strategy._Channel)
+    host = SimpleNamespace(name="target")
+    receive_depth = 256 if bounded else runtime._json_wire_receive_depth()
+    monkeypatch.setattr(runtime, "_INJECTED_WIRE_RECEIVE_DEPTH", receive_depth, raising=False)
+
+    branch = {("{{ fixture_key }}", 1): [range(3), b"fixture", "{{ 6 * 7 }}"]}
+    for _ in range(600):
+        branch = [branch]
+    result = {"deep": branch, "shallow": "ready", "literal": "{{ 6 * 7 }}"}
+    packed = runtime._pack_include_value(result, preserve_scalars=True)
+    assert bool(packed.get("errors")) is bounded
+    with (tmp_path / "rescue-frame").open("w+b") as file:
+        runtime._chan_send(file.fileno(), {"t": "rescue", "result": packed})
+        file.seek(0)
+        channel.proc = SimpleNamespace(stdout=file)
+        frame = channel.recv()
+    rescued = plugin._restore_rescue_value(frame["result"])
+    plugin._variable_manager = SimpleNamespace(
+        _nonpersistent_fact_cache={},
+        _ansiroll_private_rescue_facts={host.name: {"ansible_failed_result": rescued}},
+    )
+    header = plugin._var_header(host, {})
+
+    agent = """
+import sys
+from ansiroll import runtime
+
+exec(sys.stdin.read(), vars(runtime))
+runtime.PLAYS = [{"gather_facts": False, "tasks": [{
+    "type": "task", "name": "Read the shallow rescue sibling", "action": "debug", "special": "debug",
+    "args": {"msg": "{{ ansible_failed_result.shallow }}: {{ ansible_failed_result.literal }}"},
+}]}]
+runtime.MODULES = {}
+runtime.ANSIBALLZ_CODE = ""
+
+class FixtureRuntime(runtime.Runtime):
+    def __init__(self, *args, **kwargs):
+        value = kwargs["host_var_overrides"]["ansible_failed_result"]["deep"]
+        if sys.argv[1] == "bounded":
+            while type(value) is list:
+                value, = value
+            assert runtime._is_undef(value)
+            assert "JSON wire nesting limit exceeded" in value._undefined_message
+        else:
+            for _ in range(600):
+                value, = value
+            key, = value
+            assert key == ("{{ fixture_key }}", 1)
+            assert isinstance(key[0], runtime._UnsafeText)
+            assert value[key] == [range(3), b"fixture", "{{ 6 * 7 }}"]
+            assert isinstance(value[key][2], runtime._UnsafeText)
+        super().__init__(*args, **kwargs)
+
+runtime.Runtime = FixtureRuntime
+runtime.agent_main()
+"""
+    proc = subprocess.run([sys.executable, "-c", agent, "bounded" if bounded else "full"],
+                          input=header.encode(), capture_output=True, timeout=15)
+    assert proc.returncode == 0, proc.stderr.decode()
+    channel.proc = SimpleNamespace(stdout=io.BytesIO(proc.stdout))
+    frames = {}
+    while True:
+        frame = channel.recv()
+        if frame is None:
+            break
+        frames[frame["t"]] = frame
+    assert not frames["done"]["failed"], frames["result"]
+    assert frames["result"]["frame"]["result"]["msg"] == "ready: {{ 6 * 7 }}"
+
+
 def test_strategy_legacy_task_value_preserves_templates_and_container_types():
     from ansible.errors import AnsibleError
 

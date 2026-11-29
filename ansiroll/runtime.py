@@ -11127,6 +11127,31 @@ def _restore_rescue_scalars(packed):
     return _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
 
 
+def _mark_rescued_wire_value(value):
+    """Mark decoded rescue data without recursing into wire containers."""
+    pending = []
+
+    def copy_member(member):
+        if type(member) is dict:
+            copy = {}
+        elif type(member) is list:
+            copy = []
+        else:
+            return _mark_unsafe(member)
+        pending.append((member, copy))
+        return copy
+
+    restored = copy_member(value)
+    while pending:
+        source, copy = pending.pop()
+        if type(source) is dict:
+            for key, member in source.items():
+                copy[_mark_unsafe_key(key)] = copy_member(member)
+        else:
+            copy.extend(map(copy_member, source))
+    return restored
+
+
 def _restore_agent_rescue_value(packed):
     restored = _restore_rescue_scalars(packed)
     missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
@@ -11134,7 +11159,7 @@ def _restore_agent_rescue_value(packed):
     replacements.extend((path, _captured(message)) for path, message in packed.get("errors", ()))
     restored = _replace_delegated_values(restored, replacements)
     _restore_delegated_mapping_keys(restored, packed.get("mapping_keys", ()))
-    return _mark_unsafe(restored)
+    return _mark_rescued_wire_value(restored)
 
 
 def _restore_startup_loop_items(wire, snapshots):
