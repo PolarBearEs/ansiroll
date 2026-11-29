@@ -1368,7 +1368,9 @@ def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_
 
 
 @pytest.mark.parametrize("suffix", ["app.zip", "sibling/../app.zip"])
-@pytest.mark.parametrize("layout", ["missing", "present", "unreadable", "outside"])
+@pytest.mark.parametrize("layout", [
+    "missing", "present", "unreadable", "outside", "dangling", "linked", "unreadable-link", "outside-link",
+])
 def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
         tmp_path, monkeypatch, suffix, layout):
     import json
@@ -1392,6 +1394,12 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
     _write(target, {".private-directory/entry.zip": "omitted fixture"})
     if layout == "present":
         _write(target, {"app.zip": "early fixture"})
+    if layout in ("dangling", "linked", "unreadable-link", "outside-link"):
+        endpoint = target / "app.zip"
+        link_target = tmp_path / "missing.zip" if layout == "outside-link" else target / "linked.zip"
+        endpoint.symlink_to(link_target)
+        if layout == "linked":
+            _write(target, {"linked.zip": "early fixture"})
     if layout == "unreadable":
         list_directory = loader._visible_role_directory
 
@@ -1403,14 +1411,27 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
     native = DataLoader()
     native.set_basedir(str(tmp_path))
     selected = native.path_dwim_relative_stack([str(early), str(late)], "files", source)
-    assert os.path.realpath(selected) == str((target if layout == "present" else late) / "app.zip")
+    expected = target / "app.zip" if layout == "present" else late / "app.zip"
+    if layout == "linked":
+        expected = link_target
+    assert os.path.realpath(selected) == str(expected)
+
+    if layout == "unreadable-link":
+        original_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if path == str(endpoint):
+                raise PermissionError(path)
+            return original_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(loader.os, "stat", stat)
 
     roots = [(str(early), False), (str(late), True)]
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
     task = {"action": "unarchive", "runtime_id": "archive-fixture"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
     task = json.loads(json.dumps(task))
-    if layout == "missing":
+    if layout in ("missing", "dangling"):
         runtime = Runtime({}, "", {}, native_only=True)
 
         def fail_live_read(*args, **kwargs):

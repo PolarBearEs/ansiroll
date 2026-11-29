@@ -4437,13 +4437,27 @@ def _omitted_role_parent_routes(base, parents, visible_roots, cache, remaining, 
             else:
                 aliases[entry] = None
         for name in files:
-            if matches_endpoint(name):
-                entry = Runtime._omitted_role_directory(current + "/" + name)
-                markers.add(entry + ":entry")
-            if os.path.islink(os.path.join(path, name)):
+            child = os.path.join(path, name)
+            linked = os.path.islink(child)
+            endpoint = matches_endpoint(name)
+            if not linked and not endpoint:
+                continue
+            entry = Runtime._omitted_role_directory(current + "/" + name)
+            if linked:
+                if endpoint:
+                    target = os.path.realpath(child)
+                    if allowed(target) and any(_visible_below(target, root) for root in visible_roots):
+                        try:
+                            os.stat(child)
+                        except (FileNotFoundError, NotADirectoryError):
+                            # A dangling link inside the search root cannot shadow a later source.
+                            continue
+                        except OSError:
+                            pass
                 # A link not listed as a directory might be unresolved.
-                entry = Runtime._omitted_role_directory(current + "/" + name)
                 aliases[entry] = None
+            if endpoint:
+                markers.add(entry + ":entry")
     return markers, aliases
 
 
