@@ -2434,12 +2434,17 @@ def test_controller_conditional_and_loop_failures_report_native_primary_error(tm
 
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
+        if self._task.args.get("success"):
+            return {"changed": False}
         return {"failed": True, "msg": "fixture action error", "fixture": "value"}
 """)
     playbook = """- hosts: localhost
   connection: local
   gather_facts: false
   tasks:
+    - synchronize: {success: true}
+      failed_when: true
+      ignore_errors: true
     - synchronize: {}
       failed_when: true
       ignore_errors: true
@@ -2456,17 +2461,22 @@ class ActionModule(ActionBase):
           - explicit.msg == 'fixture action error'
           - invalid.msg == 'fixture action error'
 """
+    native_headlines = None
     for strategy in ("linear", "ansiroll.core.ansiroll"):
         result = _run_strategy_play(tmp_path, playbook, environment={
             "ANSIBLE_STRATEGY": strategy, "ANSIBLE_DISPLAY_TRACEBACK": "never",
         }, timeout=90)
         assert result.returncode == 0, result.stdout + result.stderr
         errors = re.findall(r"(?m)^\[ERROR\]: .*$", result.stdout)
-        assert len(errors) == 3, errors
-        assert "A 'failed_when' expression evaluated to 'True'." in errors[0]
-        assert "A 'failed_when' expression failed" in errors[1]
-        assert "absent_fixture_condition" in errors[1]
-        assert "fixture action error" in errors[2]
+        assert len(errors) == 4, errors
+        if native_headlines is None:
+            native_headlines = errors[:2]
+        else:
+            assert errors[:2] == native_headlines
+        assert all("A 'failed_when' expression evaluated to 'True'." in error for error in errors[:2])
+        assert "A 'failed_when' expression failed" in errors[2]
+        assert "absent_fixture_condition" in errors[2]
+        assert "fixture action error" in errors[3]
 
 
 def test_controller_diagnostic_round_trip_preserves_linked_and_grouped_events():
