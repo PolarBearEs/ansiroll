@@ -1367,24 +1367,63 @@ def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_
     assert "early fixture" not in task["_baked"].values()
 
 
-def test_compile_dynamic_archive_revalidates_parent_of_omitted_symlink(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix", ["app.zip", "sibling/../app.zip"])
+@pytest.mark.parametrize("layout", ["missing", "present", "unreadable", "outside"])
+def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
+        tmp_path, monkeypatch, suffix, layout):
+    import json
     from types import SimpleNamespace
+
+    from ansible.parsing.dataloader import DataLoader
 
     from ansiroll import loader
     from ansiroll.runtime import Runtime
 
     early, late = tmp_path / "early", tmp_path / "late"
-    _write(early, {"target/app.zip": "early fixture"})
+    target = tmp_path / "outside" if layout == "outside" else early / "target"
+    (target / "nested").mkdir(parents=True)
+    (target / "sibling").mkdir()
+    (early / "branch").mkdir(parents=True)
+    (early / ".scratch").symlink_to(target / "nested", target_is_directory=True)
+    (late / ".scratch").mkdir(parents=True)
+    (late / "branch").mkdir()
+    (late / "sibling").mkdir()
     _write(late, {"app.zip": "later fixture"})
-    (early / "target/nested").mkdir()
-    (early / ".scratch").symlink_to("target/nested", target_is_directory=True)
+    _write(target, {".private-directory/entry.zip": "omitted fixture"})
+    if layout == "present":
+        _write(target, {"app.zip": "early fixture"})
+    if layout == "unreadable":
+        list_directory = loader._visible_role_directory
+
+        def list_visible(path, cache, **kwargs):
+            return None if path == str(target) else list_directory(path, cache, **kwargs)
+
+        monkeypatch.setattr(loader, "_visible_role_directory", list_visible)
+    source = "branch/../.scratch/../" + suffix
+    native = DataLoader()
+    native.set_basedir(str(tmp_path))
+    selected = native.path_dwim_relative_stack([str(early), str(late)], "files", source)
+    assert os.path.realpath(selected) == str((target if layout == "present" else late) / "app.zip")
+
     roots = [(str(early), False), (str(late), True)]
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
-    task = {"action": "unarchive"}
+    task = {"action": "unarchive", "runtime_id": "archive-fixture"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
-    assert Runtime._baked_source_key(task, ".scratch/../app.zip") == "\0live"
-    assert task["_baked_role_live_archive"]
+    task = json.loads(json.dumps(task))
+    if layout == "missing":
+        runtime = Runtime({}, "", {}, native_only=True)
+
+        def fail_live_read(*args, **kwargs):
+            pytest.fail("a verified missing endpoint must not require a controller read")
+
+        runtime.controller_source_fn = fail_live_read
+        assert runtime._baked_module_source(task, {"src": source}) == b"later fixture"
+    else:
+        assert Runtime._baked_source_key(task, source) == "\0live"
+        assert task["_baked_role_live_archive"]
     assert "early fixture" not in task["_baked"].values()
+    assert "omitted fixture" not in task["_baked"].values()
+    assert ".private-directory" not in json.dumps(task["_baked_tree_traversal"][0])
 
 
 @pytest.mark.parametrize("suffix_dir", [None, "unrelated/fixed", "reachable"])
