@@ -1166,6 +1166,46 @@ def test_legacy_setup_captures_plain_alternate_filename(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup captures file lookups from defaults")
+def test_legacy_setup_keeps_alternate_members_merged_with_extra_vars(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge")
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  module_defaults:
+    COPY_ACTION:
+      content: '{{ settings.content }}'
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
+        "config-dev.yml": "settings: {content: build}\n",
+        "config-prod.yml": """settings: {content: '{{ lookup("file", "launch.txt") }}'}\n""",
+        "files/launch.txt": "launch fixture\n",
+    })
+    plays, _ = parse_playbook(str(path), extra_vars={"settings": {"extra": True}})
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"launch.txt"}
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup can resolve a bare file-lookup term")
+def test_legacy_setup_confines_compile_selected_filename_binding(tmp_path):
+    sibling = tmp_path / "controller-fixture.txt"
+    sibling.write_text("fixture outside lookup roots\n")
+    project = tmp_path / "playbook"
+    project.mkdir()
+    path = _write(project, """
+- hosts: localhost
+  module_defaults:
+    COPY_ACTION:
+      content: '{{ query("file", selected_name) }}'
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    plays, _ = parse_playbook(str(path), extra_vars={"selected_name": str(sibling)})
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]
+    assert str(sibling) not in captured.get("file", {})
+
+
 @pytest.mark.parametrize("merge", [False, True], ids=["replace", "merge"])
 def test_implicit_setup_does_not_capture_shadowed_vars_file_lookups(tmp_path, monkeypatch, merge):
     monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge" if merge else "replace")

@@ -174,7 +174,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                 scoped = lookups["unrelated_defaults"]
                 scoped_env = scoped["env"]
                 files, file_errors = _capture_setup_files(
-                    play, lookups.get("file", {}), lookups.get("alternate_file", {}))
+                    play, lookups.get("file", {}), lookups.get("file_bindings", {}))
                 setup_scope = setup_layers["gather_setup_scope"]
                 setup_scope["controller_lookups"] = {
                     "env": sorted(set(node.pop("_gather_compile_env_names", ())) | set(env_names) | scoped_env),
@@ -398,7 +398,7 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
             for mapping in contents:
                 file_names.update(mapping)
                 for key, value in mapping.items():
-                    if setup_sources and key not in export_replacements and key not in magic and key not in extra_vars:
+                    if setup_sources and key not in export_replacements and key not in magic:
                         values = file_values.setdefault(key, [])
                         if static:
                             # A static vars file always overlays earlier candidates.
@@ -410,10 +410,17 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
                         values.append(value)
                     for source, _, _ in _selector_template_sources(value):
                         file_aliases.setdefault(key, set()).add(source)
+    for key in file_values.keys() & extra_vars.keys():
+        overlay = extra_vars[key]
+        if merge_hashes and _vars_hash_mapping(overlay):
+            file_values[key] = [_f_combine(value, overlay, recursive=True)
+                                for value in file_values[key] if _vars_hash_mapping(value)]
+        else:
+            del file_values[key]
     if setup_sources:
         # File lookups can refer to explicitly authored assets in any reachable
         # branch. Environment and config capture still follows the build scope.
-        file_lookups = {"file": {}, "alternate_file": {}}
+        file_lookups = {"file": {}, "file_bindings": {}}
         for source, legacy_setup, _ in setup_sources:
             _gather_timeout_dependencies(
                 source, lookup_scope, _GATHER_STRING_METHODS, allow_controller=True,
@@ -473,13 +480,13 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
     return result
 
 
-def _capture_setup_files(play, terms_by_alias, alternates):
+def _capture_setup_files(play, terms_by_alias, bindings_by_alias):
     """Resolve build-known early setup file lookups using the controller search path."""
     from ansible.errors import AnsibleError
     from ansible.plugins import loader as plugin_loader
     from ansible.plugins.lookup import file as builtin_file
 
-    if not terms_by_alias and not alternates:
+    if not terms_by_alias and not bindings_by_alias:
         return {}, {}
     loader = play._loader
     plugin = plugin_loader.lookup_loader.get("ansible.builtin.file", loader=loader)
@@ -492,18 +499,18 @@ def _capture_setup_files(play, terms_by_alias, alternates):
     captured = {}
     failures = {}
     roots = {os.path.realpath(os.fsdecode(root)) for root in (*search_path, loader.get_basedir())}
-    for alias in sorted(terms_by_alias.keys() | alternates.keys()):
+    for alias in sorted(terms_by_alias.keys() | bindings_by_alias.keys()):
         if alias != "ansible.builtin.file":
             resolved = plugin_loader.lookup_loader.find_plugin_with_context(alias).plugin_resolved_path
             if overrides_file or not resolved or os.path.realpath(resolved) != builtin_path:
                 continue
         files = captured[alias] = {}
         names = terms_by_alias.get(alias, set())
-        for name in sorted(names | alternates.get(alias, set())):
+        for name in sorted(names | bindings_by_alias.get(alias, set())):
             try:
                 source = name
                 if name not in names:
-                    # Alternate bindings must resolve to an authored local asset.
+                    # Filename bindings must resolve to an authored local asset.
                     selected = plugin.find_file_in_search_path(variables, "files", name, ignore_missing=True)
                     if selected is None:
                         raise AnsibleError("could not locate file in lookup: %s" % name)
@@ -581,17 +588,16 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
-                    if plugin == "file" and legacy_setup:
+                    if plugin == "file" and legacy_setup and "file_bindings" in lookups:
                         bindings = analysis[0]
+                        candidates = lookups["file_bindings"].setdefault(alias, set())
                         for arg in call.args[1:]:
                             if isinstance(arg, nodes.Name) and arg.name not in bindings.get(id(arg), {}):
                                 path = key_scope.get(arg.name)
                                 if isinstance(path, str) and not _looks_setup_template(path):
-                                    terms.add(path)
-                                if "alternate_file" in lookups:
-                                    candidates = lookups["alternate_file"].setdefault(alias, set())
-                                    candidates.update(value for value in (alternate_values or {}).get(arg.name, ())
-                                                      if isinstance(value, str) and not _looks_setup_template(value))
+                                    candidates.add(path)
+                                candidates.update(value for value in (alternate_values or {}).get(arg.name, ())
+                                                  if isinstance(value, str) and not _looks_setup_template(value))
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,
                                                 resolve_aliases=resolve_aliases, analysis=analysis,
                                                 retain_mutable=retain_mutable):
