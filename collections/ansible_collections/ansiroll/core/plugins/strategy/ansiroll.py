@@ -1317,6 +1317,8 @@ class StrategyModule(StrategyBase):
 
     def _run_local_template(self, frame, become_pass, resolve_play_var=None, *, source_task=None):
         """Resolve and render the controller's template through the in-memory runtime."""
+        from ansiroll.loader import _checked_role_source, _RoleSourceLeaseError
+
         args = dict(frame.get("args") or {})
         src = args.get("src")
         if not isinstance(src, str) or not src:
@@ -1329,22 +1331,27 @@ class StrategyModule(StrategyBase):
         search_path = source_task.get_search_path() if source_task is not None else []
         try:
             fullpath = loader.path_dwim_relative_stack(search_path, "templates", src)
-            if not os.path.isfile(loader.path_dwim(fullpath)):
-                return {"failed": True, "changed": False, "msg": "template: source is not a regular file"}
-            data, _ = loader._get_file_contents(fullpath)
+            path = loader.path_dwim(fullpath)
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise OSError("source is not a regular file")
+            with _checked_role_source(path) as (handle, st):
+                data = handle.read()
+            data, _ = _decrypt_controller_file(loader, path, data)
             raw = data.decode("utf-8", "surrogateescape")
-            st = os.stat(fullpath)
-        except (OSError, AnsibleError) as ex:
+        except (OSError, AnsibleError, _RoleSourceLeaseError) as ex:
             return {"failed": True, "changed": False, "msg": "template: %s" % ex}
         rt = self._local_runtime(become_pass)
-        previous = rt.check_mode, rt.diff_mode, rt.become_user, rt._copy_transfer_check_mode
+        previous = (rt.check_mode, rt.diff_mode, rt.become_user,
+                    rt._copy_transfer_check_mode, rt._copy_content_diff_mode)
         try:
             rt.check_mode = bool(frame.get("check_mode"))
             rt.diff_mode = bool(frame.get("diff_mode"))
             rt.become_user = str(frame.get("become_user") or "root")
             rt._copy_transfer_check_mode = frame.get("copy_transfer_check_mode")
+            rt._copy_content_diff_mode = frame.get("copy_content_diff_mode")
             task = {
                 "no_log": bool(frame.get("no_log")),
+                "_max_diff_size": C.MAX_FILE_SIZE_FOR_DIFF,
                 "_baked": {src: raw},
                 "_baked_meta": {src: {
                     "fullpath": fullpath,
@@ -1457,7 +1464,8 @@ class StrategyModule(StrategyBase):
             return rt._run_file_action("template", task, args, job_vars, become=bool(frame.get("become")),
                                        template_vars=template_vars if names else None)
         finally:
-            rt.check_mode, rt.diff_mode, rt.become_user, rt._copy_transfer_check_mode = previous
+            (rt.check_mode, rt.diff_mode, rt.become_user,
+             rt._copy_transfer_check_mode, rt._copy_content_diff_mode) = previous
 
     def _run_include_vars(self, frame):
         """include_vars reads controller-side files; resolve and parse here."""
