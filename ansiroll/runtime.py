@@ -80,6 +80,7 @@ def _bare_null_variable(source, ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_DEBUG_ARGUMENTS_TEMPLATE = "__ansiroll_debug_arguments_template"
 _LEGACY_NATIVE_KEYWORD = object()
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
@@ -102,6 +103,13 @@ def _rendered_number(value, source, ctx):
     return value
 
 
+def _hide_modern_omit(values):
+    omit = dict.get(values, "omit")
+    if (omit is _OMIT or omit is _KEYWORD_OMIT) and _core_at_least(2, 19):
+        # Modern Core exposes omit as a templating global, outside magic vars.
+        dict.pop(values, "omit")
+
+
 def _vars_snapshot(ctx):
     # Ansible exposes a shallow copy of the task context under the magic
     # variable. From 2.20 onward it also exposes one nested copy under 'vars'.
@@ -109,8 +117,9 @@ def _vars_snapshot(ctx):
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LOOP_CONTROL_TEMPLATE}
+                _LOOP_CONTROL_TEMPLATE, _DEBUG_ARGUMENTS_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
+    _hide_modern_omit(snapshot)
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
     return snapshot
@@ -191,6 +200,7 @@ class _Omit(str):
 
 
 _OMIT = _Omit("__omit_place_holder__ansiroll")
+_STANDALONE_LEGACY_OMIT = None
 
 
 class _FactKeyTemplate(str):
@@ -1313,6 +1323,29 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
+def _is_debug_omit(value, legacy_token):
+    return (
+        isinstance(value, _Omit) or value is _KEYWORD_OMIT
+        or (legacy_token is not None and isinstance(value, str) and value == legacy_token
+            and (legacy_token is not _OMIT or legacy_token is _STANDALONE_LEGACY_OMIT))
+    )
+
+
+def _omit_debug_args(args, legacy_token):
+    def clean(value):
+        if isinstance(value, dict):
+            return {key: clean(member) for key, member in value.items() if not _is_debug_omit(member, legacy_token)}
+        if legacy_token is None and isinstance(value, (list, tuple)):
+            members = [clean(member) for member in value if not _is_debug_omit(member, legacy_token)]
+            return tuple(members) if isinstance(value, tuple) else members
+        if isinstance(value, list):
+            # Legacy Core visits mappings directly inside lists.
+            return [clean(member) if isinstance(member, dict) else member for member in value]
+        return value
+
+    return clean(args)
+
+
 def _fail_on_undef(value, *, allow_missing=False):
     """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
@@ -1330,6 +1363,35 @@ def _fail_on_undef(value, *, allow_missing=False):
     return value
 
 
+def _debug_argument_error(args):
+    if "msg" in args and "var" in args:
+        if _core_at_least(2, 15):
+            return "parameters are mutually exclusive: msg|var"
+        return "'msg' and 'var' are incompatible options"
+    name = args.get("var")
+    if _core_at_least(2, 19) and name is not None and not isinstance(name, str):
+        return "debug argument 'var' is not a string (got %s)" % type(name).__name__
+    # The parser can use internal fields for a standalone argument mapping.
+    unsupported = args.keys() - {"msg", "var", "verbosity", "_raw_params", "_variable_params"}
+    if unsupported:
+        names = ", ".join(sorted(map(str, unsupported)))
+        if _core_at_least(2, 15):
+            return "Unsupported parameters for (debug) module: %s. Supported parameters include: msg, var, verbosity." % names
+        return "Invalid options for debug: %s" % names
+    return None
+
+
+def _debug_verbosity(args):
+    value = args.get("verbosity", 0)
+    if _core_at_least(2, 18) and not isinstance(value, int):
+        value = Decimal(value)
+        if not value.is_finite() or value != value.to_integral_value():
+            raise ValueError("debug verbosity must be an integer")
+    elif _core_at_least(2, 15) and not isinstance(value, (int, str)):
+        raise TypeError("debug verbosity must be an integer")
+    return int(value)
+
+
 def _debug_var_value(value):
     if not _core_at_least(2, 19):
         try:
@@ -1337,7 +1399,13 @@ def _debug_var_value(value):
         except jinja2.UndefinedError:
             return "VARIABLE IS NOT DEFINED!"
 
+    if value is _KEYWORD_OMIT:
+        return str(value)
+
     error_count = 0
+
+    def keep(member):
+        return member is not _KEYWORD_OMIT and not isinstance(member, _Omit)
 
     def replace(v):
         nonlocal error_count
@@ -1348,9 +1416,9 @@ def _debug_var_value(value):
                 error_count += 1
                 return "<< error %d - %s >>" % (error_count, ex)
         if isinstance(v, dict):
-            return {k: replace(x) for k, x in v.items()}
+            return {k: replace(x) for k, x in v.items() if keep(x)}
         if isinstance(v, (list, tuple, _LazyMappingEntries)):
-            return [replace(x) for x in v]
+            return [replace(x) for x in v if keep(x)]
         return v
 
     return replace(value)
@@ -3686,6 +3754,13 @@ class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
 
+    # Normal expressions and modern keyword expressions expose the same omit key.
+    def __eq__(self, other):
+        return other is self or other is _OMIT
+
+    def __hash__(self):
+        return hash(_OMIT)
+
 
 _KEYWORD_OMIT = _KeywordOmit()
 
@@ -4493,6 +4568,7 @@ class _Templater:
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
+        self._legacy_debug_omit_token = None
         self._untrusted_task_interpolation = None
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
@@ -4546,6 +4622,15 @@ class _Templater:
         self._conditional_env = self.env.overlay()
         self._conditional_env.code_generator_class = _ConditionalCodeGenerator
         self._strict_conditional_env = self._conditional_env.overlay(undefined=_StrictAnsirollUndefined)
+
+    @contextmanager
+    def _legacy_debug_args(self, omit_token):
+        previous = self._legacy_debug_omit_token
+        self._legacy_debug_omit_token = omit_token
+        try:
+            yield
+        finally:
+            self._legacy_debug_omit_token = previous
 
     @contextmanager
     def _plugin_arg_scope(self, converted, previous_results=None):
@@ -5065,6 +5150,8 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        debug_arguments = ctx.get(_DEBUG_ARGUMENTS_TEMPLATE) if file_newline is None else None
+        legacy_debug_omit = self._legacy_debug_omit_token if file_newline is None else None
         native_keyword = keyword_template is True
         legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
@@ -5207,6 +5294,19 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if legacy_debug_omit is not None and isinstance(result, str):
+                if expr is not None and text != stripped and _is_debug_omit(result, legacy_debug_omit):
+                    # The bare-expression path discards surrounding text.
+                    # Keep the padding left by Jinja's whitespace controls.
+                    tokens = list(env.lex(text))
+                    prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                    if prefix or suffix:
+                        result = prefix + str(result) + suffix
+                if text.endswith("\n"):
+                    if isinstance(result, _Omit):
+                        result = str(result)
+                    result = _restore_legacy_native_newlines(result, text)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
@@ -5220,7 +5320,7 @@ class _Templater:
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
                     result = result == "True"
-            if loop_control and isinstance(result, str) and not isinstance(result, _Omit):
+            if (loop_control or debug_arguments is True) and isinstance(result, str) and not isinstance(result, _Omit):
                 missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
                 if missing > 0:
                     result = type(result)(result + "\n" * missing)
@@ -5403,7 +5503,7 @@ class Runtime:
         self._play_var_names = set()
         self._replayed_play_vars = {}
         self._initial_host_vars = self._task_host_vars()
-        self._legacy_omit_token = self._initial_host_vars.get("omit", _OMIT)
+        self._legacy_omit_token = _STANDALONE_LEGACY_OMIT or self._initial_host_vars.get("omit", _OMIT)
         self._vars_file_host_vars = self._initial_host_vars
         self.python = python or sys.executable
         self.check_mode = check_mode
@@ -5527,7 +5627,7 @@ class Runtime:
         self._pin_magic_vars(d)
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
-            d["hostvars"] = {self.host: dict(d)}
+            self._set_hostvars_for_scope(d, {}, dict(d))
         if standalone_startup and self._standalone_delegated_facts:
             d["hostvars"] = self._standalone_delegated_hostvars(d, dynamic=False)
         if "vars" not in d:
@@ -5538,6 +5638,8 @@ class Runtime:
         # Ansible ranks playbook_dir above play, block and task vars, set_fact and registers.
         if self._playbook_dir:
             ctx["playbook_dir"] = self._playbook_dir
+        if _STANDALONE_LEGACY_OMIT is not None:
+            ctx["omit"] = _STANDALONE_LEGACY_OMIT
 
     def _store_register(self, task, result):
         name = task.get("register")
@@ -5831,6 +5933,7 @@ class Runtime:
             if send_register and (emitted_result is not result or native_values):
                 include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True,
                                                        native_text_type=native_text)
+        display_result = emitted_result
         if not no_log and not include:
             if loop_item is not None:
                 public_loop_item = loop_item.public()
@@ -5863,11 +5966,13 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
-            if _contains_typed_mapping_keys(emitted_result):
-                emitted_result = _public_loop_payload(emitted_result)
-            if _contains_typed_mapping_keys(item):
-                item = _public_loop_payload(item)
+        if not no_log and not include:
+            omit_payload = _core_at_least(2, 19) and _contains_wire_types((emitted_result, item), (_KeywordOmit,))
+            if is_item or node.get("loop") is not None or native_text is not None or omit_payload:
+                if _contains_typed_mapping_keys(emitted_result):
+                    emitted_result = _public_loop_payload(emitted_result, json_keys=omit_payload)
+                if _contains_typed_mapping_keys(item):
+                    item = _public_loop_payload(item)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -5936,12 +6041,16 @@ class Runtime:
                     frame["included_vars_references"] = references
             self.on_result(frame)
         elif self.pretty:
-            self._emit_pretty(frame)
+            debug_display = getattr(result, "debug_display", None)
+            if not no_log and status in ("ok", "changed") and debug_display is not None:
+                key, value = debug_display
+                display_result = {**display_result, key: value}
+            self._emit_pretty(frame, display_result)
         else:
             sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=str) + "\n")
             sys.stdout.flush()
 
-    def _emit_pretty(self, frame):
+    def _emit_pretty(self, frame, display_result):
         # Ansible-callback-style lines for humans running the compiled file
         # directly (controllers use on_result and never reach this).
         if frame.get("is_item"):
@@ -5962,6 +6071,10 @@ class Runtime:
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
+        debug = frame.get("action") in ("debug", "ansible.builtin.debug", "ansible.legacy.debug")
+        if debug:
+            res = (_public_loop_payload(display_result, json_keys=True)
+                   if _contains_typed_mapping_keys(display_result) else display_result)
         if status in ("failed", "unreachable"):
             line = "fatal: [%s]:%s %s! => %s" % (
                 host, suffix, status.upper() if status == "unreachable" else "FAILED",
@@ -5975,9 +6088,11 @@ class Runtime:
         else:
             verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
-            if frame.get("action") == "debug":
+            if debug:
+                requested = (self._executed_task_args or {}).get("var")
                 shown = {k: v for k, v in res.items()
-                         if not k.startswith("_") and k not in ("changed", "failed")}
+                         if k == requested or
+                         (k not in ("changed", "failed") and not k.startswith(("_ansible_", "_ansiroll_")))}
                 line += " => %s" % json.dumps(shown, default=str, indent=4)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -6834,7 +6949,10 @@ class Runtime:
             higher_vars.update(self.extra_vars)
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
-        if task.get("special") == "set_fact" and _legacy_templating():
+        special = task.get("special")
+        if special == "set_fact" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _KEYWORD_OMIT)
+        if special in ("set_fact", "debug") and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
         ctx.pop(_HIGH_VARS_KEY, None)
@@ -6858,10 +6976,14 @@ class Runtime:
         )
         keyword_aliases = (bool(task_vars) and _core_at_least(2, 19)
                            and (_looks_templated(task.get("check_mode")) or _looks_templated(task.get("diff"))))
+        # Native legacy scalars normally render eagerly. Debug must keep their
+        # sources until its argument renderer can preserve omit padding.
+        debug_aliases = (special == "debug" and _legacy_templating()
+                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
                                       or lazy_template_vars or include_aliases or keyword_aliases
-                                      or task.get("_missing_literal_unarchive_source")))
+                                      or task.get("_missing_literal_unarchive_source") or debug_aliases))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -7996,8 +8118,11 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
+        debug_display = getattr(res, "debug_display", None)
         res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
                               callback_diagnostics=getattr(res, "callback_diagnostics", None))
+        if debug_display is not None:
+            res.debug_display = debug_display
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -8410,7 +8535,19 @@ class Runtime:
         if name == "assert":
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
-        args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        args_ctx = ctx
+        legacy_debug = name == "debug" and _legacy_templating()
+        if legacy_debug:
+            # Lazy task variables retain their own scopes. Let member renders
+            # use debug's padding rules without changing variable precedence.
+            with self.templater._legacy_debug_args(self._legacy_omit_token):
+                args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        else:
+            if name == "debug":
+                # Use native keyword segments while retaining authored message newlines.
+                args_ctx = self._check_mode_template_context(ctx)
+                args_ctx[_DEBUG_ARGUMENTS_TEMPLATE] = True
+            args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.
         if (
@@ -8427,6 +8564,8 @@ class Runtime:
                 _fail_on_undef(params)
                 raise ValueError("assert args must resolve to a dictionary")
             args = {**params, **{key: value for key, value in args.items() if key != "_variable_params"}}
+        if name == "debug":
+            args = _omit_debug_args(args, self._legacy_omit_token if _legacy_templating() else None)
         authored = task.get("args") or {}
         self._executed_task_args = {**args, "that": authored["that"]} if name == "assert" and "that" in authored else args
         if name == "debug":
@@ -8442,19 +8581,31 @@ class Runtime:
                                     "resolving value for %r: %s" % (key, ex)),
                         }
                     raise
+            argument_error = _debug_argument_error(args)
+            if argument_error is not None:
+                return {"changed": False, "failed": True, "msg": argument_error}
+            # Standalone artifacts run at verbosity zero.
+            if self.on_result is None and _debug_verbosity(args) > 0:
+                return {"changed": False, "failed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.
-                try:
-                    val = self.templater.evaluate(key, ctx)
-                except VarsFilesError:
-                    raise
-                except jinja2.UndefinedError as ex:
-                    val = _captured(str(ex))
-                except Exception:
-                    val = ctx.get(key, self.vars.get(key))
-                return {"changed": False, key: _debug_var_value(val),
-                        "_ansible_verbose_always": True}
+                with self.templater._legacy_debug_args(self._legacy_omit_token if legacy_debug else None):
+                    try:
+                        val = self.templater.evaluate(key, args_ctx)
+                    except VarsFilesError:
+                        raise
+                    except jinja2.UndefinedError as ex:
+                        val = _captured(str(ex))
+                    except Exception:
+                        val = ctx.get(key, self.vars.get(key))
+                    val = _debug_var_value(val)
+                result = {"changed": False, key: val, "_ansible_verbose_always": True}
+                if self.on_result is None and self.pretty and key in ("_ansible_verbose_always", "_ansible_item_label"):
+                    # Keep the requested value when the executor writes a marker with the same name.
+                    result = _ExecutorResult(result)
+                    result.debug_display = (key, val)
+                return result
             return {
                 "changed": False,
                 "msg": args.get("msg", "Hello world!"),
@@ -8526,7 +8677,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return isinstance(value, _Omit) or (
+            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):
@@ -9312,6 +9463,7 @@ class Runtime:
         return raw, dict(current or default or {})
 
     def _set_hostvars_for_scope(self, ctx, hostvars, current):
+        _hide_modern_omit(current)
         if isinstance(hostvars, _StandaloneHostVarsBinding):
             hostvars.current = current
         else:
@@ -10769,6 +10921,11 @@ def _encode_delegated_key(key):
         return {"complex": [key.real, key.imag]}
     if key is Ellipsis:
         return {"ellipsis": True}
+    # The controller can send back a register containing Core's omit key.
+    # The standalone agent keeps its own marker and needs no Ansible import.
+    core_templating = sys.modules.get("ansible._internal._templating._utils")
+    if key is _KEYWORD_OMIT or key is getattr(core_templating, "Omit", _KEYWORD_OMIT):
+        return {"keyword_omit": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
@@ -10902,9 +11059,11 @@ def _restore_loop_allitems(result, packed, restore):
     return result
 
 
-def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text,
+                          keyword_omit=_KEYWORD_OMIT):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
+        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text,
+                                           keyword_omit=keyword_omit) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
             return fact_template(key["fact_template"])
@@ -10918,6 +11077,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
             return complex(*key["complex"])
         if "ellipsis" in key:
             return Ellipsis
+        if "keyword_omit" in key:
+            return keyword_omit
         if "native_text" in key:
             return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
@@ -11027,20 +11188,23 @@ def _restore_startup_loop_items(wire, snapshots):
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
-                                    native_text=_legacy_native_text):
+                                    native_text=_legacy_native_text, keyword_omit=_KEYWORD_OMIT):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
-                   for index, key in enumerate(keys)}
+        entries = {
+            _decode_delegated_key(key, fact_template=fact_template, native_text=native_text,
+                                  keyword_omit=keyword_omit): container[str(index)]
+            for index, key in enumerate(keys)
+        }
         container.clear()
         container.update(entries)
     return value
 
 
-def _public_loop_payload(value):
+def _public_loop_payload(value, *, json_keys=False):
     packed = _pack_include_value(value)
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
@@ -11052,11 +11216,12 @@ def _public_loop_payload(value):
         text_keys = {str(key) for key in decoded if isinstance(key, str)}
         display = {}
         for i, key in enumerate(decoded):
-            name = str(key)
+            key_text = json.dumps(key) if json_keys and (key is None or isinstance(key, (int, float))) else str(key)
+            name = key_text
             if not isinstance(key, str):
                 suffix = 1
                 while name in text_keys or name in display:
-                    name = "%s (%d)" % (key, suffix)
+                    name = "%s (%d)" % (key_text, suffix)
                     suffix += 1
             display[name] = container[str(i)]
         container.clear()
@@ -11145,6 +11310,9 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+    modern_template = template_metadata is not None and _core_at_least(2, 19)
+    template_markers = (_UnavailableControllerVault, _KeywordOmit) if modern_template else (
+        _UnavailableControllerVault,)
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
@@ -11181,9 +11349,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
-            if eager_snapshot and not unavailable_vault:
+            if modern_template and key == "omit" and (value is _OMIT or value is _KEYWORD_OMIT):
+                # The file renderer must use the same marker as the unpacked keys.
+                safe[key] = None
+                template_metadata[key] = {"undefined": [], "scalars": [((), {"keyword_omit": True})]}
+                continue
+            typed_template = template_metadata is not None and _contains_wire_types(value, template_markers)
+            if eager_snapshot and not typed_template:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
@@ -11193,13 +11365,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or (template_native_text and (
+                    typed_template or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                    preserve_unsafe=typed_template and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:

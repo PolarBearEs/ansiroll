@@ -1519,12 +1519,17 @@ def test_lazy_hostvars_entries_support_list_operations(expression, expected):
     ("nested", [["h"], [17], ["17/tail"], [_OMIT]]),
 ])
 def test_loop_lookups_consume_lazy_hostvars_values(plugin, expected):
+    from ansiroll.runtime import _core_at_least
+
     runtime = Runtime({}, "", {"inventory_hostname": "h"})
     runtime.templater._lookup_loaded["source"] = lambda terms, variables: [17]
     task = _task("1", "Pass hostvar values to a lookup", "debug", vars={
         "alias": "{{ lookup('source') }}", "mixed": "{{ lookup('source') }}/tail",
     })
     expression = "{{ query('" + plugin + "', hostvars[inventory_hostname].values()) }}"
+    if _core_at_least(2, 19):
+        # Omit is a template global and does not appear in modern hostvars.
+        expected = expected[:-1]
     assert runtime.template(expression, runtime._task_ctx(task, {})) == expected
 
 
@@ -1538,6 +1543,19 @@ def test_lazy_hostvars_entries_keep_mutations_on_the_list():
                   "{% set unused = values.append('extra') %}"
                   "{{ values[-1] }}/{{ current.values()[-1] == 'extra' }}")
     assert runtime.template(expression, ctx) == "extra/False"
+
+
+def test_legacy_native_debug_alias_is_not_exported_to_hostvars(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    frames = []
+    rt = Runtime({}, "", {"inventory_hostname": "h", "label": "inventory"}, on_result=frames.append)
+    task = _task("1", "Show label", "debug", args={"msg": "{{ label }}/{{ hostvars.h.label }}"},
+                 loop=["first", "second"], vars={"label": "{{ item }}"})
+    rt.run_play({"tasks": [task], "controller_config": {"DEFAULT_JINJA2_NATIVE": True}, "gather_facts": False})
+    assert [frame["result"]["msg"] for frame in frames if frame["is_item"]] == [
+        "first/inventory", "second/inventory"]
 
 
 def test_hostvars_item_membership_surfaces_matching_entry_render_failure():
