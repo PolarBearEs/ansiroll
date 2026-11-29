@@ -1615,6 +1615,125 @@ def test_template_writes_nested_hostvars_entries(monkeypatch):
     assert "ready/tail" in rendered["values"]
 
 
+def test_legacy_template_materializes_tuple_key_mapping_only_once(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.10.17")
+    runtime = Runtime({}, "", {})
+    lookups = []
+
+    def lookup(name):
+        lookups.append(name)
+        return "call-%d" % len(lookups)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    data = runtime_mod._LazyTplDict({"stamp": "{{ lookup('counting') }}", ("north", 2): "kept"}, runtime, {})
+    task = _task("1", "Write mapping", "template", _baked={"out.j2": "{{ data }}\n"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {"data": data})
+    assert result == b"{'stamp': 'call-1', ('north', 2): 'kept'}\n"
+    assert lookups == ["counting"]
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["inventory-view", "task-view"])
+def test_legacy_template_reuses_hostvars_reads_for_tuple_keys(monkeypatch, deferred):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    probe = "{{ lookup('counting') }}"
+    runtime = Runtime({}, "", {"inventory_hostname": "h", "probe": probe, "hostvars": {"h": {"probe": probe}}})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return name + "-" + str(len(calls))
+
+    runtime.templater.env.globals["lookup"] = lookup
+    task = _task("1", "Write mapping", "template",
+                 _baked={"out.j2": "{{ {'child': hostvars[inventory_hostname], ('north', 2): 'kept'} }}"},
+                 vars={"alias": "{{ lookup('task') }}/tail" if deferred else "literal"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, data, *_rest: data)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, runtime._task_ctx(task, {}))
+    assert b"'probe': 'counting-1'" in result
+    assert calls == (["counting", "task"] if deferred else ["counting"])
+
+
+def test_legacy_template_keeps_custom_container_iteration(monkeypatch):
+    from collections import OrderedDict
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.10.17")
+    runtime = Runtime({}, "", {})
+    order = OrderedDict([("first", 1), ("second", 2)])
+    order.move_to_end("first")
+
+    class ReversedList(list):
+        def __iter__(self):
+            return reversed(self)
+
+    runtime.templater.env.filters["custom"] = lambda value: [order, ReversedList(value)]
+    task = _task("1", "Write containers", "template", _baked={"out.j2": "{{ [1, 2] | custom }}\n"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {})
+    assert result == b'[{"second": 2, "first": 1}, [2, 1]]\n'
+
+
+def test_legacy_template_treats_user_string_as_text(monkeypatch):
+    from collections import UserString
+
+    class Text(UserString):
+        def __iter__(self):
+            pytest.fail("string-like output must not be walked as a sequence")
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.11")
+    runtime = Runtime({}, "", {})
+    runtime.templater.env.filters["as_text"] = Text
+    task = _task("1", "Write string-like output", "template", _baked={"out.j2": "{{ 'fixture' | as_text }}"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, data, *_rest: data)
+    assert runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {}) == b"fixture"
+
+
+@pytest.mark.parametrize("version", ["2.10.17", "2.16.11"])
+def test_legacy_template_reuses_lazy_child_of_custom_container(monkeypatch, version):
+    from collections import OrderedDict
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", version)
+    runtime = Runtime({}, "", {})
+    lookups = []
+
+    def lookup(name):
+        lookups.append(name)
+        return "call-%d" % len(lookups)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    child = runtime_mod._LazyTplDict({"stamp": "{{ lookup('counting') }}"}, runtime, {})
+    data = OrderedDict([("child", child), (("north", 2), "kept")])
+    task = _task("1", "Write mapping", "template", _baked={"out.j2": "{{ data }}\n"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {"data": data})
+    expected = OrderedDict([("child", {"stamp": "call-1"}), (("north", 2), "kept")])
+    assert result == (str(expected) + "\n").encode()
+    assert lookups == ["counting"]
+
+
+def test_legacy_template_preserves_deep_plain_values_and_tuple_back_references(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.11")
+    runtime = Runtime({}, "", {})
+    items = []
+    cyclic = (items, {("north", 2): "kept"})
+    items.append(cyclic)
+    runtime.templater.env.filters["cyclic"] = lambda _: cyclic
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    deep = "[" * 400 + "0" + "]" * 400
+    for template, expected in (
+            ("{{ payload | from_json }}", deep.encode()),
+            ("{{ payload | cyclic }}", str(cyclic).encode())):
+        task = _task("1", "Write mapping", "template", _baked={"out.j2": template})
+        result = runtime._run_file_action(
+            "template", task, {"src": "out.j2", "dest": "/out"}, {"payload": deep})
+        assert result == expected
+
+
 def test_flatten_treats_lazy_hostvars_entries_as_lists():
     runtime = Runtime({}, "", {"inventory_hostname": "h"})
     runtime.templater.env.globals["lookup"] = lambda name: "ready"

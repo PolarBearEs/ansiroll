@@ -2897,6 +2897,202 @@ def test_template_file_does_not_overwrite_destination_for_undefined_collection_m
     assert output.read_text() == "existing content\n"
 
 
+@pytest.mark.parametrize("prefix,newline", [("", "\n"), ("", ""), ("prefix ", "\n")])
+def test_template_file_tuple_mapping_keys(tmp_path, prefix, newline):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {"sample.j2": prefix + "{{ {('north', 2): 'kept'} }}" + newline})
+    output = tmp_path / "rendered.txt"
+    original = b"existing content\n"
+    output.write_bytes(original)
+    native = _ansible(path, tmp_path)
+    expected = original if MODERN_TEMPLATING else (prefix + "{('north', 2): 'kept'}" + newline).encode()
+    assert native[1][3] == ("1" if MODERN_TEMPLATING else "0")
+    assert output.read_bytes() == expected
+    output.write_bytes(original)
+    assert _ansiroll(path, tmp_path) == native
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy tuple-key text output")
+@pytest.mark.parametrize("native_mode, expression", [
+    (False, "missing"),
+    (True, "missing"),
+    (False, "value[0]"),
+    (True, "'kept'"),
+])
+def test_legacy_template_file_tuple_key_values(tmp_path, monkeypatch, native_mode, expression):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native_mode))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native_mode)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: ["{{ lookup('fixture_failure', 'synthetic') }}"]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {
+        "sample.j2": "{{ {('north', 2): " + expression + "} }}\n",
+        "lookup_plugins/fixture_failure.py": """from ansible.errors import AnsibleError
+from ansible.plugins.lookup import LookupBase
+
+class LookupModule(LookupBase):
+    def run(self, terms, **kwargs):
+        raise AnsibleError("synthetic lookup failed")
+""",
+    })
+    output = tmp_path / "rendered.txt"
+    original = b"existing content\n"
+    output.write_bytes(original)
+    expected = _ansible(path, tmp_path)
+    expected_content = output.read_bytes()
+    if expression == "value[0]":
+        assert expected[1][3] == "1"
+        assert expected_content == original
+    output.write_bytes(original)
+    assert _ansiroll(path, tmp_path) == expected
+    assert output.read_bytes() == expected_content
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core resolves variable errors before file defaults")
+@pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
+@pytest.mark.parametrize(("expression", "eager", "lazy"), [
+    ("absent | default('fixture')", "'fixture'", "'fixture'"),
+    ("present[9] | default('fixture')", "'fixture'", "'fixture'"),
+    ("broken[0] | default('fixture')", None, "'fixture'"),
+    ("broken_map.child | d('fixture')", None, "'fixture'"),
+    ("broken_scalar | default('fixture')", None, "'fixture'"),
+    ("broken_scalar is defined", None, "False"),
+    ("broken_scalar is undefined", None, "True"),
+])
+def test_legacy_template_defaults_distinguish_evaluated_errors(tmp_path, delegated, expression, eager, lazy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    present: [ready]
+    broken: ["{{ absent | lower }}"]
+    broken_map: {child: "{{ absent | lower }}"}
+    broken_scalar: "{{ absent | lower }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else ""),
+                  {"sample.j2": "{{ {('north', 2): " + expression + "} }}"})
+    output = tmp_path / "rendered.txt"
+    original = b"existing content\n"
+    output.write_bytes(original)
+    native = _ansible(path, tmp_path)
+    rendered = lazy if Version(__version__) >= Version("2.14") else eager
+    expected = ("{('north', 2): " + rendered + "}").encode() if rendered is not None else original
+    assert native[1][3] == ("0" if rendered is not None else "1")
+    assert output.read_bytes() == expected
+
+    output.write_bytes(original)
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual[1] == native[1]
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy tuple-key text output")
+@pytest.mark.parametrize("failure", ["sequence-lookup", "undefined-evaluation"])
+@pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
+def test_legacy_template_tuple_key_fallback_checks_evaluation_failures(tmp_path, failure, delegated):
+    alias = "{{ lookup('fixture_failure', 'synthetic') }}" if failure == "sequence-lookup" else "{{ missing | lower }}"
+    expression = "value[0] | wrap_fixture_sequence" if failure == "sequence-lookup" else "value[0]"
+    playbook = """- hosts: localhost
+  gather_facts: false
+  vars:
+    value: [ALIAS]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""".replace("ALIAS", json.dumps(alias))
+    if delegated:
+        playbook += "      delegate_to: localhost\n"
+    files = {
+        "sample.j2": "{{ {('north', 2): " + expression + "} }}",
+        "filter_plugins/fixture.py": """from collections import UserList
+
+class FilterModule:
+    def filters(self):
+        return {'wrap_fixture_sequence': lambda value: UserList([value])}
+""",
+        "lookup_plugins/fixture_failure.py": """from ansible.errors import AnsibleError
+from ansible.plugins.lookup import LookupBase
+
+class LookupModule(LookupBase):
+    def run(self, terms, **kwargs):
+        raise AnsibleError('synthetic lookup failed')
+""",
+    }
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing content\n")
+    _, recap = _assert_parity(tmp_path, playbook, files, use_strategy=delegated)
+    assert recap[3] == "1"
+    assert output.read_text() == "existing content\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file finalizer")
+@pytest.mark.parametrize("kind,prefix", [
+    ("namedtuple", "prefix "), ("ordered", "prefix "), ("list", "prefix "),
+    ("custom-mapping", ""), ("mappingproxy", ""),
+])
+def test_modern_template_file_custom_container_tuple_keys(tmp_path, kind, prefix):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {
+        "sample.j2": prefix + "{{ '" + kind + "' | fixture_container }}\n",
+        "filter_plugins/fixture_container.py": """from collections import OrderedDict, UserDict, namedtuple
+from types import MappingProxyType
+
+Point = namedtuple("Point", "label index")
+
+class CustomList(list):
+    pass
+
+def container(kind):
+    mapping = {("north", 2): "kept"}
+    if kind == "namedtuple":
+        return {Point("north", 2): "kept"}
+    if kind == "ordered":
+        return OrderedDict(mapping)
+    if kind == "list":
+        return CustomList([mapping])
+    if kind == "custom-mapping":
+        return [UserDict(mapping)]
+    return MappingProxyType(mapping)
+
+class FilterModule:
+    def filters(self):
+        return {"fixture_container": container}
+""",
+    })
+    output = tmp_path / "rendered.txt"
+    original = b"existing content\n"
+    output.write_bytes(original)
+    expected = _ansible(path, tmp_path)
+    expected_content = output.read_bytes()
+    assert (expected[1][3], expected_content == original) == (("0", False) if prefix else ("1", True))
+    output.write_bytes(original)
+    assert _ansiroll(path, tmp_path) == expected
+    assert output.read_bytes() == expected_content
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy templates render omit placeholder text")
 @pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
 def test_legacy_template_file_keeps_omit_text_between_whitespace(tmp_path, delegated):

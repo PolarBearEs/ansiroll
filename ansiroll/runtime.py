@@ -29,8 +29,8 @@ import time
 import hashlib
 import re
 import shlex
-from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections import ChainMap, UserString
+from collections.abc import Generator, ItemsView, KeysView, Mapping, MutableMapping, MutableSequence, Sequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
@@ -2318,6 +2318,18 @@ def _read_lazy_member(container, value):
     return resolved
 
 
+def _legacy_file_member(container, key, source, read):
+    # Only file serialization can revisit an emitted member after trying JSON.
+    templater = getattr(container._rt, "templater", None)
+    cache = getattr(templater, "_legacy_file_members", None)
+    if cache is None:
+        return read(source)
+    members = cache.setdefault(id(container), (container, {}))[1]
+    if key not in members or members[key][0] is not source:
+        members[key] = source, read(source)
+    return members[key][1]
+
+
 class _LazyTplDict(dict):
     """A vars container whose values render only when accessed."""
 
@@ -2347,7 +2359,7 @@ class _LazyTplDict(dict):
         return self._resolve(k, dict.__getitem__(self, k))
 
     def _resolve(self, key, value):
-        return self._read_member(value)
+        return _legacy_file_member(self, key, value, self._read_member)
 
     def _read_member(self, value):
         return _read_lazy_member(self, value)
@@ -3082,7 +3094,7 @@ class _HostVarView(_LazyTplDict):
         return super()._mutation_value(key, value)
 
     def _read_host_value(self, key, value):
-        return _read_lazy_member(self, value)
+        return _legacy_file_member(self, key, value, self._read_member)
 
 class _TaskHostVarView(_HostVarView):
     """Resolve current-host bindings with hostvars' rendered iteration rules."""
@@ -3107,7 +3119,10 @@ class _TaskHostVarView(_HostVarView):
             if key not in self._host:
                 raise KeyError(key)
             value = self._host[key]
-        return templater.resolve_variable(key, value, self._ctx, strict=self._ctx.strict)
+        if templater._legacy_file_members is None:
+            return templater.resolve_variable(key, value, self._ctx, strict=self._ctx.strict)
+        read = partial(templater.resolve_variable, key, ctx=self._ctx, strict=self._ctx.strict)
+        return _legacy_file_member(self, key, value, read)
 
     def _mutation_value(self, key, value):
         return self._resolve(key, value)
@@ -3395,17 +3410,17 @@ class _LazyTplList(list):
         return ctx
 
     def __getitem__(self, i):
-        v = list.__getitem__(self, i)
+        value = list.__getitem__(self, i)
         if isinstance(i, slice):
-            return [self._read_member(x) for x in v]
-        return self._read_member(v)
+            return [self._read_member(member) for member in value]
+        return _legacy_file_member(self, i, value, self._read_member)
 
     def _read_member(self, value):
         return _read_lazy_member(self, value)
 
     def __iter__(self):
-        for v in list.__iter__(self):
-            yield self._read_member(v)
+        for i, value in enumerate(list.__iter__(self)):
+            yield _legacy_file_member(self, i, value, self._read_member)
 
     def pop(self, index=-1):
         value = list.pop(self, index)
@@ -3640,7 +3655,7 @@ def _type_name(value):
         return "_OmitType"
     for internal, name in ((_LazyTplDict, "dict"), (_PlayVarView, "dict"), (_RawSnapshotMapping, "dict"),
                            (_LazyTplList, "list"), (_LazyMappingEntries, "list"), (_RawSnapshotList, "list"),
-                           (_LazyTplTuple, "tuple"),
+                           (_LazyTplTuple, "tuple"), (_EvaluatedTemplateUndefined, "StrictUndefined"),
                            (_DeferredVarItems, "ItemsView"), (_DeferredVarValues, "ValuesView")):
         if isinstance(value, internal):
             return name
@@ -3754,7 +3769,7 @@ def _concat_keyword_segments(nodes):
     return "".join(map(str, _native_output_value(parts)))
 
 
-def _native_output_value(value, plain_strings=False, seen=None):
+def _native_output_value(value, plain_strings=False, seen=None, *, file_output=False):
     """Materialize the members of a native template segment before stringification."""
     if seen is None:
         seen = {}
@@ -3764,7 +3779,19 @@ def _native_output_value(value, plain_strings=False, seen=None):
     value = _concretize(value)
     if isinstance(value, (KeysView, type({}.keys()))):
         value = list(value)
-    if isinstance(value, (dict, _RawSnapshotMapping)):
+    if file_output and not plain_strings:
+        # Core only converts its known collection types during concatenation.
+        mapping = type(value) is dict or isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping))
+        sequence = type(value) in (list, tuple) or isinstance(value, (_LazyTplList, _LazyTplTuple, _RawSnapshotList))
+        if not mapping and not sequence and not _is_undef(value):
+            return value
+    elif file_output:
+        mapping = isinstance(value, Mapping)
+        sequence = isinstance(value, (Sequence, set, frozenset)) and not isinstance(value, (str, bytes, range))
+    else:
+        mapping = isinstance(value, (dict, _RawSnapshotMapping))
+        sequence = isinstance(value, (list, tuple, _RawSnapshotList))
+    if mapping:
         result = {}
         for key, member in value.items():
             if _is_omit_marker(member):
@@ -3774,11 +3801,13 @@ def _native_output_value(value, plain_strings=False, seen=None):
                 key = _KEYWORD_OMIT
             elif plain_strings and isinstance(key, str):
                 key = str(key)
+            elif file_output:
+                key = _native_output_value(key, plain_strings, seen, file_output=True)
             else:
                 key = _fail_on_undef(key)
-            result[key] = _native_output_value(member, plain_strings, seen)
-    elif isinstance(value, (list, tuple, _RawSnapshotList)):
-        result = [_native_output_value(member, plain_strings, seen) for member in value
+            result[key] = _native_output_value(member, plain_strings, seen, file_output=file_output)
+    elif sequence:
+        result = [_native_output_value(member, plain_strings, seen, file_output=file_output) for member in value
                   if not _is_omit_marker(member)]
     else:
         return str(value) if plain_strings and isinstance(value, str) else _fail_on_undef(value)
@@ -3826,6 +3855,12 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
+class _EvaluatedTemplateUndefined(jinja2.StrictUndefined):
+    """The template tried to use a missing value during evaluation."""
+
+    __slots__ = ()
+
+
 def _captured(msg, *, missing=False):
     """An error captured as an Undefined: raises with `msg` when actually used
     (strict: even stringification raises), but inspectable via
@@ -3839,8 +3874,11 @@ def _raise_captured_template_error(value):
         value._fail_with_undefined_error()
 
 
-def _preserve_captured_errors(function):
+def _preserve_captured_errors(function, *, evaluated=False):
+    @wraps(function)
     def checked(value, *args, **kwargs):
+        if evaluated and isinstance(value, _EvaluatedTemplateUndefined):
+            value._fail_with_undefined_error()
         _raise_captured_template_error(value)
         return function(value, *args, **kwargs)
 
@@ -4328,13 +4366,13 @@ def _concat_file_output(nodes):
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
-    return "".join(map(str, _native_output_value(values)))
+    return "".join(map(str, _native_output_value(values, file_output=True)))
 
 
 def _native_file_text(value):
     if value is None:
         return ""
-    return str(_native_output_value(value, plain_strings=True))
+    return str(_native_output_value(value, plain_strings=True, file_output=True))
 
 
 def _file_string_filter(value):
@@ -4487,6 +4525,10 @@ def _captured_jinja_error(error, syntax=False):
     elif syntax:
         message = "Syntax error in template: %s" % message
     missing = isinstance(error, jinja2.UndefinedError) and not isinstance(error, _CapturedTemplateError)
+    if missing and _legacy_templating():
+        # Keep ordinary undefined behavior for defaults and tests. Legacy
+        # file output still distinguishes a returned marker from a failure.
+        return _EvaluatedTemplateUndefined(hint=message)
     return _captured(message, missing=missing)
 
 
@@ -4560,6 +4602,7 @@ class _Templater:
         self.env._ansiroll_templater = self
         self._resolving = []        # variable templates being rendered (cycles)
         self._runtime = None        # bound by Runtime for lazy containers
+        self._legacy_file_members = None
         filters = _PluginDict("filter", self._plugin_errors["filter"])
         filters.update(self.env.filters)
         self.env.filters = filters
@@ -5175,6 +5218,17 @@ class _Templater:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
+                elif not _core_at_least(2, 14):
+                    # Before Core 2.14, evaluating an undefined alias fails
+                    # before it reaches a Jinja test or default filter.
+                    file_env.filters = ChainMap({
+                        name: _preserve_captured_errors(env.filters[name], evaluated=True)
+                        for name in ("d", "default")
+                    }, env.filters)
+                    file_env.tests = ChainMap({
+                        name: _preserve_captured_errors(env.tests[name], evaluated=True)
+                        for name in ("defined", "undefined")
+                    }, env.tests)
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None
@@ -5288,12 +5342,12 @@ class _Templater:
                     result = _concat_file_output(part for part in (prefix, result, suffix)
                                                  if not isinstance(part, str) or part)
                 elif prefix or suffix:
-                    if _core_at_least(2, 13):
-                        _fail_on_undef(result)
-                    result = prefix + str(_finalize_text_segment(ctx, result)) + suffix
+                    segment = _finalize_text_segment(ctx, result)
+                    result = prefix + _legacy_file_text(segment, self, ctx, concatenate=True) + suffix
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
-                    result = (str(_finalize_text_segment(ctx, result)) if result is None
-                              else str(_as_text(result)))
+                    if not (_legacy_native_file(ctx) and isinstance(result, (Mapping, list, tuple))):
+                        result = (str(_finalize_text_segment(ctx, result)) if result is None
+                                  else _legacy_file_text(result, self, ctx))
             if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
@@ -5355,6 +5409,69 @@ def _as_text(v):
     if isinstance(v, bool):
         return "true" if v else "false"
     return str(v)
+
+
+def _legacy_native_file(ctx):
+    # The template action switched to a text-only environment in Core 2.11.
+    return not _core_at_least(2, 11) and (ctx.get("__ansiroll_controller_config") or {}).get(
+        "DEFAULT_JINJA2_NATIVE") is True
+
+
+def _legacy_file_sequence(value):
+    # Text and primitive byte/range sequences cannot hold template failures.
+    return isinstance(value, Sequence) and not isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
+
+
+def _validate_legacy_file_members(value, strict):
+    has_tuple_key = False
+
+    def mapping_members(mapping):
+        nonlocal has_tuple_key
+        for key, member in mapping.items():
+            has_tuple_key = has_tuple_key or isinstance(key, tuple)
+            yield key
+            yield member
+
+    pending = [iter((value,))]
+    seen = {}
+    while pending:
+        for member in pending[-1]:
+            if _is_undef(member):
+                if strict or isinstance(member, _EvaluatedTemplateUndefined):
+                    member._fail_with_undefined_error()
+                _raise_captured_template_error(member)
+            elif isinstance(member, Mapping) or _legacy_file_sequence(member):
+                if id(member) not in seen:
+                    seen[id(member)] = member
+                    pending.append(mapping_members(member) if isinstance(member, Mapping) else iter(member))
+                    break
+        else:
+            pending.pop()
+    return has_tuple_key
+
+
+def _legacy_file_text(value, templater, ctx, *, concatenate=False):
+    native = _legacy_native_file(ctx)
+    strict = _core_at_least(2, 13) or native
+    previous = templater._legacy_file_members
+    templater._legacy_file_members = {}
+    try:
+        text_mapping = isinstance(value, Mapping) and not isinstance(value, (dict, _RawSnapshotMapping))
+        text_sequence = _legacy_file_sequence(value) and not isinstance(
+            value, (list, _LazyMappingEntries, _RawSnapshotList))
+        if concatenate or text_mapping or text_sequence or native and isinstance(value, (Mapping, list)):
+            _validate_legacy_file_members(value, strict)
+            return str(value)
+        try:
+            return str(_as_text(value))
+        except (TypeError, ValueError):
+            # Core can stringify tuple keys that JSON cannot encode. Keep
+            # native subclass repr and reuse the members already read by JSON.
+            if _validate_legacy_file_members(value, strict):
+                return str(value)
+            raise
+    finally:
+        templater._legacy_file_members = previous
 
 
 _SEQUENCE_SHORTCUT_RE = re.compile(
@@ -9083,7 +9200,8 @@ class Runtime:
                     if modern and _is_omit_marker(rendered):
                         return {"failed": True, "changed": False,
                                 "msg": "Task failed: A template was resolved to an Omit scalar."}
-                    rendered = _native_file_text(rendered) if modern else _as_text(rendered)
+                    rendered = (_native_file_text(rendered) if modern
+                                else _legacy_file_text(rendered, self.templater, tctx))
                 except Exception as ex:
                     return {"failed": True, "changed": False,
                             "msg": "template: failed to render %s: %s" % (src, ex)}
@@ -10775,7 +10893,6 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
                                           (*path, index), scalars, unsafe_paths, on_bad_key)
                 for index in range(len(value))]
-    value = _fail_on_undef(value)
     if scalars is not None:
         paths, scalar_types, native_text_type = scalars
         if native_text_type is not None and isinstance(value, native_text_type):
@@ -10785,6 +10902,7 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         if isinstance(value, scalar_types):
             paths.append((path, _encode_delegated_key(value)))
             return None
+    value = _fail_on_undef(value)
     if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
         unsafe_paths.append(path)
     return value
@@ -10818,6 +10936,8 @@ def _encode_delegated_key(key):
 
     if _is_native_omit_key(key):
         return {"omit": True}
+    if isinstance(key, _EvaluatedTemplateUndefined):
+        return {"evaluated_undefined": key._undefined_message}
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
         return {"datetime": key.isoformat()}
     if isinstance(key, date):
@@ -10852,10 +10972,12 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False, preserve_unsafe=False,
-                          native_text_type=None, on_bad_key=None):
+                          preserve_evaluated_undefined=False, native_text_type=None, on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else (
         (_NativeOmit,) if preserve_omit else ())
+    if preserve_evaluated_undefined:
+        scalar_types += (_EvaluatedTemplateUndefined,)
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if scalar_types or native_text_type else None
@@ -10996,6 +11118,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
     if isinstance(key, list):
         return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
     if isinstance(key, dict):
+        if "evaluated_undefined" in key and not mapping_key:
+            return _EvaluatedTemplateUndefined(hint=key["evaluated_undefined"])
         if "fact_template" in key:
             return fact_template(key["fact_template"])
         if "omit" in key:
@@ -11185,6 +11309,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
             return {"value": None, "undefined": [], "omit_paths": [[]]}
         result = _pack_delegated_value(rendered if slots is None else slots,
                                        preserve_scalars=preserve_scalars, preserve_omit=preserve_omit,
+                                       preserve_evaluated_undefined=members is not None and _legacy_templating(),
                                        native_text_type=native_text_type)
         if slots is not None:
             result["lazy_members"] = True
@@ -11237,7 +11362,8 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
-    omit_types = (_NativeOmit, _Omit) if template_metadata is not None and _core_at_least(2, 19) else (_NativeOmit,)
+    preserve_evaluated = template_metadata is not None and _legacy_templating()
+    template_markers = (_NativeOmit, _EvaluatedTemplateUndefined) if preserve_evaluated else (_NativeOmit, _Omit)
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -11287,13 +11413,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or _contains_wire_types(value, omit_types)
+                    unavailable_vault or _contains_wire_types(value, template_markers)
                     or (template_native_text and (_contains_typed_mapping_keys(value)
                                                   or _contains_wire_types(
                                                       value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text, preserve_omit=True,
-                    native_text_type=_LegacyNativeText if template_native_text else None,
+                    preserve_evaluated_undefined=preserve_evaluated, native_text_type=_LegacyNativeText if template_native_text else None,
                     preserve_unsafe=unavailable_vault and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
