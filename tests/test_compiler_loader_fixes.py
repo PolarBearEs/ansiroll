@@ -37,6 +37,26 @@ def _env():
     return env
 
 
+@pytest.mark.parametrize("source", [
+    "{{ name }}",
+    "{{ role_name }}",
+    "{{ query('ansible.builtin.varnames', '^profile') }}",
+    "{{ lookup('ansible.builtin.template', 'display.j2') }}",
+    "{{ 'display' | context_selector }}",
+])
+def test_controller_include_defers_unproven_vars_file_dependencies(monkeypatch, source):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+
+    play = SimpleNamespace(vars_files=["settings-{{ profile }}.yml"])
+    task = SimpleNamespace(_play=play)
+    includes = loader._IncludeVariables({}, {}, set(), controller_execution=True)
+    includes.incomplete = True
+    monkeypatch.setattr(loader, "_include_template_variables", lambda *_: ({}, ({},)))
+    assert loader._template_include_value(task, source, includes) is loader._UNRESOLVED_INCLUDE_VALUE
+
+
 def _write(base, files):
     for rel, text in files.items():
         path = base / rel
