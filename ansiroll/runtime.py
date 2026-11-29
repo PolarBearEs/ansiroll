@@ -3598,7 +3598,7 @@ def _type_name(value):
     """type_debug: internal wrappers report the builtin type they stand for."""
     for internal, name in ((_LazyTplDict, "dict"), (_PlayVarView, "dict"), (_RawSnapshotMapping, "dict"),
                            (_LazyTplList, "list"), (_LazyMappingEntries, "list"), (_RawSnapshotList, "list"),
-                           (_LazyTplTuple, "tuple"),
+                           (_LazyTplTuple, "tuple"), (_EvaluatedTemplateUndefined, "StrictUndefined"),
                            (_DeferredVarItems, "ItemsView"), (_DeferredVarValues, "ValuesView")):
         if isinstance(value, internal):
             return name
@@ -3813,8 +3813,10 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
-class _EvaluatedUndefinedError(jinja2.UndefinedError):
+class _EvaluatedTemplateUndefined(jinja2.StrictUndefined):
     """The template tried to use a missing value during evaluation."""
+
+    __slots__ = ()
 
 
 def _captured(msg, *, missing=False):
@@ -4481,7 +4483,7 @@ def _captured_jinja_error(error, syntax=False):
     if missing and _legacy_templating():
         # Keep ordinary undefined behavior for defaults and tests. Legacy
         # file output still distinguishes a returned marker from a failure.
-        return jinja2.StrictUndefined(hint=message, exc=_EvaluatedUndefinedError)
+        return _EvaluatedTemplateUndefined(hint=message)
     return _captured(message, missing=missing)
 
 
@@ -5379,7 +5381,7 @@ def _validate_legacy_file_members(value, strict):
     while pending:
         for member in pending[-1]:
             if _is_undef(member):
-                if strict or member._undefined_exception is _EvaluatedUndefinedError:
+                if strict or isinstance(member, _EvaluatedTemplateUndefined):
                     member._fail_with_undefined_error()
                 _raise_captured_template_error(member)
             elif isinstance(member, Mapping) or _legacy_file_sequence(member):
@@ -10804,7 +10806,6 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
                                           (*path, index), scalars, unsafe_paths, on_bad_key)
                 for index in range(len(value))]
-    value = _fail_on_undef(value)
     if scalars is not None:
         paths, scalar_types, native_text_type = scalars
         if native_text_type is not None and isinstance(value, native_text_type):
@@ -10814,6 +10815,7 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         if isinstance(value, scalar_types):
             paths.append((path, _encode_delegated_key(value)))
             return None
+    value = _fail_on_undef(value)
     if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
         unsafe_paths.append(path)
     return value
@@ -10847,6 +10849,8 @@ def _encode_delegated_key(key):
 
     if key is _KEYWORD_OMIT:
         return {"omit": True}
+    if isinstance(key, _EvaluatedTemplateUndefined):
+        return {"evaluated_undefined": key._undefined_message}
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
         return {"datetime": key.isoformat()}
     if isinstance(key, date):
@@ -10881,9 +10885,11 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False, preserve_unsafe=False,
-                          native_text_type=None, on_bad_key=None):
+                          preserve_evaluated_undefined=False, native_text_type=None, on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ((_KeywordOmit,) if preserve_omit else ())
+    if preserve_evaluated_undefined:
+        scalar_types += (_EvaluatedTemplateUndefined,)
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if scalar_types or native_text_type else None
@@ -11000,6 +11006,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
     if isinstance(key, dict):
         if "omit" in key:
             return _KEYWORD_OMIT
+        if "evaluated_undefined" in key and not mapping_key:
+            return _EvaluatedTemplateUndefined(hint=key["evaluated_undefined"])
         if "fact_template" in key:
             return fact_template(key["fact_template"])
         if "bytes" in key:
@@ -11187,6 +11195,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
             return {"value": None, "undefined": [], "omit_paths": [[]]}
         result = _pack_delegated_value(rendered if slots is None else slots,
                                        preserve_scalars=preserve_scalars, preserve_omit=preserve_omit,
+                                       preserve_evaluated_undefined=members is not None and _legacy_templating(),
                                        native_text_type=native_text_type)
         if slots is not None:
             result["lazy_members"] = True
@@ -11239,6 +11248,8 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
+    preserve_evaluated = template_metadata is not None and _legacy_templating()
+    template_markers = (_KeywordOmit, _EvaluatedTemplateUndefined) if preserve_evaluated else (_KeywordOmit,)
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -11288,13 +11299,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or _contains_wire_types(value, (_KeywordOmit,))
+                    unavailable_vault or _contains_wire_types(value, template_markers)
                     or (template_native_text and (_contains_typed_mapping_keys(value)
                                                   or _contains_wire_types(
                                                       value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text, preserve_omit=True,
-                    native_text_type=_LegacyNativeText if template_native_text else None,
+                    preserve_evaluated_undefined=preserve_evaluated, native_text_type=_LegacyNativeText if template_native_text else None,
                     preserve_unsafe=unavailable_vault and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed

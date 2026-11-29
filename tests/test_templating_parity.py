@@ -2911,7 +2911,8 @@ class LookupModule(LookupBase):
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy tuple-key text output")
 @pytest.mark.parametrize("failure", ["sequence-lookup", "undefined-evaluation"])
-def test_legacy_template_tuple_key_fallback_checks_evaluation_failures(tmp_path, failure):
+@pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
+def test_legacy_template_tuple_key_fallback_checks_evaluation_failures(tmp_path, failure, delegated):
     alias = "{{ lookup('fixture_failure', 'synthetic') }}" if failure == "sequence-lookup" else "{{ missing | lower }}"
     expression = "value[0] | wrap_fixture_sequence" if failure == "sequence-lookup" else "value[0]"
     playbook = """- hosts: localhost
@@ -2923,6 +2924,8 @@ def test_legacy_template_tuple_key_fallback_checks_evaluation_failures(tmp_path,
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
 """.replace("ALIAS", json.dumps(alias))
+    if delegated:
+        playbook += "      delegate_to: localhost\n"
     files = {
         "sample.j2": "{{ {('north', 2): " + expression + "} }}",
         "filter_plugins/fixture.py": """from collections import UserList
@@ -2941,7 +2944,7 @@ class LookupModule(LookupBase):
     }
     output = tmp_path / "rendered.txt"
     output.write_text("existing content\n")
-    _, recap = _assert_parity(tmp_path, playbook, files)
+    _, recap = _assert_parity(tmp_path, playbook, files, use_strategy=delegated)
     assert recap[3] == "1"
     assert output.read_text() == "existing content\n"
 
