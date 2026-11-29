@@ -7430,16 +7430,17 @@ class Runtime:
                 raise ValueError("invalid inherited check_mode value")
             else:
                 value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
-        # A rendered null from an apply binding disables the inherited
-        # execution flag, but inventory remains authoritative as with omit.
-        applied_null = value is None and isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
-        if become and (omitted or applied_null):
+        applied_become = isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
+        if become and (omitted or applied_become):
+            # Validate the resolved keyword before checking inventory for the
+            # execution host. Delegation resolves that host on the controller.
+            effective = value is not None and _boolean(value, strict=True)
             if not (self.delegate_fn and task.get("delegate_to")):
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
                     value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
                     return _boolean(value, strict=True), True
-            return value is not None and _boolean(value, strict=True), True
+            return effective, True
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted

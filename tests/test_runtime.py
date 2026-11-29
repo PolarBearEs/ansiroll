@@ -84,6 +84,22 @@ def test_omitted_become_does_not_render_comment_only_data(monkeypatch, source):
         rt._execution_flag(task, "become_override", rt.ctx(), False)
 
 
+@pytest.mark.parametrize("bound,inventory,expected", [(True, False, False), (False, True, True)])
+def test_role_apply_become_uses_inventory_after_validation(monkeypatch, bound, inventory, expected):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"ansible_become": inventory})
+    task = {"become_override": {"__ansiroll_apply_flag__": "become"}}
+    ctx = rt.ctx({runtime._INCLUDE_APPLY_FLAGS: {"become": bound}})
+    assert rt._execution_flag(task, "become_override", ctx, False) == (expected, True)
+    rt.delegate_fn = lambda *_: None
+    assert rt._execution_flag(dict(task, delegate_to="fixture"), "become_override", ctx, False) == (bound, True)
+    bad_ctx = rt.ctx({runtime._INCLUDE_APPLY_FLAGS: {"become": "invalid"}})
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag(task, "become_override", bad_ctx, False)
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 
