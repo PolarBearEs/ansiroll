@@ -109,6 +109,26 @@ def test_legacy_selector_distinguishes_direct_null_from_evaluated_null(monkeypat
     assert _selector_alias_value("{{ none }}\n", variables, {}) == "\n"
 
 
+@pytest.mark.parametrize(("version", "expected"), [
+    ("2.10.17", "True\n"),
+    ("2.12.10", "True\n"),
+    ("2.13.13", True),
+    ("2.16.20", True),
+    ("2.18.20", True),
+])
+def test_legacy_inline_and_selector_convert_boolean_text_at_the_same_stage(monkeypatch, version, expected):
+    from ansiroll.runtime import _selector_alias_value
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    ctx = {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    source = "{{ 'True' }}\n"
+    assert _selector_alias_value(source, ctx, ()) == expected
+    templater = Runtime({}, "", {}).templater
+    assert templater.render_string(source, ctx) == expected
+    assert templater.render_string("{{ flag | lower == 'true' }}", dict(ctx, flag=source)) is (expected is True)
+    assert templater.render_string("{{ flag }}\n", dict(ctx, flag="{{ 'True' | string }}")) == "True\n"
+
+
 @pytest.mark.parametrize("keyword", ["{{ omit }}", None])
 def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):
     from ansiroll import runtime

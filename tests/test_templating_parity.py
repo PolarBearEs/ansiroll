@@ -139,6 +139,16 @@ def test_inline_template_whitespace_matches_linear(tmp_path, monkeypatch, use_st
         cases.append(("{{ '\"hello\"' }} ", expected))
     if not MODERN_TEMPLATING:
         cases.append(("{{ range(2) }} ", [0, 1]))
+        if not legacy_native:
+            early_conversion = Version(__version__) < Version("2.13")
+            cases.extend([
+                ("{{ 'True' }}\n", "True\n" if early_conversion else True),
+                ("{{ 'False' }}\n", "False\n" if early_conversion else False),
+                ("{{ 'True' }}\n\n", "True\n\n"),
+                ("{{ 'True' | string }}\n", "True\n"),
+                ("{{ [1] }}\n \n", [1] if early_conversion else "[1]\n \n"),
+                ("{{ [1] | string }}\n \n", "[1]\n \n"),
+            ])
         if not legacy_native and Version(__version__) < Version("2.13"):
             cases.extend([
                 ("{{ [1] | string }} ", "[1] "),

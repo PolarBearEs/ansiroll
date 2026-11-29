@@ -83,7 +83,10 @@ _INLINE_TEMPLATE_OPTIONS = {"trim_blocks": True}
 def _with_inline_newlines(source, result):
     source_newlines = len(source) - len(source.rstrip("\n"))
     result_newlines = len(result) - len(result.rstrip("\n"))
-    return result + "\n" * (source_newlines - result_newlines)
+    if source_newlines <= result_newlines:
+        return result
+    restored = result + "\n" * (source_newlines - result_newlines)
+    return type(result)(restored) if isinstance(result, _NO_TEMPLATE) else restored
 
 
 class _OmittedApplyBecome:
@@ -750,7 +753,8 @@ def _selector_alias_value(source, variables, aliases):
     expressions = [part for part in parts if not isinstance(part, jinja2.nodes.TemplateData)]
     if len(expressions) != 1:
         return unknown
-    value = _selector_vars_key(expressions[0], variables, aliases)
+    expression = expressions[0]
+    value = _selector_vars_key(expression, variables, aliases)
     if len(parts) > 1:
         if not isinstance(value, str) and type(value) not in (bool, int, float, type(None)):
             return unknown
@@ -761,6 +765,13 @@ def _selector_alias_value(source, variables, aliases):
             value = _legacy_padded_expression_value(value, source, variables)
     else:
         value = _rendered_number(value, source, variables)
+        if _legacy_non_native(variables) and _core_at_least(2, 13):
+            if isinstance(value, str) and isinstance(expression, jinja2.nodes.Filter):
+                config = variables.get("__ansiroll_controller_config") or {}
+                if expression.name in config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS):
+                    value = _LegacyNativeText(value)
+            if source.endswith("\n"):
+                value = _legacy_inline_boolean(value)
     if source.endswith("\n"):
         if value is None and len(parts) == 1 and _legacy_non_native(variables):
             if _legacy_direct_null(source, variables):
@@ -3786,19 +3797,27 @@ def _finalize_padded_inline_segment(value):
     return _modern_inline_collection(_concretize(value), {})
 
 
+def _legacy_inline_boolean(value):
+    if isinstance(value, str) and not isinstance(value, _LegacyNativeText) and value in ("True", "False"):
+        return value == "True"
+    return value
+
+
 def _legacy_padded_expression_value(result, source, ctx):
     """Restore the native values legacy Core parses from concatenated text."""
     import ast
 
     if _legacy_non_native(ctx):
-        if not result.startswith(("[", "{")):
-            return result
         if not _core_at_least(2, 13):
+            # Older Core parses collections after restoring source newlines.
+            result = _with_inline_newlines(source, result)
             config = ctx.get("__ansiroll_controller_config") or {}
             filters = config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)
             names = "|".join(map(re.escape, filters))
             if names and re.match(r".*?\|\s*(?:%s)(?:\([^|]*\))?\s*\)?\s*\}\}" % names, source):
                 return result
+        if not (result.startswith(("[", "{")) or result in ("True", "False")):
+            return result
     try:
         value = ast.literal_eval(ast.parse(result, mode="eval"))
     except (TypeError, ValueError, SyntaxError):
@@ -5205,7 +5224,8 @@ class _Templater:
                     legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
-                if native_bare or non_native_loop_control:
+                non_native_inline = inline and legacy_bare and _legacy_non_native(ctx) and _core_at_least(2, 13)
+                if native_bare or non_native_loop_control or non_native_inline:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
                     if key not in self._legacy_native_expression_environments:
@@ -5310,10 +5330,10 @@ class _Templater:
                         if _legacy_direct_null(text, ctx):
                             return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
                         result = ""
+                    if expr is not None and not loop_control and _legacy_non_native(ctx) and _core_at_least(2, 13):
+                        result = _legacy_inline_boolean(result)
                     if isinstance(result, str) and not isinstance(result, _Omit):
-                        padded = _with_inline_newlines(text, result)
-                        if padded != result:
-                            result = type(result)(padded) if isinstance(result, _NO_TEMPLATE) else padded
+                        result = _with_inline_newlines(text, result)
             if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
