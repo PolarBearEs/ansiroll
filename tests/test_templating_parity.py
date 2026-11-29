@@ -3989,6 +3989,27 @@ def test_legacy_list_condition_with_undefined_member_matches_linear(tmp_path, mo
     assert recap[3] == ("0" if allows_missing else "1")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core accepts native list conditions")
+@pytest.mark.parametrize("legacy_native", [False, True])
+def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, legacy_native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    mapping: {prod: present}
+    empty: {}
+  tasks:
+    - debug: {msg: populated}
+      when: ' {{ mapping.keys() }}'
+    - debug: {msg: unexpected}
+      when: ' {{ empty.keys() }}'
+""")
+    assert messages == ["populated"]
+    assert recap[4] == "1"
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native concatenation")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_legacy_native_newline_prefixed_mapping_keys(tmp_path, monkeypatch, use_strategy):

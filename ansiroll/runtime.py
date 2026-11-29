@@ -4666,7 +4666,7 @@ class _Templater:
             # the keys keeps unused mapping values lazy.
             if file_newline is None and isinstance(result, KeysView):
                 result = list(result)
-                if _legacy_templating() and expr is not None and not legacy_bare and text != stripped:
+                if not tracking and _legacy_templating() and expr is not None and not legacy_bare and text != stripped:
                     tokens = list(env.lex(text))
                     prefix = tokens[0][2] if tokens[0][1] == "data" else ""
                     suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
