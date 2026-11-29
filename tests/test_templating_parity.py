@@ -5,11 +5,13 @@ standalone script; debug messages and the recap must match.
 """
 
 import json
+import locale
 import os
 import re
 import shlex
 import subprocess
 import sys
+from textwrap import indent
 
 import pytest
 
@@ -51,19 +53,20 @@ def _summary(text, stderr=""):
     return [json.loads(m) for m in MSG_RE.findall(text)], recap.groups()
 
 
-def _ansible(playbook, cwd, strategy=None, *, diff=False, interpreter=sys.executable):
+def _ansible(playbook, cwd, strategy=None, *, diff=False, check=False, interpreter=sys.executable, raw=False):
     env = _env()
     if strategy is not None:
         env["ANSIBLE_STRATEGY"] = strategy
     proc = subprocess.run(
-        ansible_playbook_command() + (["--diff"] if diff else []) + ["-i", "localhost,", "-c", "local",
+        ansible_playbook_command() + (["--diff"] if diff else []) + (["--check"] if check else [])
+        + ["-i", "localhost,", "-c", "local",
          "-e", json.dumps({"ansible_python_interpreter": interpreter}), str(playbook)],
         cwd=str(cwd), env=env, capture_output=True, text=True, timeout=120,
     )
-    return _summary(proc.stdout, proc.stderr)
+    return proc if raw else _summary(proc.stdout, proc.stderr)
 
 
-def _ansiroll(playbook, cwd):
+def _ansiroll(playbook, cwd, *, raw=False):
     src, _ = compile_playbook(str(playbook))
     script = cwd / "compiled.py"
     script.write_text(src)
@@ -71,7 +74,7 @@ def _ansiroll(playbook, cwd):
         [sys.executable, str(script)],
         cwd=str(cwd), env=_env(), capture_output=True, text=True,
     )
-    return _summary(proc.stdout + "\n" + proc.stderr)
+    return proc if raw else _summary(proc.stdout + "\n" + proc.stderr)
 
 
 def _write(tmp_path, playbook, files=None):
@@ -93,6 +96,151 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
         actual = _ansiroll(path, tmp_path)
     assert actual == expected
     return expected
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+def test_now_alias_respects_native_templating(tmp_path, monkeypatch, use_strategy, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: "{{ now(utc=true).replace(year=2024, month=2, day=29, hour=1, minute=2, second=3, microsecond=456000) }}"
+    alias: "{{ stamp }}"
+  tasks:
+    - debug:
+        msg: "alias={{ alias.split()[0] if alias is string else alias.year }}"
+    - debug:
+        msg: "inline={{ now(utc=true).replace(year=2024).year }}"
+    - debug:
+        msg: "time={{ alias }}"
+    - debug:
+        msg: "loop={{ item.split()[0] if item is string else item.year }}"
+      loop:
+        - "{{ alias }}"
+      loop_control:
+        label: "time={{ item }}"
+""", use_strategy=use_strategy)
+    part = "2024" if MODERN_TEMPLATING or native else "2024-02-29"
+    assert messages == ["alias=" + part, "inline=2024", "time=2024-02-29 01:02:03.456000", "loop=" + part]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_supports_formats_and_arithmetic(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "seconds={{ ('2024-02-29 01:02:03' | to_datetime - '2024-02-29 01:00:00' | to_datetime).total_seconds() }}"
+    - debug:
+        msg: "year={{ ('29/02/2024' | ansible.builtin.to_datetime(format='%d/%m/%Y')).year }}"
+""", use_strategy=use_strategy)
+    assert messages == ["seconds=123.0", "year=2024"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="Core 2.19+ propagates undefined filter arguments")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_propagates_undefined_arguments(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ missing_stamp | to_datetime | default('missing input') }}"
+    - debug:
+        msg: "{{ '2024-02-29 01:02:03' | ansible.builtin.to_datetime(format=missing_format) | default('missing format') }}"
+""", use_strategy=use_strategy)
+    assert messages == ["missing input", "missing format"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="checks legacy non-native rendering")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_finalizes_legacy_non_native_results(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    value: '2024-02-29 01:02:03'
+    stamp: "{{ value | to_datetime }}"
+    stamps: "{{ [value | to_datetime] }}"
+    difference: "{{ value | to_datetime - '2024-02-29 01:00:00' | to_datetime }}"
+    day: "{{ (value | to_datetime).date() }}"
+    time: "{{ (value | to_datetime).time() }}"
+  tasks:
+    - debug:
+        msg: "strings={{ stamp is string }},{{ stamps is string }},{{ difference is string }},{{ day is string }},{{ time is string }}"
+    - debug:
+        msg: "{{ [value | to_datetime, missing_stamp] }}"
+      ignore_errors: true
+    - debug:
+        msg: "{{ [value | to_datetime, 'invalid' | to_datetime] }}"
+      ignore_errors: true
+""", use_strategy=use_strategy)
+    expected = ["strings=True,True,True,True,True"]
+    ignored = "2"
+    if Version(__version__) < Version("2.13"):
+        expected.append("[datetime.datetime(2024, 2, 29, 1, 2, 3), AnsibleUndefined]")
+        ignored = "1"
+    assert messages == expected
+    assert recap == ("3", "0", "0", "0", "0", "0", ignored)
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="Core 2.14+ initializes the CLI locale")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_to_datetime_filter_uses_environment_time_locale(tmp_path, monkeypatch, use_strategy):
+    previous = locale.setlocale(locale.LC_TIME)
+    locale_name = "es_ES.UTF-8"
+    try:
+        locale.setlocale(locale.LC_TIME, locale_name)
+    except locale.Error:
+        pytest.skip("Spanish time locale unavailable")
+    finally:
+        locale.setlocale(locale.LC_TIME, previous)
+    monkeypatch.setenv("LC_ALL", locale_name)
+    playbook = """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "month={{ ('29 febrero 2024' | to_datetime('%d %B %Y')).month }}"
+"""
+    if use_strategy:
+        # A mixed play uses the selected interpreter to launch the agent.
+        wrapper = tmp_path / "agent-python"
+        wrapper.write_text("#!/bin/sh\nunset LC_ALL\nexport LC_TIME=C\nexec "
+                           + shlex.quote(sys.executable) + ' "$@"\n')
+        wrapper.chmod(0o755)
+        path = _write(tmp_path, playbook + "    - stat: {path: /etc/passwd}\n")
+        expected = _ansible(path, tmp_path, interpreter=str(wrapper))
+        actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper))
+        assert actual == expected
+        messages, _ = actual
+    else:
+        messages, _ = _assert_parity(tmp_path, playbook)
+    assert messages == ["month=2"]
+
+
+def test_to_datetime_filter_uses_controller_timezone(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", "EST5EDT")
+    wrapper = tmp_path / "agent-python"
+    wrapper.write_text("#!/bin/sh\nexport TZ=UTC0\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
+    wrapper.chmod(0o755)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "hour={{ ('2024-02-29 12:00:00 EST' | to_datetime('%Y-%m-%d %H:%M:%S %Z')).hour }}"
+    - stat: {path: "{{ playbook_dir }}"}
+""")
+    expected = _ansible(path, tmp_path, interpreter=str(wrapper))
+    assert expected[0] == ["hour=12"]
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper)) == expected
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
@@ -630,11 +778,14 @@ def test_block_aliases_and_containers_are_reused_in_a_render(tmp_path, use_strat
             msg: "{% for i in range(2) %}{% set unused = entries.append(i) if loop.first else none %}{{ entries | length }}{% endfor %}"
         - debug:
             msg: "{% set first = timestamp %}{% for i in range(2) %}{{ first == timestamp }}{% endfor %}"
+        - debug:
+            msg: "{% set first = details.timestamp %}cached={{ first == details.timestamp }}"
       vars:
         entries: []
         timestamp: "{{ now() }}"
+        details: {timestamp: "{{ now() }}"}
 """, use_strategy=use_strategy)
-    assert messages == ["11", "TrueTrue"]
+    assert messages == ["11", "TrueTrue", "cached=True"]
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy vars iteration exposes raw template text")
@@ -653,6 +804,37 @@ def test_block_alias_source_is_preserved_during_legacy_vars_iteration(tmp_path, 
         alias: "prefix={{ x }}"
 """)
     assert messages == ["prefix=value / prefix={{ x }}"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy magic vars exposes play template sources")
+@pytest.mark.parametrize("native", ["False", "True"])
+def test_loop_magic_vars_preserves_the_legacy_play_alias_source(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", native)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars: {play_alias: "{{ 'play' }}"}
+  tasks:
+    - debug: {msg: "{{ vars.play_alias }} / {{ play_alias }} / {{ item }}"}
+      vars: {vars: {custom: x}}
+      loop: [alpha, beta]
+""")
+    assert messages == ["{{ 'play' }} / play / alpha", "{{ 'play' }} / play / beta"]
+
+
+@pytest.mark.parametrize("native", ["False", "True"])
+def test_non_loop_magic_vars_preserves_the_play_alias_source_on_legacy_core(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", native)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars: {play_alias: "{{ 'play' }}"}
+  tasks:
+    - debug: {msg: "value={{ vars.play_alias }}"}
+    - debug: {msg: "{{ 'equal' if vars.play_alias == 'play' else 'different' }}"}
+""")
+    assert messages == (["value=play", "equal"] if MODERN_TEMPLATING else ["value={{ 'play' }}", "different"])
+    assert recap[:4] == ("2", "0", "0", "0")
 
 
 def test_reference_bootstrap_ignores_tests_module_in_playbook_directory(tmp_path):
@@ -1449,6 +1631,35 @@ def test_delegated_template_resolves_block_alias_in_file_scope(tmp_path, monkeyp
     assert output.read_text() == expected_text
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy vars iteration exposes raw template text")
+def test_delegated_template_vars_iteration_keeps_legacy_block_source(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - block:
+        - template:
+            src: sample.j2
+            dest: "{{ playbook_dir }}/output.txt"
+          delegate_to: localhost
+          vars:
+            scope_probe: "{{ vars.base_value }}"
+      vars:
+        base_value: ready
+        alias: "prefix={{ base_value }}"
+""", {"sample.j2": (
+        "{{ alias }} / {{ scope_probe }} / "
+        "{% for key, value in vars.items() if key == 'alias' %}{{ value }}{% endfor %}\n"
+    )})
+    output = tmp_path / "output.txt"
+    expected = _ansible(playbook, tmp_path)
+    assert output.read_text() == "prefix=ready / ready / prefix={{ base_value }}\n"
+    output.unlink()
+    assert _ansible(playbook, tmp_path, strategy="ansiroll.core.ansiroll") == expected
+    assert output.read_text() == "prefix=ready / ready / prefix={{ base_value }}\n"
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="checks legacy non-native lookup location")
 def test_delegated_template_resolves_legacy_block_lookup_on_controller(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "false")
@@ -1532,6 +1743,273 @@ def test_delegated_template_alias_uses_file_text_mode(tmp_path, monkeypatch):
     output.unlink()
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == expected
     assert output.read_text() == expected_text
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible resolves collection members lazily")
+@pytest.mark.parametrize("scope", ["play", "task"])
+@pytest.mark.parametrize(("expression", "expected_text"), [
+    ("alias.available", "value=ready\n"),
+    ("alias.missing", None),
+    ("alias.missing | default('fallback')", "value=fallback\n"),
+    ("alias.values() | first", None),
+    ("alias.items() | first", None),
+    ("alias | string", None),
+    ("alias ~ ''", None),
+    ("alias | pprint", None),
+    ("alias.values() | pprint", None),
+    ("alias.items() | pprint", None),
+    ("alias.values() | default('fallback')", "value=fallback\n"),
+    ("alias.items() | default('fallback')", "value=fallback\n"),
+])
+def test_delegated_template_resolves_only_read_alias_members(tmp_path, scope, expression, expected_text):
+    definitions = """vars:
+  alias: "{{ payload }}"
+  payload:
+    available: ready
+    missing: "{{ absent_value }}"
+"""
+    play_vars = indent(definitions, "  ") if scope == "play" else ""
+    task_vars = indent(definitions, "      ") if scope == "task" else ""
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+""" + play_vars + """  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""" + task_vars, {"sample.j2": "value={{ " + expression + " }}\n"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == ("1" if expected_text is None else "0")
+    expected_text = expected_text or "existing\n"
+    assert output.read_text() == expected_text
+    if expression in ("alias.available", "alias.missing"):
+        output.write_text("existing\n")
+        assert _ansiroll(path, tmp_path) == native
+        assert output.read_text() == expected_text
+    output.write_text("existing\n")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected_text
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
+def test_delegated_template_does_not_write_omit_alias(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      vars:
+        alias: "{{ omit }}"
+""", {"sample.j2": "{{ alias }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "existing\n"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == native[1]
+    assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern delegated aliases defer undefined members")
+@pytest.mark.parametrize("expression", ["alias | list | string", "alias[:] ~ ''"])
+def test_delegated_template_validates_explicit_list_stringification(tmp_path, expression):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload: [ready, "{{ absent_value }}"]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "existing\n"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file stringification validates its inputs")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("[missing] | string | default('fallback')", "fallback"),
+    ("(1, 2) | string", "(1, 2)"),
+    ("[(1, 2)] | string", "[(1, 2)]"),
+    ("(1, 2) ~ ''", "(1, 2)"),
+])
+def test_delegated_template_explicit_stringification(tmp_path, expression, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file rendering can default undefined mapping views")
+@pytest.mark.parametrize("method", ["items", "values"])
+def test_delegated_template_can_default_an_agent_mapping_view(tmp_path, method):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload.METHOD() }}"
+    payload:
+      available: ready
+      missing: "{{ absent_value }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""".replace("METHOD", method), {"sample.j2": "{{ alias | default('fixture') }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert output.read_text() == "fixture"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "fixture"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file views propagate deferred markers")
+@pytest.mark.parametrize("fallback", [False, True])
+def test_delegated_template_can_default_after_first_mapping_value(tmp_path, fallback):
+    source = "{{ alias.values() | first" + (" | default('fixture')" if fallback else "") + " }}"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      missing: "{{ absent_value }}"
+      available: ready
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    output.write_text("original")
+    native = _ansible(path, tmp_path)
+    expected = "fixture" if fallback else "original"
+    assert output.read_text() == expected
+    output.write_text("original")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ alias }}", "{'available': 'ready'}"),
+    (" {{ alias }}", " {'available': 'ready'}"),
+    ("{{ alias }}\n\n", "{'available': 'ready'}\n\n"),
+    ("{{ alias.values() | list }}", "['ready']"),
+    (" {{ alias | string }}", " {'available': 'ready', 'omitted': <<Omit>>}"),
+    ("{{ alias ~ '' }}", "{'available': 'ready', 'omitted': <<Omit>>}"),
+])
+def test_delegated_template_handles_nested_omit(tmp_path, source, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      available: ready
+      omitted: "{{ omit }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="ordinary task alias deferral requires modern Ansible")
+def test_delegated_template_resolves_alias_in_file_context(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: "{{ stamp }}.j2"
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      vars:
+        stamp: "{{ lookup('fixture_counter') }}"
+""", {
+        "1.j2": "{{ stamp }}",
+        "lookup_plugins/fixture_counter.py": """
+try:
+    from ansible.plugins.lookup import LookupBase
+except ImportError:
+    class LookupBase:
+        def __init__(self, **kwargs):
+            pass
+
+class LookupModule(LookupBase):
+    count = 0
+
+    def run(self, terms, variables=None, **kwargs):
+        type(self).count += 1
+        return [str(type(self).count)]
+""",
+    })
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    expected = output.read_text()
+    assert expected == "2"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="ordinary task alias deferral requires modern Ansible")
+def test_delegated_template_preserves_current_host_task_bindings(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        source: inventory
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      when: hostvars[inventory_hostname].alias == 'INVENTORY'
+      vars:
+        alias: "{{ source | upper }}"
+        labels: [first, second]
+""", {"sample.j2": "{{ hostvars[inventory_hostname].alias }}\n"
+                   "{{ hostvars[inventory_hostname].labels | join(',') }}\n"})
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1][3] == "0"
+    assert (tmp_path / "rendered.txt").read_text() == "INVENTORY\nfirst,second\n"
 
 
 @pytest.mark.parametrize("src", ["sites/app.j2", "sites/{{ site }}.j2"])
@@ -1695,6 +2173,25 @@ def test_delegated_template_redacts_registered_diff(tmp_path, strategy):
     ("{% if true %}{{ [true, 'ready'] }}{% endif %}", None, "\n", b"[True, 'ready']"),
     ("{% if true %}{{ {'value': true} }}{% endif %}", None, "\n", b"{'value': True}"),
     (" {{ value }}\n", True, "\n", b" True\n"),
+    pytest.param(" {{ none }}\n", None, "\n",
+                 b" None\n" if Version(__version__) < Version("2.19.1") else b" \n",
+                 id="padded-none",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern None output segments")),
+    pytest.param("{{ true }}", None, "\n", b"True",
+                 id="bare-boolean",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="bare native file output")),
+    pytest.param("{{ {'flag': true} }}", None, "\n", b"{'flag': True}",
+                 id="bare-mapping",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="bare native file output")),
+    pytest.param(" {{ [omit, value] }}\n", "ready", "\n", b" ['ready']\n",
+                 id="padded-list-omit",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="native container omit semantics")),
+    pytest.param("{{ {'keep': [1, omit, 2], 'drop': omit} }}", None, "\n", b"{'keep': [1, 2]}",
+                 id="bare-nested-omit",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="native container omit semantics")),
+    pytest.param("prefix {{ [1, {'drop': omit}, omit, 2] }}\n", None, "\n", b"prefix [1, {}, 2]\n",
+                 id="mixed-nested-omit",
+                 marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="native container omit semantics")),
     pytest.param(" {{ missing | default(omit) }}\n", None, "\n", b" \n",
                  marks=pytest.mark.skipif(not MODERN_TEMPLATING, reason="native scalar omit semantics")),
 ])
@@ -1720,8 +2217,64 @@ def test_template_file_preserves_single_expression_whitespace(tmp_path, delegate
     assert output.read_bytes() == expected
 
 
-@pytest.mark.parametrize("override", ['trim_blocks: "False"', 'newline_sequence: "X"', 'unknown_option: 1'])
-def test_modern_template_rejects_invalid_header_without_writing(tmp_path, override):
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="native file container output")
+@pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
+def test_template_file_materializes_shared_lazy_container_once(tmp_path, delegated):
+    marker = tmp_path / "lookups"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    data:
+      stamp: "{{ lookup('pipe', 'printf x >> ' ~ ((playbook_dir ~ '/lookups') | quote) ~ '; printf ready') }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else ""),
+                  {"sample.j2": "{% set d = data %}{{ [d, d] }}"})
+    output = tmp_path / "rendered.txt"
+    expected = _ansible(path, tmp_path)
+    assert marker.read_text() == "x"
+    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+    marker.unlink()
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual == expected
+    assert marker.read_text() == "x"
+    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="native file container output")
+def test_template_file_serializes_nested_markup_as_text(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    literal: !unsafe "{{ placeholder }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {"sample.j2": "{{ [literal | safe, '<x>' | escape] }}"})
+    output = tmp_path / "rendered.txt"
+    expected = _ansible(path, tmp_path)
+    assert output.read_bytes() == b"['{{ placeholder }}', '&lt;x&gt;']"
+    output.unlink()
+    assert _ansiroll(path, tmp_path) == expected
+    assert output.read_bytes() == b"['{{ placeholder }}', '&lt;x&gt;']"
+
+
+@pytest.mark.parametrize(("task_options", "header"), [
+    ("", 'trim_blocks: "False"'),
+    ("", 'newline_sequence: "X"'),
+    ("", "unknown_option: 1"),
+    ("", 'comment_start_string: "{{"'),
+    ("        comment_start_string: null\n", None),
+    ("        comment_end_string: null\n", None),
+    ('        comment_start_string: !unsafe "{{"\n', 'comment_start_string: "[["'),
+])
+def test_modern_template_rejects_invalid_delimiters_or_header_without_writing(tmp_path, task_options, header):
     if not MODERN_TEMPLATING:
         pytest.skip("modern Core validates the template header")
     path = _write(tmp_path, """
@@ -1731,11 +2284,38 @@ def test_modern_template_rejects_invalid_header_without_writing(tmp_path, overri
     - template:
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
-""", {"sample.j2": f"#jinja2: {override}\nstart{{# note #}}\nend\n", "rendered.txt": "original"})
+""" + task_options, {"sample.j2": (f"#jinja2: {header}\n" if header else "") + "plain template\n",
+                      "rendered.txt": "original"})
     for run in (_ansible, _ansiroll):
         _, recap = run(path, tmp_path)
         assert recap[3] == "1"
         assert (tmp_path / "rendered.txt").read_text() == "original"
+
+
+def test_template_file_honors_block_closing_modifier(tmp_path):
+    from jinja2 import Environment, TemplateSyntaxError
+
+    source = "{% if true +%}\nline\n{% endif %}\nnext\n{% raw %}raw{% endraw +%}\nlast\n"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+        trim_blocks: true
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    actual = _ansiroll(path, tmp_path)
+    assert output.read_bytes() == b"\nline\nnext\nraw\nlast\n"
+    try:
+        Environment(trim_blocks=True).parse(source)
+    except TemplateSyntaxError:
+        # Older controllers use a Jinja release without the bundled backport.
+        return
+    output.unlink()
+    assert _ansible(path, tmp_path) == actual
+    assert output.read_bytes() == b"\nline\nnext\nraw\nlast\n"
 
 
 def test_legacy_template_keeps_valid_header_options_alongside_an_unknown_key(tmp_path):
@@ -2241,6 +2821,379 @@ def test_when_errors_fail_instead_of_skipping(tmp_path):
       when: undefined_var
     - debug: msg=NOT_REACHED
 """)
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_ordinary_loop_resolves_index_name_once(tmp_path, use_strategy):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    index_name: position
+    position: shadowed
+    observed: []
+  tasks:
+    - set_fact:
+        index_name: changed_name
+        observed: "{{ observed + [ansible_index_var ~ ':' ~ position ~ ':' ~ item] }}"
+      loop: [one, two]
+      loop_control:
+        index_var: "{{ index_name }}"
+    - debug: {msg: "{{ observed | join(', ') }}"}
+    - debug: {msg: empty loop should skip}
+      loop: []
+      loop_control:
+        index_var: "{{ undefined_index_name }}"
+""", use_strategy=use_strategy)
+    assert messages == ["position:0:one, position:1:two"]
+    assert recap == ("2", "0", "0", "0", "1", "0", "0")
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize(("index_source", "legacy_name"), [
+    ('"{{ name }}"', "bad-name"),
+    ('"{{ name }} "', "bad-name "),
+    ("|\n          {{ 'position' }}", "position\n"),
+    ('!unsafe "unchanged{# comment #}"', "unchanged{# comment #}"),
+    ('""', "absent"),
+])
+def test_ordinary_loop_validates_resolved_index_name(tmp_path, use_strategy, index_source, legacy_name):
+    modern_loop_controls = Version(__version__) >= Version("2.21")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    name: bad-name
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var | default('absent') }}"}
+      loop: [one]
+      loop_control:
+        index_var: INDEX_SOURCE
+      register: outcome
+      ignore_errors: true
+    - debug:
+        msg: >-
+          {{ 'invalid-name' if outcome is failed and outcome.msg is search("Invalid 'index_var'") else 'accepted' }}
+""".replace("INDEX_SOURCE", index_source), use_strategy=use_strategy)
+    if modern_loop_controls:
+        assert messages[-1:] == ["invalid-name"]
+        assert recap[-1] == "1"
+    else:
+        assert messages == ["index=" + legacy_name, "accepted"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core omits individual template segments")
+def test_ordinary_loop_renders_comment_alias_and_omit_in_index(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    name: "position{# comment #}"
+  tasks:
+    - debug: {msg: "index={{ position }}"}
+      loop: [sample]
+      loop_control:
+        index_var: '{{ name }}'
+    - debug: {msg: "index={{ prepost }}"}
+      loop: [sample]
+      loop_control:
+        index_var: 'pre{{ omit }}post'
+""")
+    assert messages == ["index=0", "index=0"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING or Version(__version__) >= Version("2.21"),
+                    reason="Core 2.19 and 2.20 accept stringified collection names")
+def test_ordinary_loop_drops_omit_in_index_collection(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: '{{ [omit] }}'
+      register: saved
+    - debug:
+        msg: '{{ saved.results[0].ansible_index_var }}'
+""")
+    assert messages[-1] == "[]"
+
+
+def test_tree_shake_preserves_ordinary_comment_only_loop_controls(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ position }}"}
+      loop: [one, two]
+      when: position == 0
+      loop_control:
+        index_var: "position{# comment #}"
+        label: "chosen{# comment #}"
+""")
+    src, _ = compile_playbook(str(path), extra_vars={"position": -1}, tree_shake=True)
+    script = tmp_path / "compiled.py"
+    script.write_text(src)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ok: [localhost] => (item=chosen)" in proc.stdout
+    assert _summary(proc.stdout)[0] == ["index=0"]
+
+
+@pytest.mark.parametrize("freeze", [False, True], ids=["tree-shake", "freeze"])
+def test_compiler_keeps_conditions_that_read_dynamic_loop_index(tmp_path, freeze):
+    condition = "alias == 0" if freeze else "position == 0"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    position: -1
+    alias: '{{ position }}'
+  tasks:
+    - block:
+        - debug: {msg: "index={{ position }}"}
+          loop: [one, two]
+          loop_control:
+            index_var: "{{ 'position' }}"
+      when: CONDITION
+""".replace("CONDITION", condition))
+    source, _ = compile_playbook(str(path), freeze_playbook_vars=freeze, tree_shake=not freeze,
+                                 extra_vars={} if freeze else {"position": -1})
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary(proc.stdout, proc.stderr) == _ansible(path, tmp_path)
+
+
+@pytest.mark.parametrize("source", ["23", "'{{ authored_index }}'"])
+def test_ordinary_loop_keeps_typed_index_until_core_215(tmp_path, source):
+    if Version(__version__) >= Version("2.21"):
+        pytest.skip("Core 2.21 requires identifiers")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    authored_index: 23
+  tasks:
+    - set_fact:
+        observed_index: "{{ ansible_index_var | type_debug }}={{ ansible_index_var }}"
+      loop: [one]
+      loop_control:
+        index_var: INDEX
+    - debug: {msg: "{{ observed_index }}"}
+""".replace("INDEX", source))
+    assert messages == ["int=23" if Version(__version__) < Version("2.15") else "str=23"]
+
+
+@pytest.mark.skipif(not Version("2.15") <= Version(__version__) < Version("2.19"),
+                    reason="legacy native Core stringifies index names after conversion")
+def test_ordinary_loop_finalizes_native_index_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ '[1,2]' }}"
+""")
+    assert messages == ["index=[1, 2]"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="modern loop metadata")
+def test_ordinary_loop_uses_live_implicit_label_and_warns_on_collision(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "item={{ item }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'item' }}"
+""")
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=0)" in proc.stdout
+        assert "The variable 'item' is used more than once." in proc.stderr
+
+
+@pytest.mark.parametrize("suffix", [" ", "\n"])
+def test_ordinary_loop_preserves_label_padding(tmp_path, suffix):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        label: LABEL_SOURCE
+""".replace("LABEL_SOURCE", json.dumps("{{ 'chosen' }}" + suffix)))
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=chosen" + suffix + ")" in proc.stdout
+
+
+@pytest.mark.skipif(not Version("2.14") <= Version(__version__) < Version("2.15"),
+                    reason="Core 2.14 validates omission before returning a typed index")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("{{ omit }}", "absent"),
+    ("{{ 'False' }}", "absent"),
+    ("{{ 'False' | string }}", "False"),
+])
+def test_legacy_214_omission_and_boolean_loop_index(tmp_path, monkeypatch, expression, expected):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var | default('absent') }}"}
+      loop: [one]
+      loop_control:
+        index_var: INDEX_SOURCE
+""".replace("INDEX_SOURCE", json.dumps(expression)))
+    assert messages == ["index=" + expected]
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy label errors fail the item")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_loop_label_error_preserves_failure_with_colliding_index(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'failed' }}"
+        label: "{{ missing_label }}"
+      register: recorded
+      ignore_errors: true
+    - debug: {msg: "failed={{ recorded.results[0].failed }}"}
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        assert _summary(proc.stdout, proc.stderr)[0][-1:] == ["failed=True"]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_undefined_loop_label_uses_version_specific_outcome(tmp_path, use_strategy):
+    modern_labels = Version(__version__) >= Version("2.21")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "value-{{ item }}"}
+      changed_when: true
+      loop: [first, second]
+      loop_control:
+        label: "{{ outcome.msg if item == 'first' else missing_label }}"
+      register: outcome
+      ignore_errors: true
+    - debug:
+        msg: >-
+          {{ outcome is failed }}/{{ outcome.results[1].changed }}/{{ outcome.results[1].warnings | default([]) | length }}
+""")
+    native = _ansible(path, tmp_path, raw=True)
+    actual = (_ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+              if use_strategy else _ansiroll(path, tmp_path, raw=True))
+    for proc in (native, actual):
+        output = proc.stdout + proc.stderr
+        assert proc.returncode == 0, output
+        assert "changed: [localhost] => (item=value-first)" in output
+        if modern_labels:
+            assert "changed: [localhost] => (item=second)" in output
+            assert "[WARNING]: Failed to template loop_control label" in output
+            assert '"False/True/1"' in output
+        else:
+            assert "Failed to template loop_control.label" in output
+            assert '"True/True/0"' in output
+    assert _summary(actual.stdout, actual.stderr)[1] == _summary(native.stdout, native.stderr)[1]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="uses modern item label fallback")
+@pytest.mark.parametrize("binding", ["position", "ansible_loop_var", "ansible_index_var"])
+def test_undefined_loop_label_uses_live_loop_binding(tmp_path, binding):
+    proc = _ansiroll(_write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unreachable}
+      when: false
+      loop: [one]
+      loop_control:
+        loop_var: BINDING
+        index_var: "{{ 'BINDING' }}"
+        label: "{{ missing_label }}"
+""".replace("BINDING", binding)), tmp_path, raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipping: [localhost] => (item=0)" in proc.stdout
+    assert "[WARNING]: Failed to template loop_control label" in proc.stderr
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="checks legacy label failure flags")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_loop_label_failure_retains_raw_failed_flags(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: example}
+      failed_when: false
+      loop: [one]
+      register: result
+      loop_control:
+        label: "{{ missing_label }}"
+    - debug:
+        msg: "{{ result.failed }}/{{ result.results[0].failed }}/{{ result.results[0].failed_when_result }}"
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        messages, recap = _summary(proc.stdout, proc.stderr)
+        assert messages[-1:] == ["True/True/False"]
+        assert recap == ("2", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy labels abort on rendering errors")
+def test_legacy_loop_label_error_is_not_suppressed_by_failed_when(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: example}
+      failed_when: false
+      loop: [one]
+      loop_control:
+        label: "{{ 1 // 0 }}"
+""")
+    assert _ansiroll(path, tmp_path)[1] == _ansible(path, tmp_path)[1]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core rejects range values before index validation")
+def test_ordinary_loop_rejects_range_as_index_name(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unexpected}
+      loop: [one]
+      loop_control:
+        index_var: '{{ range(2) }}'
+""")
+    assert messages == []
+    assert recap[3] == "1"
 
 
 def test_nested_render_restores_loop_context(tmp_path):
@@ -3767,6 +4720,36 @@ def test_include_apply_vars_resolve_in_native_scope(tmp_path, use_strategy, loop
         "child.yml": "- debug: {msg: '{{ chosen }}'}\n  vars: {flavor: child}\n",
     }, use_strategy=use_strategy)
     assert messages == ["outer" if MODERN_TEMPLATING and not looped else "child"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="native keyword concatenation")
+def test_include_apply_vars_concatenates_mapping_keys_in_check_mode(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    mapping: {prod: true}
+  tasks:
+    - include_tasks:
+        file: child.yml
+        apply:
+          vars:
+            label: "{{ mapping.keys() }}-suffix"
+""", {"child.yml": """
+- debug:
+    msg: "{{ label }}"
+- file:
+    path: "{{ playbook_dir }}/result"
+    state: touch
+  check_mode: >-
+    {{ label == "['prod']-suffix" }}
+"""})
+    expected = _ansible(path, tmp_path, check=True)
+    assert expected[0] == ["['prod']-suffix"]
+    assert expected[1][3] == "0"
+    assert not (tmp_path / "result").exists()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", check=True) == expected
+    assert not (tmp_path / "result").exists()
 
 
 @pytest.mark.parametrize("use_strategy", [False, True])

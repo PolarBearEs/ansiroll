@@ -26,6 +26,7 @@ from .loader import (
     COPY_ACTION_MODULES,
     _can_write_var,
     _depends_on_vars,
+    _is_templated,
     _loop_binding_names,
     _runtime_write_names,
     load_adjacent_group_vars,
@@ -125,8 +126,6 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
         plays, group_vars, extra_vars or {}, bool(freeze_playbook_vars),
         set(freeze_vars or []),
     )
-    for play in plays:
-        play.pop("ordered_vars_file_mutable_names", None)
     specialized_vars = dict(frozen_vars)
     specialized_vars.update(extra_vars or {})
     original_actions = set(actions)
@@ -134,10 +133,12 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
     if tree_shake:
         _tree_shake_plays(plays, specialized_vars, shake_stats)
         shake_stats["specialized_accelerators"] = _specialize_accelerators(
-            plays, specialized_vars
+            plays, specialized_vars, group_vars=group_vars
         )
         present = _actions_in_plays(plays)
         actions = {action for action in actions if action in present}
+    for play in plays:
+        play.pop("ordered_vars_file_mutable_names", None)
     surviving_actions = set(actions)
     accelerated_only_actions = _accelerated_only_actions(plays, actions)
     if accelerated_only_actions:
@@ -267,18 +268,23 @@ def _walk_play_nodes(plays, *, include_disabled_handlers=False):
         yield from walk(play.get("handlers"))
 
 
-def _shadowed_var_names(plays):
+def _shadowed_var_names(plays, *, include_defaults_and_params=False):
     names = set()
     for node in _walk_play_nodes(plays):
         names.update(node.get("vars") or {})
         names.update(node.get("handler_block_vars") or {})
         names.update(node.get("role_vars") or {})
         names.update(node.get("role_params") or {})
+        if include_defaults_and_params:
+            names.update(node.get("role_defaults") or {})
+            names.update(node.get("include_params") or {})
         names.update(_runtime_write_names(
             node.get("action"), node.get("args") or {}, node.get("register"),
             raw_params_is_fact=node.get("set_fact_raw_params_is_fact", False),
         ))
         names.update(_loop_shadowed_names(node))
+        if _has_dynamic_loop_index(node):
+            names.add(None)
     for play in plays:
         if "ordered_vars_file_mutable_names" in play:
             names.update(play["ordered_vars_file_mutable_names"])
@@ -578,6 +584,12 @@ def _loop_shadowed_names(node):
     ))
 
 
+def _has_dynamic_loop_index(node):
+    source = node.get("index_var")
+    return (node.get("type") == "task" and node.get("loop") is not None
+            and isinstance(source, str) and any(start in source for start in ("{{", "{%", "{#")))
+
+
 def _condition_cache_key(condition):
     if isinstance(condition, (str, bool, int, float, type(None))):
         return type(condition).__name__, condition
@@ -610,7 +622,7 @@ def _simplify_when(conditions, variables, templater, stats, cache, shadowed=froz
             continue
         key = _condition_cache_key(condition)
         if key is not None:
-            key = (key, tuple(sorted(shadowed)))
+            key = (key, shadowed)
         if key is not None and key in cache:
             value = cache[key]
         else:
@@ -664,10 +676,14 @@ def _tree_shake_nodes(nodes, variables, templater, stats, cache, recursive_loops
     kept = []
     for node in nodes or []:
         loop_names = enclosing_loops | _loop_shadowed_names(node)
-        possible, remaining = _simplify_when(
-            node.get("when"), variables, templater, stats, cache,
-            loop_names, preserve_errors=handlers,
-        )
+        if any(_has_dynamic_loop_index(child) for child in _walk_play_nodes([{"tasks": [node]}])):
+            # The resolved index can shadow any compile-time variable.
+            possible, remaining = True, node.get("when") or []
+        else:
+            possible, remaining = _simplify_when(
+                node.get("when"), variables, templater, stats, cache,
+                loop_names, preserve_errors=handlers,
+            )
         if not possible:
             stats["removed_nodes"] += 1
             if handlers:
@@ -735,36 +751,83 @@ def _actions_in_plays(plays):
     return actions
 
 
-def _specialize_accelerators(plays, variables):
-    from .runtime import Runtime
+def _accelerator_global_variants(args, variables, is_runtime_input, templater, callable_globals, *, legacy_native):
+    """Bound the arguments when an overridable global only selects a literal."""
+    from jinja2 import TemplateSyntaxError, nodes
+    from .runtime import _finalize_legacy_native_text
+
+    for key, source in args.items():
+        if not isinstance(source, str) or not any(name in source for name in callable_globals):
+            continue
+        try:
+            parsed = templater.env.parse(source)
+        except TemplateSyntaxError:
+            continue
+        if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
+            continue
+        output = parsed.body[0].nodes
+        if len(output) != 1 or not isinstance(output[0], nodes.CondExpr):
+            continue
+        condition = output[0]
+        branches = condition.expr1, condition.expr2
+        if not all(isinstance(branch, nodes.Const) and isinstance(branch.value, str)
+                   and not _is_templated(branch.value) for branch in branches):
+            continue
+        if (not _depends_on_vars(source, variables, is_runtime_input)
+                or _depends_on_vars(source, variables, is_runtime_input, callable_globals=callable_globals)):
+            continue
+        values = [_finalize_legacy_native_text(branch.value, source) if legacy_native else branch.value
+                  for branch in branches]
+        if not all(isinstance(value, str) and not _is_templated(value) for value in values):
+            continue
+        variants = tuple({**args, key: value} for value in values)
+        if not _depends_on_vars(variants, variables, is_runtime_input, allow_plugins=False):
+            return variants
+    return ()
+
+
+def _specialize_accelerators(plays, variables, *, group_vars=None):
+    from .runtime import Runtime, _legacy_templating
 
     runtime = Runtime({}, "", {})
     count = 0
+    shadowed = _shadowed_var_names(plays, include_defaults_and_params=True)
+    shadowed.update(group_vars or {})
+    for play in plays:
+        shadowed.update(play.get("vars") or {})
+    callable_globals = set() if None in shadowed else _DETERMINISTIC_GLOBALS - shadowed
 
     def is_runtime_input(name):
         return name not in variables
 
     for play in plays:
-        context = {**variables, "__ansiroll_controller_config": play.get("controller_config") or {}}
+        config = play.get("controller_config") or {}
+        legacy_native = _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True
+        context = {**variables, "__ansiroll_controller_config": config}
         for node in _walk_play_nodes([play]):
-            if node.get("accelerator") != "dynamic":
+            if node.get("accelerator") != "dynamic" or _has_dynamic_loop_index(node):
                 continue
             args = node.get("args") or {}
+            if node.get("loop") is not None and _depends_on_vars(
+                    args, variables, _loop_shadowed_names(node).__contains__):
+                continue
             # An unresolved alias can render to a valid default at build time
             # even though the runtime arguments need the official module.
-            if _depends_on_vars(args, variables, is_runtime_input):
+            variants = (args,)
+            if _depends_on_vars(args, variables, is_runtime_input, allow_plugins=False):
+                variants = _accelerator_global_variants(args, variables, is_runtime_input,
+                                                       runtime.templater, callable_globals,
+                                                       legacy_native=legacy_native)
+            if not variants:
                 continue
+
             try:
-                resolved = runtime.template(args, context)
+                resolved = [runtime.template(candidate, context) for candidate in variants]
             except Exception:
                 continue
-            if (
-                    not _contains_undefined(resolved)
-                    and can_accelerate(
-                        str(node.get("action") or "").split(".")[-1],
-                        resolved,
-                        check_mode=False,
-                    )):
+            action = str(node.get("action") or "").split(".")[-1]
+            if all(not _contains_undefined(candidate) and can_accelerate(action, candidate, check_mode=False)
+                   for candidate in resolved):
                 node["accelerator"] = "always"
                 count += 1
     return count

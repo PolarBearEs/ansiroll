@@ -25,6 +25,7 @@ import base64
 import errno
 import json
 import inspect
+import locale
 import os
 import re
 import shlex
@@ -483,6 +484,11 @@ class StrategyModule(StrategyBase):
         )
 
         self._ansiballz = embedder.ansiballz_code or ""
+        self._live_archive_sources = {
+            node["runtime_id"]: node.pop("_live_archive_source_patterns")
+            for node in _walk_play_nodes([play_node])
+            if node.get("_live_archive_source") and node.get("runtime_id")
+        }
         source = _render_source([play_node], modules, self._ansiballz)
         task_map = self._build_task_map(play, play_node)
         if gather_task is not None:
@@ -696,11 +702,17 @@ class StrategyModule(StrategyBase):
                                  frame.get("name") or frame.get("action")))
             elif t == "source":
                 lookup_task_id = frame.get("lookup_task_id")
-                role_task = task_map.get(lookup_task_id) if lookup_task_id else None
-                if lookup_task_id and role_task is None:
+                role_task = task_map.get(lookup_task_id) if isinstance(lookup_task_id, str) else None
+                archive_decrypt = frame.get("archive_decrypt")
+                archive_patterns = self._live_archive_sources.get(lookup_task_id, ()) if role_task is not None else ()
+                if "archive_decrypt" in frame and (type(archive_decrypt) is not bool or not archive_patterns):
+                    source_result = {"error": "controller archive read was not scheduled for this task"}
+                elif lookup_task_id and role_task is None:
                     source_result = {"error": "could not identify the role source's task"}
                 else:
-                    source_result = self._read_controller_source(frame.get("path"), role_task=role_task)
+                    source_result = self._read_controller_source(
+                        frame.get("path"), role_task=role_task, archive_decrypt=archive_decrypt,
+                        archive_patterns=archive_patterns)
                 chan.send({
                     "t": "source_result",
                     "source": source_result,
@@ -787,10 +799,18 @@ class StrategyModule(StrategyBase):
         _discard_private_rescue_facts(manager, host_name, facts)
 
     @staticmethod
-    def _read_controller_source(path, *, role_task=None):
+    def _read_controller_source(path, *, role_task=None, archive_decrypt=None, archive_patterns=()):
         """Read a runtime-created controller file for in-memory target transfer."""
         if not path:
             return {"error": "controller source %r is not a regular file" % path}
+        if archive_decrypt is not None:
+            from ansiroll.loader import _linked_role_source_matches
+
+            if role_task is None or not isinstance(path, str) or "\0" in path or ".." in path.split(os.sep) or not any(
+                    (pattern == path if isinstance(pattern, str)
+                     else _linked_role_source_matches(pattern, path))
+                    for pattern in archive_patterns):
+                return {"error": "controller archive %r does not match the task's src" % path}
         try:
             if role_task is None:
                 try:
@@ -818,9 +838,14 @@ class StrategyModule(StrategyBase):
                 fullpath = loader.path_dwim_relative_stack(role_task.get_search_path(), subdir, path)
                 realpath = os.path.realpath(fullpath)
                 absolute = os.path.abspath(fullpath)
-                if realpath != absolute:
+                if realpath != absolute or archive_decrypt is not None:
                     roots = {os.path.abspath(root): os.path.realpath(root)
                              for root in _role_source_roots(role_task, loader.get_basedir())}
+                if archive_decrypt is not None and not any(
+                        _visible_below(absolute, root) and _visible_below(realpath, real_root)
+                        for root, real_root in roots.items()):
+                    return {"error": "controller archive %r is outside its task's source directories" % path}
+                if realpath != absolute:
                     # Declared roots may themselves be reached through links.
                     ordinary = any(
                         os.path.commonpath((absolute, root)) == root
@@ -839,6 +864,8 @@ class StrategyModule(StrategyBase):
                     data = fh.read()
             finally:
                 os.close(fd)
+            if archive_decrypt:
+                data, _ = _decrypt_controller_file(loader, fullpath, data)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {
@@ -1311,6 +1338,7 @@ class StrategyModule(StrategyBase):
             if names or metadata:
                 from ansiroll.runtime import (
                     _DEFER_LOOKUP_NAMES,
+                    _OMIT,
                     _AnsirollUndefined,
                     _captured,
                     _DelegatedTemplateValue,
@@ -1342,6 +1370,10 @@ class StrategyModule(StrategyBase):
                         return _captured("unable to resolve delegated template value")
                     if "error" in resolved:
                         return _captured(resolved["error"])
+                    if [] in resolved.get("omit_paths", ()):
+                        return _OMIT
+                    if "undefined_hint" in resolved:
+                        return runtime_marker(resolved["undefined_hint"], missing=True)
                     value = self._restore_play_fallback(
                         _mark_unsafe(_restore_rescue_scalars(resolved)), resolved["undefined"], resolved.get("errors", ()),
                         resolved.get("mapping_keys", ()), runtime_marker=runtime_marker,
@@ -1360,8 +1392,38 @@ class StrategyModule(StrategyBase):
 
                 if frame.get("defer_template_names"):
                     job_vars[_DEFER_LOOKUP_NAMES] = True
+                hostvars = job_vars.get("hostvars")
+                block_sources = set(frame.get("legacy_block_sources") or ())
                 for name in names:
-                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name))
+                    source = job_vars.get(name) if name in block_sources else None
+                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name),
+                                                             legacy_source=source)
+                if inline_hostvars := frame.get("inline_hostvars"):
+                    host = inline_hostvars["host"]
+                    inline_names = set(inline_hostvars["inline"])
+                    remote_hosts = job_vars["hostvars"]
+                    remote_current = _DelegatedTemplateValue(lambda: remote_hosts.resolve()[host])
+
+                    def inline_value(value):
+                        if not isinstance(value, (dict, list)):
+                            return value
+
+                        def load():
+                            items = ({key: inline_value(member) for key, member in value.items()}
+                                     if isinstance(value, dict) else [inline_value(member) for member in value])
+                            return _lazy_container(items, rt, job_vars, delegated=True)
+
+                        return _DelegatedTemplateValue(load)
+
+                    current = {
+                        _mark_unsafe(key): inline_value(job_vars[key]) if key in inline_names else
+                        _DelegatedTemplateValue(lambda key=key: remote_current.resolve()[key])
+                        for key in inline_hostvars["keys"]
+                    }
+                    hosts = {_mark_unsafe(key): _DelegatedTemplateValue(lambda key=key: remote_hosts.resolve()[key])
+                             for key in hostvars}
+                    hosts[host] = _DelegatedTemplateValue(lambda: _HostVarView(current, rt, job_vars))
+                    job_vars["hostvars"] = _lazy_container(hosts, rt, job_vars, delegated=True)
             return rt._run_file_action("template", task, args, job_vars, become=bool(frame.get("become")),
                                        template_vars=template_vars if names else None)
         finally:
@@ -1566,7 +1628,6 @@ class StrategyModule(StrategyBase):
 
         def read_selected(path):
             from ansible.errors import AnsibleFileNotFound, AnsibleParserError
-            from ansiroll.loader import _core_version
 
             path = loader.path_dwim(path)
             try:
@@ -1582,11 +1643,7 @@ class StrategyModule(StrategyBase):
                 raise AnsibleFileNotFound("Unable to retrieve file contents.", file_name=path) from ex
             except OSError as ex:
                 raise AnsibleParserError("could not read selected vars file %r" % path) from ex
-            if _core_version() < (2, 19):
-                return loader._decrypt_if_vault_data(data, os.fsencode(path))
-            from ansible._internal._datatag._tags import Origin
-
-            return loader._decrypt_if_vault_data(Origin(path=path).tag(data))
+            return _decrypt_controller_file(loader, path, data)
 
         loader.load_from_file = capture
         try:
@@ -1750,8 +1807,12 @@ class StrategyModule(StrategyBase):
             "_INJECTED_VAR_SCALARS = __import__('json').loads(%r)\n"
             "_INJECTED_LOOP_ITEMS = __import__('json').loads(%r)\n"
             "_INJECTED_BECOME_PASS = %r\n"
+            "_INJECTED_TIME_LOCALE = %r\n"
+            "_INJECTED_TIMEZONE_NAMES = %r\n"
             % (host.name, blob, extra_blob, override_blob, rescue_blob,
-               json.dumps(mapping_keys), json.dumps(scalars), json.dumps((loop_items, references)), become_pass)
+               json.dumps(mapping_keys), json.dumps(scalars), json.dumps((loop_items, references)), become_pass,
+               locale.setlocale(locale.LC_TIME),
+               ("UTC", "GMT", *filter(None, time.tzname[:2 if time.daylight else 1])))
         )
 
     def _connect(self, host, play_context, hv, templar=None):
@@ -2102,6 +2163,7 @@ class StrategyModule(StrategyBase):
 
             result_data.update(_LoopItem(loop["name"], item, loop["index_name"],
                                          loop["index"], loop["extended"]).variables())
+            result_data.update(executor_fields or {})
             result_data["_ansible_item_label"] = item_label
         try:
             return _ResultClass(host, task, dict(result_data), task.dump_attrs())
@@ -2165,6 +2227,16 @@ def _register_names(task):
     if isinstance(value, dict):
         return [str(name) for name in value]
     return [str(value)] if value else []
+
+
+def _decrypt_controller_file(loader, path, data):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        return loader._decrypt_if_vault_data(data, os.fsencode(path))
+    from ansible._internal._datatag._tags import Origin
+
+    return loader._decrypt_if_vault_data(Origin(path=path).tag(data))
 
 
 def _controller_fallbacks(play_node):
