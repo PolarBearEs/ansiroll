@@ -3883,6 +3883,9 @@ def _materialize_set_fact_range(value):
 
 
 class _SetFactCodeGenerator(_FileCodeGenerator):
+    def visit_Concat(self, node, frame):
+        return _AnsirollCodeGenerator.visit_Concat(self, node, frame)
+
     def visit_Filter(self, node, frame):
         self.write("environment._ansiroll_materialize_set_fact_range(")
         super().visit_Filter(node, frame)

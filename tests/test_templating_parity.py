@@ -5521,6 +5521,7 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
         selected_view: "{{ {'entry': 'kept'}.values() }}"
         generated: "{{ {'nested': [{'n': 7}] | map(attribute='n')} }}"
         reused: "{% set x = [1, 2] | map('int') %}{{ [x] }} {{ [x] }}"
+        concatenated: "{% set suffix = 'ready' %}{{ 'value=' ~ suffix }}"
       args: "{{ {'samples': range(3)} }}"
     - assert:
         quiet: true
@@ -5537,6 +5538,7 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
           - selected_view == ['kept']
           - "generated == {'nested': [7]}"
           - reused == '[[1, 2]] [[1, 2]]'
+          - concatenated == 'value=ready'
 """)
 
 
