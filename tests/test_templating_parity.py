@@ -1273,6 +1273,10 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
     ("{% if selected_key == 'nested' %}{% set rows = query('vars', 'vars') %}"
      "{% else %}{% set rows = [] %}{% endif %}{% set i = 0 %}",
      "rows[i].label", {"selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') if true else {} %}",
+     "mapping.copy().get('nested').text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') if selected_key == 'nested' else {} %}",
+     "mapping.get('nested').text", {"nested.txt"}),
     ("{% set mapping = lookup('vars', 'vars') %}{% set chosen = mapping.get('nested') %}",
      "chosen.text", {"nested.txt"}),
     ("{% set mapping = lookup('vars', 'vars') %}{% set cloned = dict(mapping) %}",
@@ -1347,6 +1351,40 @@ def test_legacy_setup_captures_file_lookups_from_magic_vars_iteration(tmp_path, 
     plays, _ = parse_playbook(str(path))
     files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
     assert set(files) == captured
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves the magic vars lookup")
+@pytest.mark.parametrize("expression", [
+    "{% for key, value in lookup('vars', 'vars').items() %}"
+    "{% if key == 'nested' and value.text | int != 13 %}{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+    "{% set values = query('vars', 'vars')[0].values() %}{% for value in values %}"
+    "{% set member = value %}{% if member.text is defined and member.text | int != 13 %}"
+    "{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+    "{% for pair in lookup('vars', 'vars').copy().items() %}"
+    "{% if pair[0] == 'nested' and pair[-1].text | int != 13 %}{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+])
+def test_legacy_setup_captures_projected_nested_file_lookups_from_magic_vars(tmp_path, expression):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    nested:
+      text: "{{ lookup('file', 'selected.txt') | length }}"
+      unused: "{{ lookup('file', 'unselected.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("selected.txt", "unselected.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == {"selected.txt"}
     native = _ansible(path, tmp_path)
     assert native[1][3] == "0"
     assert _ansiroll(path, tmp_path) == native

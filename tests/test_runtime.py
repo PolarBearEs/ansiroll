@@ -2074,6 +2074,11 @@ def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
                  {("other", (None,)), ("nested", ("text",))}, False, id="copy-reads-blocked-root"),
     pytest.param("{{ query('vars', 'vars')[0].values() }}", "other", {("other", (None,))}, False,
                  id="values-read-blocked-root"),
+    pytest.param("{% set view = lookup('vars', 'vars') if true else {} %}{{ view.get('label') }}",
+                 "other", {("label", ())}, True, id="conditional-alias"),
+    pytest.param("{% for key, member in lookup('vars', 'vars').items() %}"
+                 "{% if key == 'nested' %}{{ member.text }}{% endif %}{% endfor %}",
+                 "nested", {("nested", ("text",)), ("nested", (None,))}, False, id="iterated-member"),
     pytest.param("{{ ordinary.get('label') }}", "other", None, False, id="untracked"),
     pytest.param("{% if choice %}{% set view = lookup('vars', 'vars') %}{% else %}"
                  "{% set view = ordinary %}{% endif %}{{ view.get('label') }}", "other", None, False,

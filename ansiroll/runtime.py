@@ -464,6 +464,14 @@ def _is_selector_string_call(node):
             and node.node.attr in _GATHER_STRING_METHODS and node.dyn_args is None and node.dyn_kwargs is None)
 
 
+class _SelectorLoopValue:
+    """A lexical loop binding and its position in the iterated value."""
+
+    def __init__(self, iterable, path):
+        self.iterable = iterable
+        self.path = path
+
+
 def _selector_scope(expression, variables, *, retain_mutable=False):
     nodes = jinja2.nodes
     bindings = {}
@@ -553,6 +561,14 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
         if isinstance(node, nodes.For):
             visit(node.iter, names, top)
             local = {**names, **dict.fromkeys(target_names(node.target), unknown_local)}
+            if _LEGACY_SETUP_TEMPLATE in variables:
+                target = node.target
+                if isinstance(target, nodes.Name):
+                    local[target.name] = frozenset({_SelectorLoopValue(node.iter, ())})
+                elif isinstance(target, nodes.Tuple):
+                    for index, member in enumerate(target.items):
+                        if isinstance(member, nodes.Name):
+                            local[member.name] = frozenset({_SelectorLoopValue(node.iter, (index,))})
             if node.test is not None:
                 visit(node.test, local.copy(), context)
             local["loop"] = unknown_local
@@ -602,7 +618,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
                 and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
                      or _is_selector_string_call(node.node)
                      or (_LEGACY_SETUP_TEMPLATE in variables
-                         and (_is_magic_vars_lookup(node.node, names) or _setup_mapping_call(node.node) is not None)))):
+                         and (isinstance(node.node, (nodes.CondExpr, nodes.And, nodes.Or))
+                              or _is_magic_vars_lookup(node.node, names) or _setup_mapping_call(node.node) is not None)))):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -669,6 +686,21 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
 
     computed_member = object()
     all_values = object()
+    iterated_value = object()
+
+    def literal_index(node):
+        if isinstance(node, nodes.Const) and isinstance(node.value, (str, int)):
+            return node.value
+        if (legacy_setup_vars is not None and isinstance(node, nodes.Neg)
+                and isinstance(node.node, nodes.Const) and type(node.node.value) is int):
+            return -node.node.value
+        return _UNRESOLVED_SELECTOR_KEY
+
+    def literal_projection(path):
+        for index, member in enumerate(path):
+            if member is computed_member or member is all_values or member is iterated_value:
+                return path[:index]
+        return path
 
     def unshadowed_builtin(node):
         name = node.node.name
@@ -681,7 +713,9 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
 
     def magic_vars_key(node):
         # Keep literal local indexes even when controller values may change.
-        key = resolve_key(node, () if resolve_aliases else None, lexical_only=retain_mutable)
+        key = literal_index(node)
+        if key is _UNRESOLVED_SELECTOR_KEY:
+            key = resolve_key(node, () if resolve_aliases else None, lexical_only=retain_mutable)
         if key is _UNRESOLVED_SELECTOR_KEY or key is _MISSING_VARS_FILE_INPUT:
             return computed_member
         return key if isinstance(key, (str, int)) else None
@@ -759,11 +793,16 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
         if id(node) in unreachable or (id(node), suffix) in visited:
             continue
         visited.add((id(node), suffix))
+        if isinstance(node, _SelectorLoopValue):
+            pending.append((node.iterable, (iterated_value, *node.path, *suffix)))
+            continue
         if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
                 and node.target.name not in closure_reads):
             access = magic_vars_access(node.node)
             if (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem))
-                    or access is not None and access[1] in ("copy", "get")):
+                    or access is not None and access[1] in ("copy", "get")
+                    or isinstance(node.node, (nodes.CondExpr, nodes.And, nodes.Or))
+                    and magic_vars_receiver(node.node, include_query=True)):
                 # Resolving the assignment reads the binding. Members of a
                 # lazy mapping are read only where the alias is used.
                 pending.append((node.node, (None, "defined")))
@@ -827,7 +866,15 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             if operation == "get":
                 pending.append((receiver, (magic_vars_key(node.args[0]), *suffix)))
             else:
-                pending.append((receiver, (all_values,)))
+                # Evaluating a mapping method reads the root values. A
+                # loop can additionally read members of each returned value.
+                pending.append((receiver, (all_values, None)))
+                if operation in ("items", "values") and suffix and suffix[0] is iterated_value:
+                    member_path = suffix[1:]
+                    if operation == "values":
+                        pending.append((receiver, (all_values, *member_path)))
+                    elif not member_path or member_path[0] in (1, -1, computed_member):
+                        pending.append((receiver, (all_values, *member_path[1:])))
                 if operation == "copy" and suffix:
                     overrides = {keyword.key: keyword.value for keyword in node.kwargs}
                     if suffix[0] in overrides:
@@ -848,9 +895,12 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
         while isinstance(root, (nodes.Getattr, nodes.Getitem)):
             if isinstance(root, nodes.Getattr):
                 path.append(root.attr)
-            elif isinstance(root.arg, nodes.Const) and isinstance(root.arg.value, (str, int)):
-                path.append(root.arg.value)
             else:
+                index = literal_index(root.arg)
+                if index is not _UNRESOLVED_SELECTOR_KEY:
+                    path.append(index)
+                    root = root.node
+                    continue
                 vars_access = isinstance(root.node, nodes.Name) and root.node.name == "vars"
                 if vars_access and computed is not None:
                     computed.add("vars")
@@ -880,16 +930,14 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             path = tuple(reversed(path)) + suffix
             local = bindings.get(id(root), {}).get(root.name, ())
             pending.extend((source, path) for source in local
-                           if isinstance(source, (nodes.Name, nodes.Getattr, nodes.Getitem))
+                           if isinstance(source, (nodes.Name, nodes.Getattr, nodes.Getitem, _SelectorLoopValue,
+                                                  nodes.CondExpr, nodes.And, nodes.Or))
                            or magic_vars_lookup(source) or magic_vars_access(source) is not None)
             if local and None not in local:
                 continue
             # A branch can also bind an ordinary mapping. Keep its original
             # dependency scan without a magic-vars projection marker.
-            for index, member in enumerate(path):
-                if member is computed_member or member is all_values:
-                    path = path[:index]
-                    break
+            path = literal_projection(path)
             if root.name == "vars" and path and isinstance(path[0], str):
                 yield path[0], path[1:]
             else:
@@ -906,15 +954,13 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             elif root.node.name != "lookup":
                 continue
             if path and path[0] is all_values:
-                # These methods resolve each root value. Nested containers
-                # remain lazy until a member is read.
-                yield from ((name, (None,)) for name in legacy_setup_vars)
+                yield from ((name, literal_projection(path[1:])) for name in legacy_setup_vars)
             elif path and path[0] is computed_member:
                 if unknown_lookup is not None:
                     unknown_lookup.add("vars")
-                yield from ((name, path[1:]) for name in legacy_setup_vars)
+                yield from ((name, literal_projection(path[1:])) for name in legacy_setup_vars)
             elif path and isinstance(path[0], str):
-                yield path[0], path[1:]
+                yield path[0], literal_projection(path[1:])
         elif path and (isinstance(root, (nodes.CondExpr, nodes.And, nodes.Or))
                        or isinstance(root, nodes.Filter) and root.name in ("default", "d")
                        or magic_vars_access(root) is not None):
