@@ -4471,6 +4471,32 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+def _matches_authored_tuple_text(environment, source, value):
+    expression = _bare_template_expression(source, lex=environment.lex, verify=True)
+    if expression is None:
+        return False
+    nodes = jinja2.nodes
+    try:
+        body = environment.parse("{{ " + expression + " }}").body
+    except jinja2.TemplateSyntaxError:
+        return False
+    if len(body) != 1 or not isinstance(body[0], nodes.Output) or len(body[0].nodes) != 1:
+        return False
+    member = body[0].nodes[0]
+    if not isinstance(member, nodes.Tuple) or len(member.items) != 1:
+        return False
+    item = member.items[0]
+    pure = (nodes.Const, nodes.Concat, nodes.BinExpr, nodes.UnaryExpr,
+            nodes.Compare, nodes.Operand, nodes.CondExpr)
+    # as_const can execute filters and tests. Only fold literal operators.
+    if not isinstance(item, pure) or any(not isinstance(child, pure) for child in item.find_all(nodes.Node)):
+        return False
+    try:
+        return item.as_const() == value
+    except nodes.Impossible:
+        return False
+
+
 class _AnsirollTemplate(jinja2.Template):
     def new_context(self, vars=None, shared=False, locals=None):
         # Ansible through 2.14 can bind a typed loop index. Jinja's
@@ -5723,14 +5749,7 @@ class Runtime:
                             raise TypeError("Legacy native tuple conditions require exactly one member.")
                         result = result[0]
                         if isinstance(result, str) and not isinstance(result, _NO_TEMPLATE):
-                            expression = _bare_template_expression(cond)
-                            if expression is not None:
-                                # Only evaluate expression text present in the authored tuple.
-                                output, = self.templater.env.parse("{{" + expression + "}}").body
-                                member, = output.nodes
-                                if isinstance(member, jinja2.nodes.Tuple) and len(member.items) == 1:
-                                    literal = member.items[0]
-                                    legacy_tuple_literal = isinstance(literal, jinja2.nodes.Const) and literal.value == result
+                            legacy_tuple_literal = _matches_authored_tuple_text(self.templater.env, cond, result)
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:

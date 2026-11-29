@@ -5317,6 +5317,10 @@ def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkey
       when: "{{ ('False',) }}"
     - debug: {msg: expression-tuple}
       when: "{{ ('1 == 1',) }}"
+    - debug: {msg: concatenated-expression-tuple}
+      when: "{{ ('1 ' ~ '== 1',) }}"
+    - debug: {msg: selected-expression-tuple}
+      when: "{{ (('2 ' + '== 2') if true else 'false',) }}"
     - debug: {msg: false-list}
       when: '{{ [false] }}'
 """, use_strategy=use_strategy)

@@ -3281,6 +3281,17 @@ def test_trusted_condition_rejects_referenced_untrusted_value():
     assert "untrusted template or expression" in frame["result"]["msg"]
 
 
+def test_legacy_tuple_condition_keeps_data_derived_expression_untrusted(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.17.14")
+    rt = Runtime({}, "", {})
+    condition = {"__ansiroll_trusted_condition__": "{{ (number ~ ' == 1',) }}"}
+    config = {"DEFAULT_JINJA2_NATIVE": True}
+    with pytest.raises(UntrustedConditional):
+        rt.when([condition], {"number": "1", "__ansiroll_controller_config": config}, strict=True)
+
+
 def test_inline_template_condition_rejects_registered_result():
     tasks = [
         _task(
