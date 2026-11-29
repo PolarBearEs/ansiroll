@@ -503,7 +503,11 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     resolve_aliases = computed is not None or unknown_lookup is not None
     key_scope = {key: _tag_untrusted(value, template_syntax_only=True) if isinstance(value, str) else value
                  for key, value in variables.items()}
-    key_scope["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": getattr(C, "DEFAULT_JINJA2_NATIVE", None)}
+    key_scope["__ansiroll_controller_config"] = {
+        key: getattr(C, key)
+        for key in ("DEFAULT_JINJA2_NATIVE", "DEFAULT_NULL_REPRESENTATION", "STRING_TYPE_FILTERS")
+        if hasattr(C, key)
+    }
     pending = [(source, (), None, ())]
     scope = {}
     names = set()
@@ -4185,15 +4189,57 @@ def _literal_head(src):
     return src[:m.start()] if m else src
 
 
+def _legacy_native_source_padding_is_optional(src):
+    from .runtime import _bare_template_expression, _legacy_templating
+
+    if src == src.strip() or not _legacy_templating():
+        return False
+    from ansible import constants as C
+
+    return (C.DEFAULT_JINJA2_NATIVE is True
+            and _bare_template_expression(src) is not None
+            and _bare_template_expression(src, preserve_outer=True) is None)
+
+
+def _legacy_native_source_can_convert(prefix):
+    # A known literal prefix such as "sites/" rules out parsing as a Python
+    # string literal. The wildcard can complete an unfinished string prefix.
+    return bool(re.match(r"""^\s*(?:['"(#\\]|[ru](?:['"]|$)|$)""", prefix, re.I))
+
+
+def _role_source_prefix_parts(node):
+    from jinja2 import nodes
+
+    if isinstance(node, nodes.TemplateData):
+        yield node.data
+    elif isinstance(node, nodes.Const) and isinstance(node.value, str):
+        yield node.value
+    elif isinstance(node, (nodes.Output, nodes.Concat)):
+        for part in node.nodes:
+            yield from _role_source_prefix_parts(part)
+    elif isinstance(node, nodes.Add):
+        yield from _role_source_prefix_parts(node.left)
+        yield from _role_source_prefix_parts(node.right)
+    else:
+        yield None
+
+
+def _legacy_native_source_variant(path, src):
+    from .runtime import _legacy_padded_expression_value
+
+    prefix, dynamic, _ = path.partition("\0")
+    if not dynamic:
+        return _legacy_padded_expression_value(path, src, {})
+    return "\0" if _legacy_native_source_can_convert(prefix) else path
+
+
 def _literal_role_source_edges(src):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import _bare_template_expression
+    from .runtime import _INLINE_TEMPLATE_OPTIONS, _with_inline_newlines
 
-    if _bare_template_expression(src) is not None:
-        return "", ""
     try:
-        body = Environment(keep_trailing_newline=True).parse(src).body
+        body = Environment(**_INLINE_TEMPLATE_OPTIONS).parse(src).body
     except TemplateSyntaxError:
         return "", ""
     head = tail = ""
@@ -4205,7 +4251,13 @@ def _literal_role_source_edges(src):
         output = body[-1].nodes
         if output and isinstance(output[-1], nodes.TemplateData):
             tail = output[-1].data
-    return head, tail
+    if _legacy_native_source_padding_is_optional(src):
+        from itertools import takewhile
+
+        prefix = "".join(takewhile(lambda part: part is not None, _role_source_prefix_parts(body[0])))
+        if _legacy_native_source_can_convert(prefix):
+            head = tail = ""
+    return head, _with_inline_newlines(src, tail)
 
 
 def _role_source_layout(base, walk):
@@ -4857,13 +4909,15 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
         return False
     if source_walk_cache is None:
         source_walk_cache = {}
-    prefix = _literal_head(src).rpartition("/")[0]
+    head, tail = _literal_role_source_edges(src)
+    if os.path.isabs(head):
+        return False
+    prefix = head.rpartition(os.sep)[0]
     if ".." in prefix.split("/"):
         if os.path.normpath(prefix).split("/")[0] == "..":
             return False
         # The runtime resolves ".." against the walked dirs, so walk what an unnarrowed src would.
         prefix = ""
-    head, tail = _literal_role_source_edges(src)
     head_dir, _, basename_head = head.rpartition(os.sep)
     prefix_dir = os.path.normpath(prefix)
     if (basename_head in (".", "..") or ".." in head_dir.split(os.sep)
@@ -4885,7 +4939,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     trees = []
     # Before 2.21 Ansible compared the byte path component to a text dirname.
     skip_repeated_subdir = _core_version() >= (2, 21)
-    explicit_subdir = _literal_head(src).startswith(subdir + "/") and skip_repeated_subdir
+    explicit_subdir = head.startswith(subdir + "/") and skip_repeated_subdir
     search_dirs = _search_dirs(task, basedir, subdir, tagged=True, explicit_subdir=explicit_subdir,
                                track_conditional=True)
     visible_roots = tuple(os.path.realpath(root) for root in _role_source_roots(task, basedir))
@@ -5329,8 +5383,10 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False, tra
 def _linked_role_source_patterns(src, *, keep_parent=False, allow_absolute=False, literal_loop=None, index_var=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
+    from .runtime import _INLINE_TEMPLATE_OPTIONS, _with_inline_newlines
+
     try:
-        parsed = Environment(keep_trailing_newline=True).parse(src)
+        parsed = Environment(**_INLINE_TEMPLATE_OPTIONS).parse(src)
     except TemplateSyntaxError:
         return None
     body = parsed.body
@@ -5346,7 +5402,7 @@ def _linked_role_source_patterns(src, *, keep_parent=False, allow_absolute=False
 
     head = literal(output_nodes[0], 0)
     complete_statement = (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
-                          and not literal(output_nodes[-1], -1))
+                          and not _with_inline_newlines(src, literal(output_nodes[-1], -1)))
     if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
@@ -5500,8 +5556,13 @@ def _linked_role_source_patterns(src, *, keep_parent=False, allow_absolute=False
         candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
         return None
+    paths = candidates
+    if _legacy_native_source_padding_is_optional(src):
+        # Legacy native conversion can remove authored padding and reconstruct
+        # quotes after parsing the expression's rendered value.
+        paths = (_legacy_native_source_variant(path, src) for path in paths)
     patterns = []
-    for candidate in candidates:
+    for candidate in dict.fromkeys(_with_inline_newlines(src, path) for path in paths if isinstance(path, str)):
         if (not candidate or (not allow_absolute and os.path.isabs(candidate))
                 or (not keep_parent and ".." in candidate.split(os.sep))):
             continue

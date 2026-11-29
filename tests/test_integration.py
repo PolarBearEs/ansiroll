@@ -3725,6 +3725,72 @@ def test_vars_file_replay_does_not_cache_templated_vars_lookup_terms():
     assert runtime._pre_setup_template_inputs(dynamic, {"first": "a"}, selector=True) is None
 
 
+@pytest.mark.parametrize(("alias", "path", "expected"), [
+    ("{{ 'fast' }}", ("fast",), 1),
+    (" {{- 'fast' -}} ", ("fast",), 1),
+    (" {{ 'fast' }} ", (" fast ",), 2),
+    ("{{ 'fast' }}\n", ("fast\n",), 3),
+    ("{{ 'fast' }}\n\n", ("fast\n\n",), 5),
+    (" {{- 'fast' -}}\n", ("fast\n",), 3),
+    ("{{ 0 }}\n", (0,), 4),
+])
+def test_selector_input_paths_respect_inline_alias_whitespace(alias, path, expected):
+    runtime = Runtime({}, "", {})
+    context = {"key": alias, "choices": {"fast": 1, " fast ": 2, "fast\n": 3, 0: 4, "fast\n\n": 5}}
+    source = "{{ choices[key] }}"
+    paths = set()
+
+    assert runtime._pre_setup_template_inputs(source, context, paths=paths, selector=True) == context
+    assert paths == {("key", ()), ("choices", path)}
+    assert runtime.templater.render_string(source, context) == expected
+
+
+def test_legacy_native_selector_input_paths_preserve_padded_integer_keys(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    runtime = Runtime({}, "", {})
+    context = {
+        "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True},
+        "profile": "{{ 0 }} ",
+        "settings": [23, "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}"],
+    }
+    source = "{{ settings[profile] }}"
+    paths = set()
+
+    assert runtime._pre_setup_template_inputs(source, context, paths=paths, selector=True) is not None
+    assert paths == {("profile", ()), ("settings", (0,))}
+    assert runtime.templater.render_string(source, context) == 23
+
+
+@pytest.mark.parametrize("profile", [" {{- 'fast' -}} ", "{{ 'fast' }}\n", "{{ 'fast' }}\n\n"])
+def test_standalone_gather_timeout_ignores_unused_member_with_whitespace_alias(tmp_path, monkeypatch, profile):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""
+- hosts: localhost
+  vars_files: ['settings-{{ mode }}.yml']
+  gather_timeout: '{{ settings[profile] }}'
+  tasks: []
+""")
+    (tmp_path / "settings-local.yml").write_text(json.dumps({
+        "profile": profile,
+        "settings": {
+            "fast": 23,
+            "fast\n": 23,
+            "fast\n\n": 23,
+            "unused": "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}",
+        },
+    }))
+    source, _ = compile_playbook(str(playbook))
+    plan = _compiled_plays(source, tmp_path)[0]
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"mode": "local"})
+    called = []
+    monkeypatch.setattr(runtime, "run_module",
+                        lambda action, args, **kwargs: called.append((action, args)) or {"ansible_facts": {}})
+    runtime.run_play(plan)
+    assert called == [("ansible.builtin.setup", {"gather_timeout": 23})]
+
+
 def test_standalone_replays_later_vars_file_after_launch_selected_earlier_file(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
@@ -5211,6 +5277,45 @@ def test_timeout_vars_file_retains_role_defaults_for_alternate_selector_arm(tmp_
                         lambda action, args, **kwargs: called.append((action, args)) or {"ansible_facts": {}})
     runtime.run_play(plan)
     assert called == [("ansible.builtin.setup", {"gather_timeout": 45})]
+
+
+def test_controller_timeout_tracks_branch_selected_by_configured_null_text(tmp_path, monkeypatch):
+    from ansible import constants as C
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    monkeypatch.setattr(C, "DEFAULT_NULL_REPRESENTATION", "NULL")
+    monkeypatch.setenv("ANSIROLL_TIMEOUT_SUFFIX", "x")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(json.dumps([{
+        "hosts": "localhost",
+        "vars": {"nullable": None, "key": "{{ nullable }}\n", "first": 23, "second": 80},
+        "gather_timeout": (
+            "{{ (first if key == 'NULL' else second) + (lookup('env', 'ANSIROLL_TIMEOUT_SUFFIX') | length) }}"
+        ),
+        "tasks": [],
+    }]))
+    source, _ = compile_playbook(str(playbook))
+    plan = _compiled_plays(source, tmp_path)[0]
+    legacy = _core_version() < (2, 19)
+    selected, unused = ("first", "second") if legacy else ("second", "first")
+    assert plan["gather_timeout"] == (24 if legacy else 81)
+
+    for name in (selected, unused):
+        frames = []
+        calls = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"},
+                          extra_vars={name: 45}, on_result=frames.append)
+        monkeypatch.setattr(
+            runtime, "run_module", lambda action, args, **kwargs: calls.append((action, args)) or {"ansible_facts": {}}
+        )
+        runtime.run_play(plan)
+        if name == unused:
+            assert calls == [("ansible.builtin.setup", {"gather_timeout": plan["gather_timeout"]})]
+        else:
+            assert not calls
+            assert "cannot be rendered before setup" in frames[0]["result"]["msg"]
 
 
 def test_controller_timeout_uses_local_computed_key_invalidation(tmp_path, monkeypatch):
