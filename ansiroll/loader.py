@@ -4651,7 +4651,7 @@ def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal
 
 def _role_archive_needs_normalized_source(directories, aliases, blocked, files, raw_paths,
                                           source_head, basename_head, literal_tail):
-    """Check whether a baked raw winner can require a different, unbaked payload."""
+    """Check whether a raw lookup winner can require a different, unbaked payload."""
     from collections import deque
 
     from .runtime import Runtime
@@ -4659,7 +4659,6 @@ def _role_archive_needs_normalized_source(directories, aliases, blocked, files, 
     if not any(_role_parent_dir(path) != _role_parent_dir(target)
                and target != "." for path, target in aliases.items()):
         return False
-    raw_paths = set(raw_paths)
     if not raw_paths:
         return False
 
@@ -5184,11 +5183,13 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             if raw_paths and (not literal_tail or any(_role_traversal_matches(
                     wanted_paths | raw_paths, raw_paths, layout, aliases, literal_tail))):
                 return True
-            # A raw winner can have baked bytes and still load a different
-            # normalized pathname from that same search root.
+            # Native archive lookup selects the raw endpoint by existence,
+            # then reads the normalized path in that same search root.
+            raw_winners = {rel for rel, key in files.items() if key and reachable(rel)}
+            raw_winners.update(rel for rel in blocked
+                               if matches_parent_endpoint(os.path.basename(rel)) and reachable(rel))
             return _role_archive_needs_normalized_source(
-                layout, aliases, blocked, files, (rel for rel, key in files.items() if key and reachable(rel)),
-                source_head, basename_head, literal_tail)
+                layout, aliases, blocked, files, raw_winners, source_head, basename_head, literal_tail)
 
         node["_baked_role_live_archive"] = "\0live" in direct.values() or any(
             needs_live_archive(index, directories, aliases, blocked, files)

@@ -1449,7 +1449,7 @@ def test_compile_dynamic_archive_ignores_lookup_placeholders_outside_a_fixed_hea
 
 
 @pytest.mark.parametrize("case", [
-    "missing", "present", "blocked", "nested", "fixed-head", "fixed-tail", "literal-parent", "chained",
+    "missing", "present", "blocked", "nested", "fixed-head", "fixed-tail", "literal-parent", "chained", "raw-directory",
 ])
 def test_compile_dynamic_archive_accounts_for_normalized_live_payload(tmp_path, monkeypatch, case):
     from ansible.parsing.dataloader import DataLoader
@@ -1462,7 +1462,11 @@ def test_compile_dynamic_archive_accounts_for_normalized_live_payload(tmp_path, 
     alias = "prod-link" if case == "fixed-head" else "link"
     raw_file = root / ("other/" + nested + "app.zip")
     normalized_file = root / (nested + "app.zip")
-    _write(root, {"other/" + nested + "app.zip": "raw fixture"})
+    if case == "raw-directory":
+        _write(root, {"retained.zip": "control fixture"})
+        raw_file.mkdir(parents=True)
+    else:
+        _write(root, {"other/" + nested + "app.zip": "raw fixture"})
     (root / "other/pivot").mkdir()
     if case == "chained":
         (root / "first/pivot").mkdir(parents=True)
@@ -1492,7 +1496,10 @@ def test_compile_dynamic_archive_accounts_for_normalized_live_payload(tmp_path, 
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
     task = {"action": "unarchive", "runtime_id": "archive-fixture"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", expression)
-    assert task["_baked"]["other/" + nested + "app.zip"] == "raw fixture"
+    if case == "raw-directory":
+        assert task["_baked"]["retained.zip"] == "control fixture"
+    else:
+        assert task["_baked"]["other/" + nested + "app.zip"] == "raw fixture"
     if case == "present":
         assert task["_baked"][Runtime._baked_source_key(task, source)] == "normalized fixture"
     elif case == "blocked":
