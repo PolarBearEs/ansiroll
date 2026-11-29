@@ -5280,6 +5280,38 @@ def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
     assert messages[1:] == ["status: 42\n", "status length=11"]
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+@pytest.mark.parametrize("raw", [False, True], ids=["pretty", "framed"])
+def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, raw):
+    from ansiroll.runtime import RESULT_MARKER
+
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: '{{ {omit: "kept"} }}'
+      register: saved
+    - debug:
+        msg: 'member={{ saved.msg[omit] | default("missing") }}'
+""")
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    env = {**_env(), "ANSIROLL_RAW": "1" if raw else "0"}
+    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    if raw:
+        results = [json.loads(line[len(RESULT_MARKER) + 1:])["result"]
+                   for line in compiled.stdout.splitlines() if line.startswith(RESULT_MARKER)]
+        assert [result["msg"] for result in results if "msg" in result] == [
+            {"<<Omit>>": "kept"}, "member=kept",
+        ]
+    else:
+        assert '"<<Omit>>": "kept"' in compiled.stdout
+        assert _summary(compiled.stdout, compiled.stderr)[0] == ["member=kept"]
+
+
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
     from ansible.release import __version__
     from packaging.version import Version

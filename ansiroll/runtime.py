@@ -5716,7 +5716,8 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
+        raw_debug = not self.pretty and self.on_result is None and node.get("special") == "debug"
+        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None or raw_debug):
             if _contains_typed_mapping_keys(emitted_result):
                 emitted_result = _public_loop_payload(emitted_result)
             if _contains_typed_mapping_keys(item):
@@ -10114,6 +10115,8 @@ def _encode_delegated_key(key):
         return {"complex": [key.real, key.imag]}
     if key is Ellipsis:
         return {"ellipsis": True}
+    if key is _KEYWORD_OMIT:
+        return {"keyword_omit": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
@@ -10263,6 +10266,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
             return complex(*key["complex"])
         if "ellipsis" in key:
             return Ellipsis
+        if "keyword_omit" in key:
+            return _KEYWORD_OMIT
         if "native_text" in key:
             return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
