@@ -7235,13 +7235,7 @@ class Runtime:
                     loop_failed = any(decisions)
             loop_succeeded = not (loop_failed or agg.get("unreachable"))
         finally:
-            for fact_host, result, no_log, fact_host_present in pending_facts:
-                if fact_host is None or loop_succeeded:
-                    # An earlier write in this loop can establish implicit localhost aliases.
-                    if self._standalone_delegated_facts is not None:
-                        fact_host = self._delegated_fact_host(fact_host)
-                    self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log,
-                                       fact_host_present=fact_host_present)
+            self._commit_loop_facts(task, pending_facts, loop_succeeded, rescue_overrides)
         # Export bindings for registration and rescue after fact processing.
         # Accounting above uses the raw result, independent of binding names.
         agg["results"] = [_loop_item_result(result, loop_item) for result, loop_item in item_results]
@@ -7258,6 +7252,71 @@ class Runtime:
         if items:
             agg["_ansiroll_no_log"] = aggregate_no_log
         return agg, ignore_loop if modern_labels else failed_items_ignored, loop_failed
+
+    def _commit_loop_facts(self, task, pending_facts, loop_succeeded, rescue_overrides):
+        def absorb(allow_delegation, rescue, *, staging=False):
+            for fact_host, result, no_log, fact_host_present in pending_facts:
+                if fact_host is None or allow_delegation:
+                    # An earlier write can establish implicit localhost aliases.
+                    if self._standalone_delegated_facts is not None:
+                        fact_host = self._delegated_fact_host(fact_host)
+                    self._absorb_facts(task, dict(result) if staging else result, fact_host,
+                                       rescue_overrides=rescue, no_log=no_log, fact_host_present=fact_host_present)
+
+        if (not loop_succeeded or self._standalone_delegated_facts is None
+                or not any(host in _LOCALHOST_NAMES for host, _, _, _ in pending_facts)):
+            absorb(loop_succeeded, rescue_overrides)
+            return
+
+        # A later loopback lookup can fail while evaluating the authored
+        # hostvars view. Resolve it against the staged writes and publish the
+        # resulting state only after the entire delegated batch succeeds.
+        live_vars = self.vars
+        live_overrides = self._set_fact_overrides
+        live_state = self._standalone_host_state
+        live_namespace_overrides = self._delegated_ansible_facts_overrides
+        live_delegated = self._standalone_delegated_facts
+        staged_vars = live_vars.copy()
+        namespace = live_vars.get("ansible_facts")
+        if isinstance(namespace, dict) and any(
+            result.get("_ansible_facts_cacheable") and (
+                host is None or host == self.host or self.host in _LOCALHOST_NAMES and host in _LOCALHOST_NAMES
+            ) for host, result, _, _ in pending_facts
+        ):
+            if type(namespace) is _LazyTplDict:
+                staged_vars["ansible_facts"] = _container_snapshot(namespace, inventory=False)
+            else:
+                staged_vars["ansible_facts"] = dict(dict.items(namespace))
+        staged_overrides = live_overrides.copy()
+        staged_state = live_state.copy() if live_state is not None else None
+        staged_namespace_overrides = live_namespace_overrides.copy()
+        staged_rescue = [] if rescue_overrides is not None else None
+        self.vars = staged_vars
+        self._set_fact_overrides = staged_overrides
+        self._standalone_host_state = staged_state
+        self._delegated_ansible_facts_overrides = staged_namespace_overrides
+        try:
+            try:
+                absorb(True, staged_rescue, staging=True)
+            finally:
+                self.vars = live_vars
+                self._set_fact_overrides = live_overrides
+                self._standalone_host_state = live_state
+                self._delegated_ansible_facts_overrides = live_namespace_overrides
+        except BaseException:
+            self._standalone_delegated_facts = live_delegated
+            # Ordinary local writes still survive a failed delegated batch.
+            absorb(False, rescue_overrides)
+            raise
+        live_vars.update(staged_vars)
+        live_overrides.update(staged_overrides)
+        if live_state is not None:
+            live_state.update(staged_state)
+        live_namespace_overrides.update(staged_namespace_overrides)
+        if rescue_overrides is not None:
+            rescue_overrides.extend(staged_rescue)
+        for _, result, _, _ in pending_facts:
+            result.pop("_ansiroll_vars", None)
 
     def _resolve_task_loop(self, task, ctx):
         loop = task.get("loop")

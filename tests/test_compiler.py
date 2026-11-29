@@ -800,6 +800,48 @@ def test_standalone_resolves_templated_hosts_before_first_delegated_write(tmp_pa
         assert "saved" not in state
 
 
+@pytest.mark.parametrize("include_local", [False, True], ids=["delegated-only", "mixed"])
+def test_standalone_keeps_delegated_loop_facts_private_if_alias_validation_fails(tmp_path, include_local):
+    from ansiroll import compile_playbook
+    from ansiroll.runtime import STATE_MARKER, STATS_MARKER
+
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: "before {{ 1 / 0 }}"
+  tasks:
+    - set_fact:
+        fixture_value: "{{ item }}"
+        cacheable: true
+      delegate_to: "{{ item }}"
+      delegate_facts: "{{ item != 'fixture-local' }}"
+      loop: [LOCAL_ITEMlocalhost, '127.0.0.1']
+      ignore_errors: true
+      register: attempt
+    - debug: {msg: reached after the loop}
+""".replace("LOCAL_ITEM", "fixture-local, " if include_local else ""))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)],
+                            env=dict(os.environ, ANSIROLL_HOST="fixture-runner", ANSIROLL_RAW="1"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reached after the loop" in result.stdout
+    frames = dict(line.split(" ", 1) for line in result.stdout.splitlines() if line.startswith("__ANSIROLL_"))
+    stats = json.loads(frames[STATS_MARKER])["stats"]
+    state = json.loads(frames[STATE_MARKER])["vars"]
+    assert stats["ignored"] == 1
+    assert state["attempt"]["failed"]
+    assert "division by zero" in state["attempt"]["msg"]
+    assert state["hostvars"] == "before {{ 1 / 0 }}"
+    if include_local:
+        assert state["fixture_value"] == "fixture-local"
+        assert state["ansible_facts"]["fixture_value"] == "fixture-local"
+    else:
+        assert "fixture_value" not in state
+
+
 def test_standalone_raw_state_replays_saved_delegated_facts_when_setup_fails(monkeypatch, capsys):
     from ansiroll.runtime import Runtime, STATE_MARKER, STATS_MARKER, main
 
