@@ -8680,7 +8680,7 @@ class Runtime:
         hostvars = self.vars.get("hostvars") or {}
         if target in hostvars:
             entry = hostvars[target]
-            return next(name for name in hostvars if name in _LOCALHOST_NAMES and hostvars[name] is entry)
+            return next((name for name in hostvars if name in _LOCALHOST_NAMES and hostvars[name] is entry), target)
         if self.host in _LOCALHOST_NAMES:
             return self.host
         return next((name for name in hostvars if name in _LOCALHOST_NAMES), target)
