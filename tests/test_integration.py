@@ -361,6 +361,26 @@ def test_controller_lookup_names_preserves_second_pass_context(source, terms):
     assert _controller_lookup_names(_lookup_expression_source(source)) == {"env": terms, "config": set()}
 
 
+def test_controller_lookup_names_leaves_rendered_message_text_as_data():
+    from ansiroll.loader import _controller_lookup_names
+
+    message = "{{ word }} has example lookup('env', 'SYNTHETIC_DATA')"
+    assert _controller_lookup_names({"msg": message}) == {"env": set(), "config": set()}
+
+
+def test_controller_lookup_names_uses_only_proven_indirect_assertion_bindings():
+    from ansiroll.loader import _controller_lookup_names, _selected_include_lookup_nodes
+
+    variables = {
+        "checks": {"that": ["'{{ word }}' {{ operator }} lookup('env', 'SYNTHETIC_SHADOWED')"]},
+        "examples": {"that": ["'{{ word }}' {{ operator }} lookup('env', 'SYNTHETIC_DATA')"]},
+    }
+    tasks = [{"special": "assert", "args": {"_variable_params": "{{ checks }}"},
+              "vars": {"checks": {"that": ["true"]}}}]
+    sources = _selected_include_lookup_nodes(tasks, [], variables)
+    assert _controller_lookup_names([variables, sources]) == {"env": set(), "config": set()}
+
+
 def test_controller_lookup_names_distinguishes_condition_output_from_debug_expression():
     from ansiroll.loader import _controller_lookup_names, _selected_include_lookup_nodes
 
@@ -379,6 +399,20 @@ def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projecti
     choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
     source = _lookup_expression_source(first + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
+
+
+def test_controller_lookup_names_keeps_overflow_terms_together_in_authored_text():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first = ("{% if enabled %}lookup('env', 'SYNTHETIC_PRIMARY"
+             "{% else %}lookup('env', 'SYNTHETIC_SECONDARY{% endif %}")
+    second = "{% if enabled %}_FIRST') == 'ready'{% else %}_SECOND') == 'ready'{% endif %}"
+    suffix = " and lookup('env', 'SYNTHETIC_WHOLE') == 'ready'"
+    choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
+    source = _lookup_expression_source(first + second + suffix
+                                       + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_PRIMARY_FIRST", "SYNTHETIC_WHOLE"},
+                                               "config": set()}
 
 
 def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():

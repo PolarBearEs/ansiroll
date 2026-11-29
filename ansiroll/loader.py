@@ -951,11 +951,16 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
     template_files = []
+    written = includes.runtime_writes | includes.vars_file_writes
+    assertion_vars = {
+        name: value for name, value in result["vars"].items()
+        if isinstance(value, (dict, list, tuple)) and not _can_write_var(written, name)
+    } if not includes.incomplete else {}
     lookup_sources = {
         **result,
         "gather_when": [_lookup_expression_source(cond, _LookupCondition) for cond in result["gather_when"]],
-        "tasks": _selected_include_lookup_nodes(result["tasks"], template_files),
-        "handlers": _selected_include_lookup_nodes(result["handlers"], template_files),
+        "tasks": _selected_include_lookup_nodes(result["tasks"], template_files, assertion_vars),
+        "handlers": _selected_include_lookup_nodes(result["handlers"], template_files, assertion_vars),
         "deferred_vars_files": [entry["names"] for entry in deferred],
         "ordered_vars_file_inputs": ordered_lookup_sources,
     }
@@ -1076,17 +1081,28 @@ def _ordered_vars_file_inputs(ordered, deferred, compile_selections):
     return mutable, sources
 
 
-def _selected_include_lookup_nodes(nodes, template_files):
+def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None):
     """Controller values are captured for tasks selected at build time."""
     selected = []
     for node in nodes:
         node = dict(node)
+        scoped_assertions = assertion_vars
+        if node.get("loop") is not None or node.get("tasks_ref"):
+            scoped_assertions = None
+        elif scoped_assertions:
+            # Only use known play bindings that the task cannot shadow with
+            # a different authored var, role binding, or include parameter.
+            shadowed = set().union(*(node.get(key) or {} for key in (
+                "vars", "role_vars", "role_params", "include_params", "apply_vars", "role_magic",
+            )))
+            if shadowed & scoped_assertions.keys():
+                scoped_assertions = {key: value for key, value in scoped_assertions.items() if key not in shadowed}
         if "include_selector" in node:
             node["tasks"] = [branch for branch in node["tasks"]
                              if branch["include_build_selected"]]
         for key in ("block", "rescue", "always", "tasks", "handlers"):
             if node.get(key):
-                node[key] = _selected_include_lookup_nodes(node[key], template_files)
+                node[key] = _selected_include_lookup_nodes(node[key], template_files, scoped_assertions)
         for key in ("when", "changed_when", "failed_when", "until", "loop_break_when"):
             if node.get(key):
                 node[key] = [_lookup_expression_source(cond, _LookupCondition) for cond in node[key]]
@@ -1095,9 +1111,15 @@ def _selected_include_lookup_nodes(nodes, template_files):
         if baked and node.get("special") == "template":
             unresolved = bool(node.get("_baked_tree") or node.get("_baked_absolute_tree"))
             template_files.extend((source, args, unresolved) for source in baked.values() if isinstance(source, str))
-        if node.get("special") == "assert" and "that" in args:
-            node["args"] = {**args, "that": [_lookup_expression_source(cond, _LookupAssertion) for cond in args["that"]]}
-        if node.get("special") == "debug" and "var" in args:
+        if node.get("special") == "assert":
+            if "that" in args:
+                node["args"] = {**args, "that": [_lookup_expression_source(cond, _LookupAssertion)
+                                               for cond in args["that"]]}
+            if scoped_assertions:
+                indirect = _indirect_assert_lookup_sources(args, scoped_assertions)
+                if indirect:
+                    node["_assert_lookup_conditions"] = indirect
+        elif node.get("special") == "debug" and "var" in args:
             node["args"] = {**args, "var": _lookup_expression_source(args["var"])}
         selected.append(node)
     return selected
@@ -1115,12 +1137,37 @@ class _LookupAssertion(_LookupCondition):
     """An assertion condition can also render to a list of conditions."""
 
 
+class _LookupIndirectAssertion(_LookupAssertion):
+    """A condition read through a proven assertion argument binding."""
+
+
 def _lookup_expression_source(value, source_type=_LookupExpression):
     if isinstance(value, dict) and value.keys() == {"__ansiroll_trusted_condition__"}:
         value = value["__ansiroll_trusted_condition__"]
     if isinstance(value, str) and not getattr(value, "__UNSAFE__", False):
         return source_type(value)
     return value
+
+
+def _indirect_assert_lookup_sources(args, variables):
+    from .runtime import _bare_template_expression
+
+    explicit = "that" in args
+    references = args.get("that") if explicit else args.get("_variable_params")
+    if references is None and set(args) == {"_raw_params"}:
+        references = args["_raw_params"]
+    sources = []
+    for raw in _as_list(references):
+        source = _lookup_expression_source(raw)
+        if not isinstance(source, _LookupExpression):
+            continue
+        value = variables.get(_bare_template_expression(source))
+        if explicit and not isinstance(value, (list, tuple)):
+            continue  # A whole assertion template rejects a rendered string.
+        if not explicit:
+            value = value.get("that") if isinstance(value, dict) else None
+        sources.extend(_lookup_expression_source(cond, _LookupIndirectAssertion) for cond in _as_list(value))
+    return sources
 
 
 def _apply_force_handlers_default(play):
@@ -1233,7 +1280,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             else:
                 yield node
 
-    def output_projections(body, bindings, unreachable, unknown):
+    def output_projections(body, bindings, unreachable, unknown, combine, authored=None):
         # Static output is inserted where the template emits it, so quoting and
         # escaping in the surrounding expression still determine its meaning.
         segments = []
@@ -1244,6 +1291,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 for part in statement.nodes:
                     if isinstance(part, nodes.TemplateData):
                         segments.append((part.data,))
+                        if authored is not None:
+                            authored.add(part.data)
                         continue
                     alternatives = tuple(dict.fromkeys(
                         value.value if isinstance(value, nodes.Const) and isinstance(value.value, str) else unknown
@@ -1254,35 +1303,41 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 for branch in (statement, *statement.elif_):
                     if id(branch) not in unreachable and (not branch.body or
                             any(id(child) not in unreachable for child in branch.body)):
-                        alternatives.extend(output_projections(branch.body, bindings, unreachable, unknown))
+                        alternatives.extend(output_projections(branch.body, bindings, unreachable, unknown,
+                                                               combine, authored))
                 if not statement.else_ or any(id(child) not in unreachable for child in statement.else_):
-                    alternatives.extend(output_projections(statement.else_, bindings, unreachable, unknown))
+                    alternatives.extend(output_projections(statement.else_, bindings, unreachable, unknown,
+                                                           combine, authored))
                 segments.append(tuple(dict.fromkeys(alternatives)) or (unknown,))
             elif isinstance(statement, nodes.For):
-                alternatives = output_projections(statement.body, bindings, unreachable, unknown)
-                alternatives.extend(output_projections(statement.else_, bindings, unreachable, unknown))
+                alternatives = output_projections(statement.body, bindings, unreachable, unknown, combine, authored)
+                alternatives.extend(output_projections(statement.else_, bindings, unreachable, unknown,
+                                                       combine, authored))
                 segments.append(tuple(dict.fromkeys(alternatives)))
             elif isinstance(statement, (nodes.With, nodes.Scope)):
-                segments.append(output_projections(statement.body, bindings, unreachable, unknown))
+                segments.append(output_projections(statement.body, bindings, unreachable, unknown, combine, authored))
             elif not isinstance(statement, (nodes.Assign, nodes.AssignBlock, nodes.Macro, nodes.Import, nodes.FromImport)):
                 segments.append((unknown,))
-        count = 1
-        for segment in segments:
-            count *= len(segment)
-            if count > 64:
-                # Avoid a Cartesian explosion without dropping every route
-                # through an earlier alternative. Retain each segment's
-                # alternatives in the context of the first complete output.
-                first = [choices[0] for choices in segments]
-                outputs = ["".join(parts) for parts in islice(product(*segments), 64)]
-                for index, choices in enumerate(segments):
-                    if len(choices) > 1:
-                        prefix, suffix = "".join(first[:index]), "".join(first[index + 1:])
-                        outputs.extend(prefix + choice + suffix for choice in choices[1:])
-                return list(dict.fromkeys(outputs))
-        return ["".join(parts) for parts in product(*segments)]
+        return combine(segments)
 
-    def collect_projected_first_terms(source, unknown):
+    def bounded_projections(segments, truncated):
+        outputs = ["".join(parts) for parts in islice(product(*segments), 65)]
+        if len(outputs) > 64:
+            truncated.append(True)
+        return outputs[:64]
+
+    def representative_projections(segments):
+        # Visit each alternative in one surrounding expression. Across nested
+        # branches this adds alternatives instead of multiplying them.
+        first = [choices[0] for choices in segments]
+        outputs = ["".join(first)]
+        for index, choices in enumerate(segments):
+            if len(choices) > 1:
+                prefix, suffix = "".join(first[:index]), "".join(first[index + 1:])
+                outputs.extend(prefix + choice + suffix for choice in choices[1:])
+        return list(dict.fromkeys(outputs))
+
+    def projected_first_terms(source, unknown, *, whole=False):
         # An interpolation can supply an operator or other syntax. Use the
         # lexer even when the projected expression does not parse, so string
         # contents cannot turn into executable lookup calls.
@@ -1292,6 +1347,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return
         for index in range(len(tokens) - 4):
             head = tokens[index:index + 5]
+            if whole and (index + 5 == len(tokens) or tokens[index + 5] not in (("operator", ","), ("operator", ")"))):
+                continue
             if (head[0] == ("name", "lookup") and head[1] == ("operator", "(")
                     and (index == 0 or tokens[index - 1] != ("operator", "."))
                     and head[2][0] == "string" and head[3] == ("operator", ",") and head[4][0] == "string"):
@@ -1299,15 +1356,17 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 if match:
                     plugin, term = match.groups()
                     if unknown not in term and _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
-                        names[plugin].add(term)
+                        yield plugin, term
 
     def collect(text, environment, *, evaluate_output=False):
+        indirect = evaluate_output is _LookupIndirectAssertion
         if evaluate_output and not _is_templated(text):
             text, evaluate_output = "{{ " + text + " }}", False
-        templates = [(text, environment, evaluate_output, False, False)]
+        templates = [(text, environment, evaluate_output, indirect, None)]
         while templates:
             entry = templates.pop()
-            source, parser, evaluate_output, first_term_only, projected_unknown = entry
+            source, parser, evaluate_output, first_term_only, projection = entry
+            projected_unknown, lexical_fallback, allowed_terms = projection or (None, False, None)
             if entry in sources or not _LOOKUP_CALL_TEXT.search(source):
                 continue
             sources.add(entry)
@@ -1323,10 +1382,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 bindings, unreachable, calls, _, _ = _selector_scope(
                     tree, {}, retain_mutable=True, lookup_inputs=True)
             except (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error):
-                if projected_unknown:
+                if lexical_fallback:
                     # Interpolation may supply syntax rather than a value.
-                    # Retain legacy first-term capture from the authored text.
-                    collect_projected_first_terms(source, projected_unknown)
+                    for plugin, term in projected_first_terms(source, projected_unknown):
+                        names[plugin].add(term)
                 continue
             if parser is env and not projected_unknown:
                 output = [part for node in tree.body if isinstance(node, nodes.Output) for part in node.nodes]
@@ -1336,17 +1395,34 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 if evaluate_output:
                     condition = issubclass(evaluate_output, _LookupCondition)
                     if not condition or not _WHOLE_CONDITIONAL_TEMPLATE.match(source):
-                        for expression in output_projections(tree.body, bindings, unreachable, unknown):
-                            templates.append(("{{ " + expression + " }}", env, False, False, unknown))
+                        truncated = []
+                        outputs = output_projections(tree.body, bindings, unreachable, unknown,
+                                                     lambda segments: bounded_projections(segments, truncated))
+                        templates.extend(("{{ " + expression + " }}", env, False, first_term_only,
+                                          (unknown, True, None)) for expression in outputs)
+                        if truncated:
+                            authored = set()
+                            representatives = output_projections(
+                                tree.body, bindings, unreachable, unknown, representative_projections, authored)
+                            terms = frozenset(term for part in authored
+                                              for term in projected_first_terms("{{ " + part + " }}", unknown,
+                                                                               whole=True))
+                            # Extra combinations can join generated fragments.
+                            # Only retain first terms authored together within
+                            # one literal output segment in this extra scan.
+                            if terms:
+                                templates.extend(("{{ " + expression + " }}", env, False, True,
+                                                  (unknown, False, terms)) for expression in representatives)
                     # A whole expression may return an indirect list of
                     # conditions. A list embedded in text is just rendered text.
-                    accepts_list = evaluate_output is _LookupAssertion or (condition and _core_version() < (2, 19))
+                    accepts_list = issubclass(evaluate_output, _LookupAssertion) or (
+                        condition and _core_version() < (2, 19))
                     if accepts_list and len(tree.body) == 1 and len(output) == 1:
                         for part in values(output, bindings, unreachable):
                             if isinstance(part, (nodes.List, nodes.Tuple)):
                                 for item in values(part.items, bindings, unreachable, containers=True):
                                     if isinstance(item, nodes.Const) and isinstance(item.value, str):
-                                        templates.append((item.value, env, evaluate_output, False, False))
+                                        templates.append((item.value, env, evaluate_output, first_term_only, None))
                 elif (all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)
                       and any(isinstance(part, nodes.TemplateData) and _LOOKUP_CALL_TEXT.search(part.data)
                               for part in output)):
@@ -1354,7 +1430,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     # are unknown and cannot provide additional lookup terms.
                     projected = "".join(part.data if isinstance(part, nodes.TemplateData) else unknown
                                         for part in output)
-                    templates.append(("{{ " + projected + " }}", env, False, True, unknown))
+                    templates.append(("{{ " + projected + " }}", env, False, True, (unknown, False, None)))
             for call in calls:
                 target = call.node
                 if not isinstance(target, nodes.Name) or target.name not in ("lookup", "query", "q"):
@@ -1377,9 +1453,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     for expansion in values((call.dyn_kwargs,), bindings, unreachable):
                         if isinstance(expansion, nodes.Dict):
                             inputs.extend(pair.value for pair in expansion.items)
-                for arg in values(inputs, bindings, unreachable, containers=True):
-                    if isinstance(arg, nodes.Const) and _is_templated(arg.value):
-                        templates.append((arg.value, env, False, first_term_only or rebound, False))
+                if allowed_terms is None:
+                    for arg in values(inputs, bindings, unreachable, containers=True):
+                        if isinstance(arg, nodes.Const) and _is_templated(arg.value):
+                            templates.append((arg.value, env, False, first_term_only or rebound, None))
                 if (not call.args or not isinstance(call.args[0], nodes.Const)
                         or not isinstance(call.args[0].value, str)):
                     continue
@@ -1389,7 +1466,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     terms = call.args[1:2] if first_term_only or rebound else positional
                     names[plugin].update(arg.value for arg in values(terms, bindings, unreachable)
                                          if isinstance(arg, nodes.Const)
-                                         and isinstance(arg.value, str) and pattern.fullmatch(arg.value))
+                                         and isinstance(arg.value, str) and pattern.fullmatch(arg.value)
+                                         and (allowed_terms is None or (plugin, arg.value) in allowed_terms))
 
     seen = set()
     pending = [value]
