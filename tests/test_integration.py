@@ -2450,7 +2450,7 @@ def test_controller_callback_restores_only_diagnostics_on_actual_loop_items():
     assert strategy._restore_callback_diagnostics(task, data) == data
 
     results = {"results": [{"results": [{"warnings": 1}]}]}
-    diagnostics = {"0": {"warnings": [{"event": {"msg": "fixture warning"}}]}}
+    diagnostics = {"0": {"summaries": {"warnings": [{"event": {"msg": "fixture warning"}}]}}}
     restored = strategy._restore_callback_diagnostics(task, results, loop_diagnostics=diagnostics)
     assert restored["results"] == [{**data, "warnings": [
         messages.WarningSummary(event=messages.Event(msg="fixture warning")),
@@ -2468,21 +2468,51 @@ def test_controller_callback_restores_legacy_captured_error_event():
 
 
 def test_controller_callback_preserves_loop_and_index_bindings():
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
     messages = pytest.importorskip("ansible.module_utils._internal._messages")
     strategy = _load_strategy_module()
     task = SimpleNamespace(loop=[0])
-    item = {"exception": "original item", "ansible_loop_var": "exception",
-            "deprecations": 0, "ansible_index_var": "deprecations"}
-    diagnostics = {"0": {
+    diagnostics = {
         "exception": {"event": {"msg": "fixture error"}},
         "deprecations": [{"event": {"msg": "fixture deprecation"}}],
         "warnings": [{"event": {"msg": "fixture warning"}}],
-    }}
-    restored = strategy._restore_callback_diagnostics(task, {"results": [item]}, loop_diagnostics=diagnostics)
+    }
+    item = _loop_item_result(_ExecutorResult({}, callback_diagnostics=diagnostics),
+                             _LoopItem("exception", "original item", "deprecations", 0, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+    restored = strategy._restore_callback_diagnostics(
+        task, frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
 
     assert restored["results"] == [{**item, "warnings": [messages.WarningSummary(event=messages.Event(
         msg="fixture warning",
     ))]}]
+
+
+def test_controller_callback_uses_executor_loop_names(monkeypatch):
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    raw_result = {"ansible_loop_var": "warnings", "warnings": ["fixture warning"]}
+    warnings = [{"event": {"msg": "fixture warning", "help_text": "fixture help"}}]
+    result = _ExecutorResult(raw_result, callback_diagnostics={"warnings": warnings})
+    item = _loop_item_result(result, _LoopItem("item", "original item", None, None, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+
+    restored = strategy._restore_callback_diagnostics(
+        SimpleNamespace(loop=[0]), frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
+    assert restored["results"][0]["warnings"] == [messages.WarningSummary(
+        event=messages.Event(msg="fixture warning", help_text="fixture help"),
+    )]
+    assert restored["results"][0]["ansible_loop_var"] == "warnings"
 
 
 def test_controller_diagnostic_replay_tolerates_malformed_module_deprecation_metadata():

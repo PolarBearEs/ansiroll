@@ -1184,25 +1184,33 @@ class _LoopItem:
 
 
 class _LoopItemResult(dict):
-    def __init__(self, result, extended, *, callback_diagnostics=None):
+    def __init__(self, result, extended, *, callback_diagnostics=None, diagnostic_bindings=()):
         super().__init__(result)
         self.extended = extended if self.get("ansible_loop") is extended else None
         self.callback_diagnostics = callback_diagnostics
+        self.diagnostic_bindings = diagnostic_bindings
 
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     executor_fields = getattr(result, "executor_fields", ())
+    module_fields = getattr(result, "module_fields", {})
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
         projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        projected = {**result, **{key: value for key, value in bindings.items()
-                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
-        projected.update(getattr(result, "module_fields", {}))
-    return _LoopItemResult(projected, item.extended, callback_diagnostics=getattr(result, "callback_diagnostics", None))
+        bindings = {key: value for key, value in bindings.items()
+                    if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}
+        projected = {**result, **bindings, **module_fields}
+    diagnostics = getattr(result, "callback_diagnostics", None)
+    diagnostic_bindings = ()
+    if diagnostics:
+        diagnostic_bindings = tuple(key for key in ("exception", "warnings", "deprecations")
+                                    if key in bindings and key not in module_fields)
+    return _LoopItemResult(projected, item.extended, callback_diagnostics=diagnostics,
+                           diagnostic_bindings=diagnostic_bindings)
 
 
 def _public_loop_result(result):
@@ -5715,8 +5723,11 @@ class Runtime:
                     frame["callback_diagnostics"] = diagnostics
                 entries = result.get("results") if not is_item and node.get("loop") is not None else None
                 if isinstance(entries, list):
-                    loop_diagnostics = {str(i): entry.callback_diagnostics for i, entry in enumerate(entries)
-                                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics}
+                    loop_diagnostics = {
+                        str(i): {"summaries": entry.callback_diagnostics, "bindings": entry.diagnostic_bindings}
+                        for i, entry in enumerate(entries)
+                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics
+                    }
                     if loop_diagnostics:
                         frame["loop_diagnostics"] = loop_diagnostics
             if public_loop_item is not None and controller_transport:
@@ -7815,6 +7826,7 @@ class Runtime:
         action_exception = res.get("exception")
         module_exception = action_exception or res.get("msg")
         changed_when_failed = False
+        rejected_condition = False
         try:
             if cw is not None:
                 try:
@@ -7871,9 +7883,11 @@ class Runtime:
                         if not fw_result:
                             res.pop("exception", None)
         except UntrustedConditional as ex:
+            rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
-        if res.callback_diagnostics and (not res.get("failed") or res.get("exception") is not action_exception):
+        if res.callback_diagnostics and (
+                rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
             res.callback_diagnostics = {
                 name: value for name, value in res.callback_diagnostics.items() if name != "exception"
             }

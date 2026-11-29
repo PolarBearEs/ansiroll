@@ -2284,10 +2284,9 @@ def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnosti
         items = []
         for index, item in enumerate(result["results"]):
             item_diagnostics = loop_diagnostics.get(str(index))
-            if item_diagnostics and isinstance(item, dict):
-                names = (item.get("ansible_loop_var"), item.get("ansible_index_var"))
-                bindings = {name: item[name] for name in names if isinstance(name, str) and name in item}
-                item = _restore_callback_diagnostics(task, item, item_diagnostics)
+            if isinstance(item_diagnostics, dict) and isinstance(item, dict):
+                bindings = {name: item[name] for name in item_diagnostics.get("bindings", ()) if name in item}
+                item = _restore_callback_diagnostics(task, item, item_diagnostics.get("summaries"))
                 item.update(bindings)
             items.append(item)
         result["results"] = items
