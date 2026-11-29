@@ -1295,6 +1295,26 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
+def _omit_debug_args(args, legacy_token):
+    def omitted(value):
+        return isinstance(value, _Omit) or (
+            legacy_token is not None and not isinstance(legacy_token, _Omit)
+            and isinstance(value, str) and value == legacy_token)
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {key: clean(member) for key, member in value.items() if not omitted(member)}
+        if legacy_token is None and isinstance(value, (list, tuple)):
+            members = [clean(member) for member in value if not omitted(member)]
+            return tuple(members) if isinstance(value, tuple) else members
+        if isinstance(value, list):
+            # Legacy Core visits mappings directly inside lists.
+            return [clean(member) if isinstance(member, dict) else member for member in value]
+        return value
+
+    return clean(args)
+
+
 def _fail_on_undef(value, *, allow_missing=False):
     """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
@@ -7854,6 +7874,8 @@ class Runtime:
                 _fail_on_undef(params)
                 raise ValueError("assert args must resolve to a dictionary")
             args = {**params, **{key: value for key, value in args.items() if key != "_variable_params"}}
+        if name == "debug":
+            args = _omit_debug_args(args, self._legacy_omit_token if _legacy_templating() else None)
         authored = task.get("args") or {}
         self._executed_task_args = {**args, "that": authored["that"]} if name == "assert" and "that" in authored else args
         if name == "debug":

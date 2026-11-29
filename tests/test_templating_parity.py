@@ -5161,6 +5161,44 @@ runpy.run_path(sys.argv[1], run_name='__main__')
     assert _summary(proc.stdout) == _ansible(playbook, tmp_path)
 
 
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [
+    pytest.param(False, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core always uses native Jinja")),
+    True,
+], ids=["legacy-text", "native"])
+def test_debug_omits_rendered_arguments(tmp_path, monkeypatch, use_strategy, native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "{{ omit }}"}
+      register: bare
+    - debug: {msg: "{{ missing | default(omit) }}"}
+    - debug: {msg: fallback, var: "{{ omit }}"}
+    - debug:
+        msg:
+          drop: "{{ omit }}"
+          keep: [first, "{{ omit }}", {drop: "{{ omit }}", keep: last}]
+      register: nested
+    - debug:
+        msg: >-
+          {{ bare.msg }} / {{ nested.msg.keys() | list | join(',') }} /
+          {{ nested.msg.keep | length }} / {{ nested.msg.keep[-1].keys() | list | join(',') }}
+    - debug: {msg: "__omit_place_holder__ansiroll"}
+""", use_strategy=use_strategy)
+
+    item_count = 2 if MODERN_TEMPLATING else 3
+    assert messages == [
+        "Hello world!", "Hello world!", "fallback",
+        f"Hello world! / keep / {item_count} / keep", "__omit_place_holder__ansiroll",
+    ]
+    assert recap == ("6", "0", "0", "0", "0", "0", "0")
+
+
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
     from ansible.release import __version__
     from packaging.version import Version
