@@ -141,6 +141,14 @@ def test_legacy_native_nullable_become_renders_inventory_as_a_native_value(monke
     assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (True, True)
 
 
+@pytest.mark.parametrize("mode,expected", [(0.0, False), (1.0, True)])
+def test_legacy_nullable_become_preserves_bare_inventory_variable_type(monkeypatch, mode, expected):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    config = {"DEFAULT_JINJA2_NATIVE": False}
+    rt = Runtime({}, "", {"__ansiroll_controller_config": config, "ansible_become": "{{ mode }}\n", "mode": mode})
+    assert rt._execution_flag({"become_override": None}, "become_override", rt.ctx(), False) == (expected, True)
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 

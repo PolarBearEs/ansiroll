@@ -7491,8 +7491,11 @@ class Runtime:
             if not (self.delegate_fn and task.get("delegate_to")):
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
-                    inventory_ctx = self._check_mode_template_context(ctx, become=not omitted)
-                    value = _fail_on_undef(self.template(inventory_become, inventory_ctx))
+                    if omitted:
+                        inventory_ctx = self._check_mode_template_context(ctx)
+                        value = _fail_on_undef(self.template(inventory_become, inventory_ctx))
+                    else:
+                        value = self._execution_flag_value(inventory_become, ctx, keyword=key)
                     return _boolean(value, strict=True), True
             # Delegated null and omitted flags both defer to target inventory.
             return value is not None and _boolean(value, strict=True), True
