@@ -5208,7 +5208,8 @@ class Runtime:
                  check_mode=False, diff_mode=False, on_result=None, become_password=None, profile=False,
                  extra_vars=None, skip_run_once=False, pretty=False,
                  module_bundle=None, resource_reader=None,
-                 host_var_overrides=None, native_only=False, inventory_defaults=None, inventory_host=None):
+                 host_var_overrides=None, native_only=False, inventory_defaults=None, inventory_host=None,
+                 inventory_alias_play=None, standalone_delegated_facts=None, delegated_ansible_facts_overrides=None):
         self.modules = modules
         # Standalone defaults are available to tasks without entering the host
         # state that deferred vars-file selectors read and later plays inherit.
@@ -5245,12 +5246,13 @@ class Runtime:
         # the flattened host snapshot. Those values (set_fact/register) outrank
         # play vars, a distinction that is otherwise lost after serialization.
         self._set_fact_overrides = dict(host_var_overrides or {})
-        self._delegated_ansible_facts_overrides = set()
+        self._delegated_ansible_facts_overrides = (set() if delegated_ansible_facts_overrides is None
+                                                  else delegated_ansible_facts_overrides)
         # include_vars results: above task vars, below set_fact/register.
         self._include_vars_layer = {}
         self._module_fact_layer = {}
         self._standalone_host_state = None
-        self._standalone_delegated_facts = None
+        self._standalone_delegated_facts = standalone_delegated_facts
         self._facts_gathered = False
         self.native_only = bool(native_only)
         self._task_provenance = {}
@@ -5295,6 +5297,17 @@ class Runtime:
         self.stats = {"ok": 0, "changed": 0, "failures": 0, "skipped": 0,
                       "unreachable": 0, "rescued": 0, "ignored": 0}
         self.host = inventory_host or self._initial_host_vars.get("inventory_hostname") or _hostname()
+        self._inventory_alias_play = inventory_alias_play
+        if inventory_alias_play is not None:
+            self._register_play_plugins(inventory_alias_play)
+            self.host = _standalone_inventory_alias(self.templater, self.vars["inventory_hostname"], self.host,
+                                                    self._task_host_vars(), self.extra_vars, inventory_alias_play)
+            self.vars["inventory_hostname"] = _mark_unsafe(self.host)
+            short = _mark_unsafe(_inventory_hostname_short(self.host))
+            self._inventory_defaults = {**self._inventory_defaults, "inventory_hostname_short": short}
+            self.vars.setdefault("inventory_hostname_short", short)
+            self._initial_host_vars = self._task_host_vars()
+            self._vars_file_host_vars = self._initial_host_vars
         self.failed = False
         self.unreachable = False
         if self.become_password is None:
@@ -5307,7 +5320,7 @@ class Runtime:
                     for _ in range(5):  # vars may point at other vars
                         if not (isinstance(bp, str) and "{{" in bp):
                             break
-                        bp = self.template(bp, self.ctx(self.extra_vars))
+                        bp = self.template(bp, self.ctx(self.extra_vars, standalone_startup=True))
                     self.become_password = str(bp)
                 except Exception:
                     pass
@@ -5320,7 +5333,7 @@ class Runtime:
             values["inventory_hostname"] = self._inventory_defaults["inventory_hostname"]
         return values
 
-    def ctx(self, *overlays, base=None):
+    def ctx(self, *overlays, base=None, standalone_startup=False):
         d = self._task_host_vars() if base is None else dict(base)
         for o in overlays:
             if o:
@@ -5329,6 +5342,8 @@ class Runtime:
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
             d["hostvars"] = {self.host: dict(d)}
+        if standalone_startup and self._standalone_delegated_facts:
+            d["hostvars"] = self._standalone_delegated_hostvars(d, dynamic=False)
         if "vars" not in d:
             d["vars"] = _vars_snapshot(d)
         return d
@@ -5769,17 +5784,18 @@ class Runtime:
         sys.stdout.flush()
 
     # ---- execution -------------------------------------------------------
+    def _register_play_plugins(self, play):
+        if play.get("jinja_plugins"):
+            plugins = [dict(plugin, source=self._asset_text(plugin.get("source"))) for plugin in play["jinja_plugins"]]
+            self.templater.register_plugins(plugins)
+
     def run_play(self, play, defer_handlers=False, initial_notified=None):
         invocation_check_mode = self.check_mode
         self._playbook_dir = play.get("playbook_dir")
         self._pin_magic_vars(self.vars)
-        if play.get("jinja_plugins"):
-            plugins = []
-            for plugin in play["jinja_plugins"]:
-                plugin = dict(plugin)
-                plugin["source"] = self._asset_text(plugin.get("source"))
-                plugins.append(plugin)
-            self.templater.register_plugins(plugins)
+        if play is not self._inventory_alias_play:
+            self._register_play_plugins(play)
+        self._inventory_alias_play = None
         self.handlers = []
         self._handler_blocks = []
         self._handler_names.clear()
@@ -5804,7 +5820,8 @@ class Runtime:
                 play_scope = ()
                 if self._standalone_host_state is not None:
                     play_scope = (play.get("vars"), self._include_vars_layer, self._set_fact_overrides)
-                play_check_mode = self.template(play_check_mode, self.ctx(*play_scope, self.extra_vars))
+                check_ctx = self.ctx(*play_scope, self.extra_vars, standalone_startup=True)
+                play_check_mode = self.template(play_check_mode, check_ctx)
             self.check_mode = _boolean(play_check_mode)
         self._play_var_names.clear()
         self.vars.update(self._visible_module_facts(self._module_fact_layer))
@@ -5934,7 +5951,8 @@ class Runtime:
         # overwrite values injected via -e.
         self.vars.update(self.extra_vars)
         self._pin_magic_vars(self.vars)
-        self._apply_standalone_delegated_facts()
+        if self._standalone_delegated_facts:
+            self.vars["hostvars"] = self._standalone_delegated_hostvars(self.ctx(), dynamic=True)
         try:
             # Play.compile() provides the implicit flush points and wraps them
             # in always sections when force_handlers is supported there.
@@ -8710,22 +8728,24 @@ class Runtime:
             hostvars[fact_host] = target
         return hostvars
 
-    def _apply_standalone_delegated_facts(self):
-        if not self._standalone_delegated_facts:
-            return
-        ctx = self.ctx()
-        hostvars = dict(ctx["hostvars"] or {})
+    def _standalone_delegated_hostvars(self, ctx, *, dynamic):
+        source = ctx["hostvars"]
+        if isinstance(source, str):
+            source = self.templater.render_string(source, ctx)
+        # Read the raw bindings, then let the lazy view template untouched
+        # inventory members in whichever play or task reads them.
+        hostvars = dict(dict.items(source)) if isinstance(source, dict) else {}
         for fact_host, writes in self._standalone_delegated_facts.items():
             previous = hostvars.get(fact_host)
-            resolved = self.template(previous, ctx) if isinstance(previous, str) else previous
-            target = dict(resolved) if isinstance(resolved, dict) else {}
+            resolved = self.templater.render_string(previous, ctx) if isinstance(previous, str) else previous
+            target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
             cached = target.get("ansible_facts")
             target.update(writes)
             if (fact_host not in self._delegated_ansible_facts_overrides and isinstance(cached, dict)
                     and isinstance(writes.get("ansible_facts"), dict)):
-                target["ansible_facts"] = {**cached, **writes["ansible_facts"]}
+                target["ansible_facts"] = {**dict(dict.items(cached)), **writes["ansible_facts"]}
             self._store_delegated_host(hostvars, fact_host, previous, target)
-        self.vars["hostvars"] = hostvars
+        return _LazyTplDict(hostvars, self, ctx, dynamic=dynamic)
 
     def _absorb_facts(self, task, res, fact_host=None, *, rescue_overrides=None, no_log=False):
         refreshed_vars = res.pop("_ansiroll_vars", None)
@@ -8749,11 +8769,13 @@ class Runtime:
                 if "ansible_facts" in exposed:
                     self._delegated_ansible_facts_overrides.add(fact_host)
                 cacheable = res.get("_ansible_facts_cacheable")
-                self.vars["hostvars"] = self._with_delegated_facts(hostvars, fact_host, facts, exposed, cacheable)
-                if self._standalone_delegated_facts is not None:
+                if self._standalone_delegated_facts is None:
+                    self.vars["hostvars"] = self._with_delegated_facts(hostvars, fact_host, facts, exposed, cacheable)
+                else:
                     self._standalone_delegated_facts = self._with_delegated_facts(
                         self._standalone_delegated_facts, fact_host, facts, exposed, cacheable,
                         include_aliases=False)
+                    self.vars["hostvars"] = self._standalone_delegated_hostvars(self.ctx(), dynamic=True)
                 return
             if short_action == "set_fact":
                 self.vars.update(facts)
@@ -9667,7 +9689,7 @@ def _state_json_default(value):
     return None if _is_undef(value) else str(value)
 
 
-def _standalone_inventory_alias(alias, host, scope, extra_vars, play):
+def _standalone_inventory_alias(templater, alias, host, scope, extra_vars, play):
     ctx = {**scope, **(extra_vars or {}),
            "__ansiroll_controller_env": play.get("inventory_controller_env", {}),
            "__ansiroll_controller_config": {
@@ -9678,7 +9700,7 @@ def _standalone_inventory_alias(alias, host, scope, extra_vars, play):
     ctx.setdefault("omit", _OMIT)
     ctx.setdefault("hostvars", {host: dict(ctx)})
     ctx.setdefault("vars", _vars_snapshot(ctx))
-    rendered = _Templater().render_string(alias, ctx)
+    rendered = templater.render_string(alias, ctx)
     return rendered if isinstance(rendered, str) and rendered else host
 
 
@@ -9734,14 +9756,6 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
         if failed:
             # A host that failed is removed from the rest of the playbook.
             break
-        if pending_alias is not None:
-            host = _standalone_inventory_alias(pending_alias, host, vars_file_host_vars, extra_vars, play)
-            pending_alias = None
-            host_state["inventory_hostname"] = _mark_unsafe(host)
-            short = _mark_unsafe(_inventory_hostname_short(host))
-            inventory_defaults["inventory_hostname_short"] = short
-            host_state.setdefault("inventory_hostname_short", short)
-            vars_file_host_vars = {**inventory_defaults, **host_state}
         if pretty:
             banner = "PLAY [%s] " % (play.get("name") or play.get("hosts") or "")
             sys.stdout.write("\n" + banner + "*" * max(3, 79 - len(banner)) + "\n")
@@ -9756,13 +9770,20 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
                      pretty=pretty, profile=profile, module_bundle=module_bundle,
                      resource_reader=resource_reader,
                      host_var_overrides=host_var_overrides,
-                     native_only=native_only, inventory_defaults=inventory_defaults, inventory_host=host)
+                     native_only=native_only, inventory_defaults=inventory_defaults, inventory_host=host,
+                     inventory_alias_play=play if pending_alias is not None else None,
+                     standalone_delegated_facts=delegated_fact_writes,
+                     delegated_ansible_facts_overrides=delegated_ansible_facts_overrides)
+        if pending_alias is not None:
+            pending_alias = None
+            host = rt.host
+            inventory_defaults = rt._inventory_defaults
+            host_state.update({key: rt.vars[key] for key in ("inventory_hostname", "inventory_hostname_short")})
+            vars_file_host_vars = {**inventory_defaults, **host_state}
         rt._include_vars_layer = dict(include_vars_layer)
         rt._module_fact_layer = dict(module_fact_layer)
         rt._standalone_host_state = host_state
-        rt._standalone_delegated_facts = delegated_fact_writes
         rt._vars_file_host_vars = vars_file_host_vars
-        rt._delegated_ansible_facts_overrides = delegated_ansible_facts_overrides
         engine_profile["runtime_init"] += time.monotonic() - init_started
         try:
             play_started = time.monotonic()

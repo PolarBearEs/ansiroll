@@ -165,6 +165,33 @@ def test_standalone_renders_baked_hostname_alias(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_standalone_baked_hostname_alias_can_use_bundled_filter(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("inventory_hostname: \"{{ 'selected' | fixture_hostname }}\"\n")
+    plugins = tmp_path / "filter_plugins"
+    plugins.mkdir()
+    (plugins / "fixture.py").write_text("""
+class FilterModule:
+    def filters(self):
+        return {'fixture_hostname': lambda value: value + '.example'}
+""")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - assert: {that: "inventory_hostname == 'selected.example'"}
+    - assert: {that: "('task' | fixture_hostname) == 'task.example'"}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="launcher.example"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("short_override", [None, "preferred"])
 def test_standalone_keeps_inventory_alias_consistent_in_vars_files(tmp_path, monkeypatch, short_override):
     from ansiroll import compile_playbook
@@ -280,6 +307,53 @@ stored_inventory:
     compiled = tmp_path / "compiled.py"
     compiled.write_text(compile_playbook(str(playbook))[0])
     result = subprocess.run([sys.executable, str(compiled)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_delegated_facts_are_visible_at_next_play_start(monkeypatch):
+    from ansiroll.runtime import Runtime, main
+
+    seen = []
+
+    def run_nodes(runtime, tasks, overlay, become):
+        seen.append((runtime.check_mode, runtime.become_password))
+        if len(seen) == 1:
+            runtime._absorb_facts({"action": "set_fact"},
+                                  {"ansible_facts": {"dry": True, "token": "test-value"}}, fact_host="localhost")
+
+    monkeypatch.setattr(Runtime, "run_nodes", run_nodes)
+    plays = [{}, {"check_mode": "{{ hostvars.localhost.dry }}", "vars": {"hostvars": {"localhost": {"other": 1}}}}]
+    assert main(plays, {}, "", host_vars={"inventory_hostname": "worker",
+                                        "ansible_become_pass": "{{ hostvars.localhost.token }}"}, pretty=True) == 0
+    assert seen == [(False, None), (True, "test-value")]
+
+
+def test_standalone_delegated_facts_keep_other_hostvars_members_lazy(tmp_path):
+    from ansiroll import compile_playbook
+
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: persisted}
+      delegate_to: localhost
+      delegate_facts: true
+- hosts: all
+  gather_facts: false
+  vars:
+    changing: first
+    hostvars:
+      localhost:
+        alias: '{{ changing }}'
+  tasks:
+    - assert: {that: "hostvars.localhost.saved == 'persisted' and hostvars.localhost.alias == 'first'"}
+    - set_fact: {changing: second}
+    - assert: {that: "hostvars.localhost.saved == 'persisted' and hostvars.localhost.alias == 'second'"}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
