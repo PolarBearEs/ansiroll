@@ -5196,6 +5196,71 @@ def test_plugin_argument_does_not_replace_a_nested_lazy_entry_view():
     assert _restore_plugin_result(builtin, converted, {})[0] is entries
 
 
+@pytest.mark.parametrize("method", ["pop", "popitem", "setdefault"])
+def test_play_mapping_mutations_keep_written_text_literal(method):
+    from ansiroll.runtime import _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"value": "{{ 17 }}"}, runtime, {})
+    assert mapping.setdefault("value") == 17
+    literal = "{{ 42 }}"
+    mapping.update(value=literal)
+    result = getattr(mapping, method)(*(() if method == "popitem" else ("value",)))
+    assert result == (("value", literal) if method == "popitem" else literal)
+
+
+def test_plugin_cache_keeps_a_builtin_list_when_it_receives_a_view():
+    import pickle
+
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    caller = []
+    cached = []
+
+    def append(target, member):
+        target.append(member)
+        cached.append(target)
+
+    _wrap_custom_plugin(append, runtime.templater)(caller, view)
+    assert caller[0] is view
+    assert pickle.loads(pickle.dumps(cached[0])) == [{"ready": "fixture"}]
+
+
+def test_plugin_normalizes_a_cyclic_mapping_entry_view_once():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    member = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    entries = _LazyTplDict({"value": member}, runtime, {}).values()
+    entries.append(entries)
+    normalized = _custom_plugin_arg(entries, {})
+    assert type(normalized[0]) is dict
+    assert normalized[1] is normalized
+
+
+def test_generator_refreshes_caller_changes_before_resuming():
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+
+    def rows(member):
+        row = [member]
+        yield row
+        assert row[1:] == ["caller"]
+        row.append("plugin")
+        yield row
+
+    generator = _wrap_custom_plugin(rows, runtime.templater)(view)
+    result = next(generator)
+    result.append("caller")
+    assert next(generator) is result
+    assert result == [view, "caller", "plugin"]
+    generator.close()
+
+
 def test_lookup_member_keeps_original_mapping_and_list_bindings():
     from ansiroll.runtime import _LazyTplDict, _LazyTplList, _mark_lookup_member
 

@@ -2243,6 +2243,7 @@ class _LazyTplDict(dict):
         self._origin = ctx if origin is None else origin
         self._dynamic = dynamic
         self._task_vars = task_vars
+        self._written_keys = set()
 
     def _render_ctx(self):
         if not self._dynamic:
@@ -2269,20 +2270,48 @@ class _LazyTplDict(dict):
 
     def pop(self, key, *default):
         if key in self:
-            return self._mutation_value(key, dict.pop(self, key, *default))
+            value = self._mutation_value(key, dict.pop(self, key, *default))
+            self._written_keys.discard(key)
+            return value
         return dict.pop(self, key, *default)
 
     def popitem(self):
         key, value = dict.popitem(self)
-        return self._rt.templater._observe_untrusted(key), self._mutation_value(key, value)
+        resolved = self._mutation_value(key, value)
+        self._written_keys.discard(key)
+        return self._rt.templater._observe_untrusted(key), resolved
+
+    def __delitem__(self, key):
+        dict.__delitem__(self, key)
+        self._written_keys.discard(key)
+
+    def clear(self):
+        dict.clear(self)
+        self._written_keys.clear()
+
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, key, value)
+        self._written_keys.add(key)
+
+    def update(self, *args, **kwargs):
+        writes = dict(*args, **kwargs)
+        dict.update(self, writes)
+        self._written_keys.update(writes)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
 
     def setdefault(self, key, default=None):
         if key in self:
             return self._mutation_value(key, dict.__getitem__(self, key))
-        return dict.setdefault(self, key, default)
+        self[key] = default
+        return default
 
     def _mutation_value(self, key, value):
-        return self._read_member(value)
+        if key not in self._written_keys:
+            return self._read_member(value)
+        return _observe_container_value(value, self._rt, self._render_ctx)
 
     def keys(self):
         if self._rt.templater._untrusted_task_interpolation is None:
@@ -2833,6 +2862,7 @@ class _HostVarView(_LazyTplDict):
                {key: _SnapshotBinding(value) for key, value in dict.items(self)})
         view = dict.__new__(type(self))
         view.__dict__.update(self.__dict__)
+        view._written_keys = self._written_keys.copy()
         view._raw = raw
         if view._resolved_values is None:
             view._resolved_values = {}
@@ -3719,12 +3749,13 @@ def _restore_plugin_arguments(converted, restored, previous=None):
                         _restore_plugin_argument(builtin, sources, restored)
 
 
-def _plugin_container_copies(result, needs_conversion, previous=None):
+def _plugin_container_copies(result, needs_conversion, previous=None, *, isolate=False):
     # Find the containers that reach a value to convert, including cycles.
     parents = {}
     visited = set()
     pending = [result]
     affected = []
+    mutable = set()
     while pending:
         value = pending.pop()
         identity = id(value)
@@ -3733,12 +3764,16 @@ def _plugin_container_copies(result, needs_conversion, previous=None):
         visited.add(identity)
         if needs_conversion(value):
             affected.append(identity)
+        if isolate and type(value) in (dict, list):
+            mutable.add(identity)
         if type(value) not in (dict, list, tuple):
             continue
         for item in value.values() if type(value) is dict else value:
             if type(item) in (dict, list, tuple) or needs_conversion(item):
                 parents.setdefault(id(item), set()).add(identity)
                 pending.append(item)
+    if isolate and affected:
+        return mutable
     copies = set() if previous is None else {identity for identity in affected if identity in previous}
     while affected:
         for parent in parents.get(affected.pop(), ()):
@@ -3769,20 +3804,22 @@ def _restore_plugin_result(result, converted, restored, previous=None):
 def _refresh_plugin_arguments(converted, restored=None):
     # Reuse the containers held by suspended Python code, but read their new
     # contents and bindings from the snapshots after Jinja has run.
-    if converted:
-        if any(len(entry) == 3 and entry[2] is not None for entry in converted.values()):
-            previous = dict(converted)
-            if restored:
-                previous.update((id(value), (value, builtin)) for builtin, value in restored.values()
-                                if builtin is not value and type(value) in (dict, list))
-            converted.clear()
-            # Reading a lazy member can enter Jinja before its containing
-            # argument is fully normalized. Keep its unfinished copy intact.
-            converted.update((key, entry) for key, entry in previous.items()
-                             if len(entry) == 3 and entry[2] is None)
-            for entry in previous.values():
-                _custom_plugin_arg(entry[0], converted, previous)
-
+    temporary = set()
+    if converted and (restored or any(len(entry) == 3 and entry[2] is not None for entry in converted.values())):
+        previous = dict(converted)
+        if restored:
+            for builtin, value in restored.values():
+                if builtin is not value and type(value) in (dict, list) and id(value) not in previous:
+                    previous[id(value)] = value, builtin
+                    temporary.add(id(value))
+        converted.clear()
+        # Reading a lazy member can enter Jinja before its containing
+        # argument is fully normalized. Keep its unfinished copy intact.
+        converted.update((key, entry) for key, entry in previous.items()
+                         if len(entry) == 3 and entry[2] is None)
+        for entry in previous.values():
+            _custom_plugin_arg(entry[0], converted, previous)
+    return temporary
 
 def _needs_plugin_container(value):
     return (isinstance(value, (_RawSnapshotMapping, _RawSnapshotList, _LazyMappingEntries))
@@ -3792,13 +3829,14 @@ def _needs_plugin_container(value):
 def _custom_plugin_arg(value, converted, previous=None, copies=None):
     if id(value) in converted:
         return converted[id(value)][1]
+    prior = previous.get(id(value)) if previous is not None else None
     if isinstance(value, _LazyMappingEntries):
         entries = value._materialize()
-        converted[id(value)] = value, entries
-        normalized = _custom_plugin_arg(entries, converted, previous)
+        normalized = prior[1] if prior is not None else []
         converted[id(value)] = value, normalized
+        converted[id(entries)] = entries, normalized
+        normalized[:] = [_custom_plugin_arg(member, converted, previous, copies) for member in entries]
         return normalized
-    prior = previous.get(id(value)) if previous is not None else None
     if _needs_plugin_container(value):
         entry = prior[2] if prior is not None else _PluginInventoryArgument(value)
         converted[id(value)] = value, entry.value, entry
@@ -3839,8 +3877,9 @@ def _wrap_custom_plugin(fn, templater):
     def wrapped(*args, **kwargs):
         converted = {}
         with templater._plugin_arg_scope(converted) as restored:
-            args = tuple(_custom_plugin_arg(value, converted) for value in args)
-            kwargs = {key: _custom_plugin_arg(value, converted) for key, value in kwargs.items()}
+            copies = _plugin_container_copies((args, kwargs), _needs_plugin_container, isolate=True)
+            args = tuple(_custom_plugin_arg(value, converted, copies=copies) for value in args)
+            kwargs = {key: _custom_plugin_arg(value, converted, copies=copies) for key, value in kwargs.items()}
             result = fn(*args, **kwargs)
         if isinstance(result, Generator):
             return _resume_scoped_generator(result, templater, converted)
@@ -4248,13 +4287,16 @@ class _Templater:
         suspended = {}
         _restore_plugin_arguments(previous, suspended)
         self._custom_plugin_args = converted
+        temporary = set()
         try:
-            _refresh_plugin_arguments(converted)
+            temporary = _refresh_plugin_arguments(converted, previous_results)
             yield restored
         finally:
             try:
                 _restore_plugin_arguments(converted, restored, previous_results)
             finally:
+                for key in temporary:
+                    converted.pop(key, None)
                 self._custom_plugin_args = previous
                 _refresh_plugin_arguments(previous, suspended)
 
