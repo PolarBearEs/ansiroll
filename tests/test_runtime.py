@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from ansiroll.runtime import (
-    _OMIT, ConditionalError, Runtime, UntrustedConditional, _parse_output,
+    ConditionalError, Runtime, UntrustedConditional, _core_at_least, _default_omit, _parse_output,
 )
 
 
@@ -1513,10 +1513,10 @@ def test_lazy_hostvars_entries_support_list_operations(expression, expected):
 
 
 @pytest.mark.parametrize(("plugin", "expected"), [
-    ("items", ["h", 17, "17/tail", _OMIT]),
-    ("flattened", ["h", 17, "17/tail", _OMIT]),
-    ("indexed_items", [[0, "h"], [1, 17], [2, "17/tail"], [3, _OMIT]]),
-    ("nested", [["h"], [17], ["17/tail"], [_OMIT]]),
+    ("items", ["h", 17, "17/tail", _default_omit()]),
+    ("flattened", ["h", 17, "17/tail", _default_omit()]),
+    ("indexed_items", [[0, "h"], [1, 17], [2, "17/tail"], [3, _default_omit()]]),
+    ("nested", [["h"], [17], ["17/tail"], [_default_omit()]]),
 ])
 def test_loop_lookups_consume_lazy_hostvars_values(plugin, expected):
     runtime = Runtime({}, "", {"inventory_hostname": "h"})
@@ -1525,6 +1525,8 @@ def test_loop_lookups_consume_lazy_hostvars_values(plugin, expected):
         "alias": "{{ lookup('source') }}", "mixed": "{{ lookup('source') }}/tail",
     })
     expression = "{{ query('" + plugin + "', hostvars[inventory_hostname].values()) }}"
+    if _core_at_least(2, 19):
+        expected = expected[:-1]
     assert runtime.template(expression, runtime._task_ctx(task, {})) == expected
 
 
@@ -2325,6 +2327,30 @@ def test_delegation_resolves_selected_action_variables():
     sent = _delegate_vars(values, rt.templater, {"ansible_rsync_path"})
     assert sent["ansible_rsync_path"] == "/usr/bin/rsync"
     assert sent["unused"] == "{{ rsync_binary }}"
+
+
+@pytest.mark.parametrize("version", ["2.18.20", "2.21.1"])
+def test_delegated_registered_result_keeps_legacy_omit_key_identity_in_modern_templates(monkeypatch, version):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", version)
+    token = str(runtime_mod._OMIT)
+    saved = runtime_mod._RegisteredResult({"results": [
+        {"item": {runtime_mod._OMIT: "kept"}},
+        {"item": {token: "literal"}},
+    ]}, current=False)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"saved": saved}, resolve_keys={"omit"}, deferred={},
+                                      template_metadata=metadata)
+    value = sent["saved"]
+    if version.startswith("2.21"):
+        value = runtime_mod._restore_delegated_mapping_keys(value, metadata["saved"]["mapping_keys"])
+        assert value["results"][0]["item"] == {runtime_mod._KEYWORD_OMIT: "kept"}
+    else:
+        assert metadata == {}
+        assert value["results"][0]["item"] == {token: "kept"}
+    assert list(value["results"][1]["item"]) == [token]
+    assert type(next(iter(value["results"][1]["item"]))) is str
 
 
 @pytest.mark.parametrize("task_vars", [False, True], ids=["play", "task"])
