@@ -7458,9 +7458,11 @@ class Runtime:
             return True, {"failed": True, "changed": False, "msg": str(ex)}
 
     def _render_file_source_defaults(self, task, ctx, provided):
-        keys = set(task["_file_source_default_keys"]) - provided
-        if not keys:
-            return {}
+        keys = task["_file_source_default_keys"]
+        if keys is not None:
+            keys = set(keys) - provided
+            if not keys:
+                return {}
         selected = {}
         for entry in task["_file_source_defaults"]:
             templated = isinstance(entry, str)
@@ -7468,7 +7470,7 @@ class Runtime:
             if not isinstance(layer, dict) or set(layer) == {"__ansiroll_unsafe__"}:
                 _fail_on_undef(layer)
                 raise ValueError("file source module_defaults must resolve to a dictionary")
-            for key in keys & layer.keys():
+            for key in (layer.keys() - provided if keys is None else layer.keys() & keys):
                 selected[key] = layer, templated
         return _strip_omit({key: layer[key] if templated else self.template(layer[key], ctx)
                             for key, (layer, templated) in selected.items()})
@@ -8400,6 +8402,13 @@ class Runtime:
                         "msg": "newline_sequence needs to be one of: \n, \r or \r\n"}
         dest = args.get("dest")
         if name == "copy":
+            legacy_copy = task.get("action") == "ansible.legacy.copy"
+            legacy_fallback = task.get("_legacy_copy_native_fallback")
+            if legacy_copy and task.get("async_val"):
+                return {"failed": True, "changed": False,
+                        "msg": "This action (ansible.legacy.copy) does not support async."}
+            if legacy_fallback == "defaults":
+                return {"failed": True, "changed": False, "msg": task["fallback_reason"]}
             content = args.get("content")
             failure = None
             if not src and content is None:
@@ -8415,11 +8424,19 @@ class Runtime:
             if content is None and _ansible_boolean(args.get("remote_src", False)):
                 action = task.get("action")
                 if action not in self.modules:
+                    if legacy_copy:
+                        return {"failed": True, "changed": False,
+                                "msg": "ansible.legacy.copy requires its embedded remote copy module"}
                     action = _COPY_MODULE
                 builtin = self.modules.get(_COPY_MODULE, {}).get("module_fqn")
-                if action == _COPY_MODULE or (builtin and self.modules[action].get("module_fqn") == builtin):
+                if not legacy_copy and (action == _COPY_MODULE
+                                        or (builtin and self.modules[action].get("module_fqn") == builtin)):
                     args.pop("decrypt", None)
                 return self.run_module(action, _fail_on_undef(args), become=become)
+            if legacy_fallback:
+                return {"failed": True, "changed": False, "msg": task["fallback_reason"]}
+            if legacy_copy and src is not None and not isinstance(src, str):
+                return {"failed": True, "changed": False, "msg": "src must be a string for ansible.legacy.copy"}
         else:
             content = None
 

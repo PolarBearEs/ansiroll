@@ -350,6 +350,8 @@ class StrategyModule(StrategyBase):
             linear_reason = "templated file source arguments require core linear"
         elif any(item["kind"] == "custom-file-source-action" for item in controller_reasons):
             linear_reason = "custom file source action requires core linear"
+        elif any(item["kind"] == "legacy-copy" for item in controller_reasons):
+            linear_reason = "legacy copy requires core linear"
         elif any(item["kind"] == "apply-include" for item in controller_reasons):
             linear_reason = "include_tasks with runtime apply variables requires core linear"
         elif not self._delegate_on_target and any(
@@ -2273,6 +2275,8 @@ def _controller_fallbacks(play_node):
                     kind = "file-source-arguments"
                 elif node.get("_custom_file_source_action"):
                     kind = "custom-file-source-action"
+                elif node.get("_legacy_copy_native_fallback"):
+                    kind = "legacy-copy"
                 elif node.get("vars_file_include_fallback"):
                     kind = "vars-file-include"
                 elif node.get("_deferred_apply_include"):

@@ -2708,13 +2708,13 @@ module.exit_json(changed=False, msg="local module selected")
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_strategy_legacy_file_actions_preserve_local_plugins(tmp_path):
+@pytest.mark.parametrize("action", ["copy", "unarchive"])
+def test_strategy_legacy_file_actions_preserve_local_plugins(tmp_path, action):
     from tests import ansible_playbook_command
 
     plugins = tmp_path / "action_plugins"
     plugins.mkdir()
-    for action in ("copy", "unarchive"):
-        (plugins / (action + ".py")).write_text("""from ansible.plugins.action import ActionBase
+    (plugins / (action + ".py")).write_text("""from ansible.plugins.action import ActionBase
 
 class ActionModule(ActionBase):
     def run(self, tmp=None, task_vars=None):
@@ -2724,15 +2724,11 @@ class ActionModule(ActionBase):
     playbook.write_text("""- hosts: localhost
   gather_facts: false
   tasks:
-    - ansible.legacy.copy: {src: absent-copy}
-      register: copied
-    - ansible.legacy.unarchive: {src: absent-unarchive}
-      register: unpacked
+    - ansible.legacy.ACTION: {src: absent-ACTION}
+      register: selected
     - assert:
-        that:
-          - copied.msg == 'local copy handled absent-copy'
-          - unpacked.msg == 'local unarchive handled absent-unarchive'
-""")
+        that: selected.msg == 'local ACTION handled absent-ACTION'
+""".replace("ACTION", action))
     cmd = ansible_playbook_command() + ["-i", "localhost,", "-c", "local", str(playbook)]
     for strategy in ("linear", "ansiroll.core.ansiroll"):
         result = subprocess.run(cmd, cwd=tmp_path,
@@ -2740,6 +2736,128 @@ class ActionModule(ActionBase):
                                      "ANSIBLE_STRATEGY": strategy},
                                 capture_output=True, text=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("templated", [False, True])
+def test_legacy_copy_preserves_inherited_write_options(tmp_path, monkeypatch, templated):
+    from ansiroll.loader import _core_version, parse_playbook
+    from ansiroll.runtime import Runtime
+
+    default_action = "copy" if _core_version() < (2, 12) else "ansible.builtin.copy"
+    defaults = '"{{ copy_defaults }}"' if templated else "{force: false, validate: 'fixture-validator %s'}"
+    _write(tmp_path, {"source.txt": "fixture", "play.yml": """- hosts: localhost
+  gather_facts: false
+  vars: {copy_defaults: {force: false, validate: 'fixture-validator %s'}}
+  module_defaults:
+    DEFAULT_ACTION: DEFAULTS
+  tasks:
+    - ansible.legacy.copy: {src: source.txt, dest: unused.txt}
+""".replace("DEFAULT_ACTION", default_action).replace("DEFAULTS", defaults)})
+    plans, _ = parse_playbook(str(tmp_path / "play.yml"))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=lambda frame: None)
+    seen = []
+
+    def copy_file(task, args, *unused):
+        seen.append((args.get("force"), args.get("validate")))
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "_copy_single_file", copy_file)
+    runtime.run_play(plans[0])
+    assert not runtime.failed
+    assert seen == [(False, "fixture-validator %s")]
+
+
+@pytest.mark.parametrize("override", ["copy", "file", "stat"])
+def test_legacy_controller_copy_falls_back_for_stock_helper_overrides(tmp_path, monkeypatch, override):
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    path = str(tmp_path / "local-helper.py")
+    find_module = loader.find_module
+    monkeypatch.setattr(loader, "find_module", lambda name: (path, name)
+                        if name == "ansible.legacy." + override else find_module(name))
+    _write(tmp_path, {"source.txt": "fixture", "play.yml": """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.legacy.copy: {src: source.txt, dest: unused.txt}
+"""})
+    plans, _ = loader.parse_playbook(str(tmp_path / "play.yml"))
+    task = next(node for node in _task_nodes(plans[0]["tasks"]) if node["action"] == "ansible.legacy.copy")
+    assert task["fallback"] and "override" in task["fallback_reason"]
+    assert not task.get("_baked")
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=lambda frame: None)
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda *_: pytest.fail("override bypassed during copy"))
+    runtime.run_play(plans[0])
+    assert runtime.failed
+
+
+@pytest.mark.parametrize("case", ["explicit", "templated", "local-module", "missing-module"])
+def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monkeypatch, case):
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    templated = case in ("templated", "local-module")
+    default_action = "copy" if loader._core_version() < (2, 12) else "ansible.builtin.copy"
+    source_modifiers = ("""  module_defaults:
+    DEFAULT_ACTION: '{{ source_options }}'
+""".replace("DEFAULT_ACTION", default_action) if templated else "")
+    remote_arg = "" if templated else ", remote_src: true"
+    _write(tmp_path, {"play.yml": """- hosts: localhost
+  gather_facts: false
+  vars: {source_options: {remote_src: true}}
+""" + source_modifiers + """  tasks:
+    - ansible.legacy.copy: {src: target.txt, dest: unused.txt, decrypt: trueREMOTE_ARG}
+""".replace("REMOTE_ARG", remote_arg)})
+    action = "ansible.legacy.copy"
+    if case == "local-module":
+        find_module = loader.find_module
+        monkeypatch.setattr(loader, "find_module", lambda name: (str(tmp_path / "local-copy.py"), name)
+                            if name == action else find_module(name))
+    plans, actions = loader.parse_playbook(str(tmp_path / "play.yml"))
+    assert action in actions
+    task = next(node for node in _task_nodes(plans[0]["tasks"]) if node["action"] == action)
+    modules = {"ansible.builtin.copy": {"module_fqn": "ansible.modules.copy"}}
+    if case != "missing-module":
+        modules[action] = {"module_fqn": "ansible.modules.copy"}
+    if case == "local-module":
+        modules[action]["module_fqn"] = "ansible.modules.local_copy"
+        assert task["fallback"] and "override" in task["fallback_reason"]
+    runtime = Runtime(modules, "", {"inventory_hostname": "localhost"}, on_result=lambda frame: None)
+    seen = []
+
+    def run_module(name, args, become=False):
+        seen.append((name, args["remote_src"], args.get("decrypt")))
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(plans[0])
+    assert runtime.failed is (case == "missing-module")
+    assert seen == ([] if case == "missing-module" else [(action, True, True)])
+
+
+@pytest.mark.parametrize("case", ["skipped-source", "invalid-source", "async"])
+def test_legacy_copy_rejects_invalid_operation_before_transfer(tmp_path, monkeypatch, case):
+    from ansiroll.loader import parse_playbook
+    from ansiroll.runtime import Runtime
+
+    modifiers = {"skipped-source": "      when: false\n", "invalid-source": "", "async": "      async: 10\n      poll: 0\n"}
+    src = "source.txt" if case == "async" else "123"
+    _write(tmp_path, {"source.txt": "fixture", "play.yml": """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.legacy.copy: {src: SRC, dest: unused.txt}
+""".replace("SRC", src) + modifiers[case]})
+    plans, _ = parse_playbook(str(tmp_path / "play.yml"))
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda *_: pytest.fail("invalid copy reached transfer"))
+    runtime.run_play(plans[0])
+    assert runtime.failed is (case != "skipped-source")
+    if case == "skipped-source":
+        assert frames[-1]["status"] == "skipped"
+    else:
+        expected = "does not support async" if case == "async" else "src must be a string"
+        assert expected in frames[-1]["result"]["msg"]
 
 
 def test_dynamic_role_template_limits_dot_prefix_to_action_directories(tmp_path):
