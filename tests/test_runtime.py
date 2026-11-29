@@ -5261,6 +5261,76 @@ def test_generator_refreshes_caller_changes_before_resuming():
     generator.close()
 
 
+@pytest.mark.parametrize("method", ["pop", "popitem"])
+def test_mapping_resolves_an_inherited_member_before_removing_it(method):
+    from ansiroll.runtime import _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    scope = {}
+    mapping = _LazyTplDict({"other": "fixture", "size": "{{ settings | length }}"}, runtime, scope)
+    scope["settings"] = mapping
+    result = getattr(mapping, method)(*(() if method == "popitem" else ("size",)))
+    assert result == (("size", 2) if method == "popitem" else 2)
+    assert len(mapping) == 1
+
+
+def test_plugin_mapping_entries_can_sort_with_a_jinja_callback():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    first = _mark_lookup_member({"rank": 2}, runtime, {}, {})
+    second = _mark_lookup_member({"rank": 1}, runtime, {}, {})
+    entries = _LazyTplDict({"first": first, "second": second}, runtime, {}).values()
+
+    @runtime.templater._wrap_jinja_callback
+    def rank(value):
+        return value["rank"]
+
+    converted = {}
+    with runtime.templater._plugin_arg_scope(converted):
+        normalized = _custom_plugin_arg(entries, converted)
+        normalized.sort(key=rank)
+        assert normalized == [{"rank": 1}, {"rank": 2}]
+    assert entries[0] is second and entries[1] is first
+
+
+@pytest.mark.skipif(sys.implementation.name != "cpython" or not getattr(sys, "_is_gil_enabled", lambda: True)(),
+                    reason="reference accounting requires conventional CPython")
+@pytest.mark.parametrize("cyclic", [False, True])
+def test_streamed_plugin_rows_release_discarded_pairs(cyclic):
+    import gc
+    import weakref
+
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    class Token:
+        pass
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    observed = []
+
+    def rows(member):
+        for _ in range(20):
+            marker = Token()
+            observed.append(weakref.ref(marker))
+            row = [member, marker]
+            if cyclic:
+                row.append(row)
+            yield row
+
+    generator = _wrap_custom_plugin(rows, runtime.templater)(view)
+    first = next(generator)
+    for _ in range(19):
+        next(generator)
+        gc.collect()
+        assert sum(ref() is not None for ref in observed) <= 2
+    assert first[0] is view
+    if cyclic:
+        assert first[2] is first
+    generator.close()
+
+
 def test_lookup_member_keeps_original_mapping_and_list_bindings():
     from ansiroll.runtime import _LazyTplDict, _LazyTplList, _mark_lookup_member
 

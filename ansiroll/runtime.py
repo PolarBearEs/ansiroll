@@ -2269,17 +2269,18 @@ class _LazyTplDict(dict):
             return default
 
     def pop(self, key, *default):
-        if key in self:
-            value = self._mutation_value(key, dict.pop(self, key, *default))
-            self._written_keys.discard(key)
-            return value
-        return dict.pop(self, key, *default)
+        if len(default) > 1 or key not in self:
+            return dict.pop(self, key, *default)
+        value = self._mutation_value(key, dict.__getitem__(self, key))
+        del self[key]
+        return value
 
     def popitem(self):
-        key, value = dict.popitem(self)
-        resolved = self._mutation_value(key, value)
-        self._written_keys.discard(key)
-        return self._rt.templater._observe_untrusted(key), resolved
+        if not self:
+            return dict.popitem(self)
+        keys = dict.keys(self)
+        key = next(reversed(keys)) if sys.version_info >= (3, 8) else tuple(keys)[-1]
+        return self._rt.templater._observe_untrusted(key), self.pop(key)
 
     def __delitem__(self, key):
         dict.__delitem__(self, key)
@@ -3821,6 +3822,7 @@ def _refresh_plugin_arguments(converted, restored=None):
             _custom_plugin_arg(entry[0], converted, previous)
     return temporary
 
+
 def _needs_plugin_container(value):
     return (isinstance(value, (_RawSnapshotMapping, _RawSnapshotList, _LazyMappingEntries))
             or isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member)
@@ -3835,7 +3837,8 @@ def _custom_plugin_arg(value, converted, previous=None, copies=None):
         normalized = prior[1] if prior is not None else []
         converted[id(value)] = value, normalized
         converted[id(entries)] = entries, normalized
-        normalized[:] = [_custom_plugin_arg(member, converted, previous, copies) for member in entries]
+        if not _plugin_list_sorting(normalized):
+            normalized[:] = [_custom_plugin_arg(member, converted, previous, copies) for member in entries]
         return normalized
     if _needs_plugin_container(value):
         entry = prior[2] if prior is not None else _PluginInventoryArgument(value)
@@ -3887,6 +3890,42 @@ def _wrap_custom_plugin(fn, templater):
     return wrapped
 
 
+def _release_unobserved_plugin_results(restored):
+    """Keep identity pairs only when a caller can still refer to the restored value."""
+    import gc
+
+    # Built-in lists and dictionaries cannot be weakly referenced. On CPython
+    # count references outside this memo, including cycles among restored rows.
+    if not restored or sys.implementation.name != "cpython":
+        return
+    gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    if gil_enabled is not None and not gil_enabled():
+        return
+    owned = {id(pair[1]): 0 for pair in restored.values()}
+    edges = {}
+    for builtin, value in restored.values():
+        identity = id(value)
+        owned[identity] += 1
+        if id(builtin) in owned:
+            owned[id(builtin)] += 1
+        if identity not in edges:
+            children = tuple(id(child) for child in gc.get_referents(value) if id(child) in owned)
+            edges[identity] = children
+            for child in children:
+                owned[child] += 1
+    del builtin, value
+    pending = [id(pair[1]) for pair in restored.values() if sys.getrefcount(pair[1]) > owned[id(pair[1])] + 1]
+    live = set()
+    while pending:
+        identity = pending.pop()
+        if identity not in live:
+            live.add(identity)
+            pending.extend(edges[identity])
+    for key in tuple(restored):
+        if id(restored[key][1]) not in live:
+            del restored[key]
+
+
 class _ScopedGenerator(Generator):
     """Restore the caller's normalization scope while a generator is suspended."""
 
@@ -3897,16 +3936,19 @@ class _ScopedGenerator(Generator):
         self._restored = {}
 
     def send(self, value):
+        _release_unobserved_plugin_results(self._restored)
         with self._templater._plugin_arg_scope(self._converted, self._restored) as restored:
             result = self._generator.send(value)
         return _restore_plugin_result(result, self._converted, restored, self._restored)
 
     def throw(self, *args):
+        _release_unobserved_plugin_results(self._restored)
         with self._templater._plugin_arg_scope(self._converted, self._restored) as restored:
             result = self._generator.throw(*args)
         return _restore_plugin_result(result, self._converted, restored, self._restored)
 
     def close(self):
+        _release_unobserved_plugin_results(self._restored)
         with self._templater._plugin_arg_scope(self._converted, self._restored):
             return self._generator.close()
 
