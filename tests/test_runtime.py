@@ -1586,6 +1586,56 @@ def test_template_does_not_repeat_lookup_after_a_render_error(text):
     assert calls == ["source"]
 
 
+@pytest.mark.parametrize("alias,format_expression", [
+    ("{{ [missing] }}", "{'mode': nested_alias}.values().copy()"),
+    ("{{ {'key': [missing]} }}", "{'mode': nested_alias}.items().copy()"),
+])
+def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, format_expression):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    result = templater.render_string(
+        "{{ '%r' % " + format_expression + " }}", {"nested_alias": alias}, file_newline="\n")
+    assert runtime._is_undef(result)
+    assert "missing" in result._undefined_message
+
+    unused = "{% set view = {'mode': nested_alias}.values() %}{{ view | length }}"
+    assert templater.render_string(unused, {"nested_alias": alias}, file_newline="\n") == 1
+
+
+def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class StatefulPair:
+        attempts = 0
+
+        def __iter__(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TypeError("pair is unavailable on the first read")
+            return iter(("mode", "ready"))
+
+    pair = StatefulPair()
+    with pytest.raises(TypeError, match="pair is unavailable on the first read"):
+        templater.render_string(
+            "{% set data = {} %}{% set _ = data.update([pair]) %}{{ data }}",
+            {"pair": pair}, file_newline="\n")
+    assert pair.attempts == 1
+
+
+def test_modern_file_dump_object_accepts_error_markers(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    text = "{{ (undef(123) | ansible._protomatter.dump_object).exception is defined }}"
+    assert templater.render_string(text, {}, file_newline="\n") is True
+
+
 def test_modern_file_templates_use_current_marker_aware_plugins(monkeypatch):
     from ansiroll import runtime
 

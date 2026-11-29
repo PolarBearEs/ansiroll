@@ -2479,6 +2479,7 @@ def test_modern_template_file_mapping_views(tmp_path):
             "{% set unused = dict(mode=undef(123)).keys() %}"
             "{{ dict(mode=undef()).items() | default('ready') }}", b"ready",
         ),
+        "inspect_error": ("{{ (undef(123) | ansible._protomatter.dump_object).exception is defined }}", b"True"),
     }
     rejected = {
         "undefined_call": "{{ dict(mode=missing_member).keys() }}",
@@ -2488,6 +2489,7 @@ def test_modern_template_file_mapping_views(tmp_path):
         "undefined_item_repr": "{{ '%r' % {'mode': undef()}.items().copy() }}",
         "undefined_alias_repr": "{{ '%r' % {'mode': missing_alias}.values().copy() }}",
         "undefined_nested_repr": "{{ '%r' % {'mode': [undef()]}.values().copy() }}",
+        "undefined_nested_alias_repr": "{{ '%r' % {'mode': nested_alias}.values().copy() }}",
         "undefined_dict_items": "{{ dict(mode=missing_member).items() }}",
         "hard_error": "{{ dict(mode=undef(123)).keys() | default('ready') }}",
         "invalid_undef_hint": "{{ undef(missing_member) | default('ready') }}",
@@ -2513,6 +2515,7 @@ def test_modern_template_file_mapping_views(tmp_path):
             "broken": "prefix {{ dict(vars.demo) }}",
             "good_alias": "{{ dict(mode='ready').items() }}",
             "missing_alias": "{{ absent_alias_value }}",
+            "nested_alias": "{{ {'data': [missing_member]} }}",
             "bad_alias": "{{ {'mode': missing_member}.items() }}",
         },
         "tasks": [

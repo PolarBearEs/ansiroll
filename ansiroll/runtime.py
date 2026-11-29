@@ -3700,6 +3700,9 @@ def _dump_object(v):
     return {"value": v}
 
 
+_dump_object.accept_args_markers = True
+
+
 def _jinja_undef(hint=None):
     if hint is not None and not isinstance(hint, str):
         return _captured("The undef() hint argument must be of type 'str', got %r"
@@ -4306,11 +4309,27 @@ def _file_undefined(value):
     return value
 
 
-def _file_view_member(value):
-    # items() yields pairs whose members may have arrived from outside Jinja.
-    if type(value) is tuple:
-        return tuple(_file_view_member(member) for member in value)
-    return _file_undefined(value)
+def _file_view_member(value, active=None):
+    # Alias expressions can return ordinary containers holding markers from
+    # their own environment. Inspect only concrete members so lazy containers
+    # still resolve their bindings on demand.
+    kind = type(value)
+    if kind not in (dict, list, tuple):
+        return _file_undefined(value)
+    if active is None:
+        active = set()
+    marker = id(value)
+    if marker in active:
+        return value
+    active.add(marker)
+    try:
+        original = value.values() if kind is dict else value
+        members = [_file_view_member(member, active) for member in original]
+        if all(previous is current for previous, current in zip(original, members)):
+            return value
+        return dict(zip(value, members)) if kind is dict else kind(members)
+    finally:
+        active.remove(marker)
 
 
 def _file_update_pairs(mapping, source):
@@ -4322,12 +4341,7 @@ def _file_update_pairs(mapping, source):
             yield key, mapping.copy() if value is mapping else value
         return
     for pair in source:
-        try:
-            members = tuple(pair)
-        except TypeError:
-            # Let dict.update report malformed entries itself.
-            yield pair
-            continue
+        members = tuple(pair)
         if len(members) == 2 and members[1] is mapping:
             yield members[0], mapping.copy()
         else:
