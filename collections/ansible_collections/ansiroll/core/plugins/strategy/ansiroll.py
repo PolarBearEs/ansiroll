@@ -484,8 +484,10 @@ class StrategyModule(StrategyBase):
         )
 
         self._ansiballz = embedder.ansiballz_code or ""
+        # Inferred sources authorize one authored string, while dynamic tasks
+        # supply a list of source patterns.
         self._live_archive_sources = {
-            node["runtime_id"]: node.pop("_live_archive_source_patterns")
+            node["runtime_id"]: node.pop("_live_archive_source_patterns", node["_live_archive_source"])
             for node in _walk_play_nodes([play_node])
             if node.get("_live_archive_source") and node.get("runtime_id")
         }
@@ -803,13 +805,20 @@ class StrategyModule(StrategyBase):
         """Read a runtime-created controller file for in-memory target transfer."""
         if not path:
             return {"error": "controller source %r is not a regular file" % path}
+        exact_archive = archive_decrypt is not None and isinstance(archive_patterns, str)
         if archive_decrypt is not None:
             from ansiroll.loader import _linked_role_source_matches
 
-            if role_task is None or not isinstance(path, str) or "\0" in path or ".." in path.split(os.sep) or not any(
+            if role_task is None or not isinstance(path, str) or "\0" in path:
+                return {"error": "controller archive %r does not match the task's src" % path}
+            if exact_archive:
+                matches = path == archive_patterns
+            else:
+                matches = ".." not in path.split(os.sep) and any(
                     (pattern == path if isinstance(pattern, str)
                      else _linked_role_source_matches(pattern, path))
-                    for pattern in archive_patterns):
+                    for pattern in archive_patterns)
+            if not matches:
                 return {"error": "controller archive %r does not match the task's src" % path}
         try:
             if role_task is None:
@@ -838,6 +847,12 @@ class StrategyModule(StrategyBase):
                         data = fh.read()
                 finally:
                     os.close(fd)
+            elif exact_archive:
+                from ansiroll.loader import _read_inferred_archive_source
+
+                loader = role_task._loader
+                lookup_path = loader.path_dwim_relative_stack(role_task.get_search_path(), "files", path)
+                data, st, fullpath = _read_inferred_archive_source(role_task, loader.get_basedir(), lookup_path)
             else:
                 from ansiroll.loader import _checked_role_source, _open_linked_role_source
                 from ansiroll.loader import _role_source_path_allowed, _role_source_roots, _visible_below
@@ -872,8 +887,8 @@ class StrategyModule(StrategyBase):
                     data = fh.read()
                 if is_template and raw_info is not None and not os.path.samestat(raw_info, st):
                     st = raw_info
-                if archive_decrypt:
-                    data, _ = _decrypt_controller_file(loader, fullpath, data)
+            if archive_decrypt:
+                data, _ = _decrypt_controller_file(loader, fullpath, data)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {

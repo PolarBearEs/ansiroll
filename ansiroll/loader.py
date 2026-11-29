@@ -3939,8 +3939,9 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
 
     baked = {}
     meta = {}
+    find_source = _find_role_source_path if inferred else _find_needle
     for rel in candidates:
-        path = _find_needle(task, subdir, rel)
+        path = find_source(task, subdir, rel)
         if path is None:
             if inferred or remote is None or live_archive:
                 continue  # The path may be on the target or created later on the controller.
@@ -3952,46 +3953,40 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             return
         source_is_plaintext = True
         try:
-            # The loader opens the normalized path, while template metadata
-            # and the copy destination basename still use the lookup path.
-            read_path = task._loader.path_dwim(path) if role_path else path
-            source_path = read_path
-            opener = None
-            normalized_stat = lookup_stat = None
             if inferred:
-                resolved = os.path.realpath(read_path)
-                roots = _role_source_roots(task, basedir)
-                if not any(_visible_below(path, root) and _visible_below(read_path, root)
-                           and _visible_below(resolved, os.path.realpath(root)) for root in roots):
-                    continue
-                source_path = resolved
-                opener = partial(_open_role_source, opener=_open_linked_role_source)
-            if inferred or read_path != path:
-                # Check that the selected spelling still names the opened file.
-                normalized_stat = os.stat(read_path)
-            if read_path != path:
-                resolved = os.path.realpath(read_path)
-                different_target = resolved != os.path.realpath(path)
-                if different_target:
-                    roots = _role_source_roots(task, basedir)
-                    leaf = os.path.basename(rel)
-                    hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
-                                   and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
-                    if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
-                            and any(_visible_below(resolved, os.path.realpath(root), hidden_leaf=hidden_leaf)
-                                    for root in roots)):
-                        raise OSError("normalized source is outside the visible role and playbook roots")
-                    if name == "template":
-                        lookup_stat = os.stat(path)
-                if different_target or _ROLE_DIRECTORY_SEARCH_FLAG is not None:
-                    source_path = resolved
-                    opener = partial(_open_role_source, opener=_open_linked_role_source)
-            with _checked_role_source(source_path, opener=opener) as (fh, st):
-                if normalized_stat is not None and not os.path.samestat(normalized_stat, st):
-                    raise OSError("normalized source changed during lookup")
-                raw = fh.read()
-            if lookup_stat is not None and not os.path.samestat(lookup_stat, st):
-                st = lookup_stat
+                raw, st, _ = _read_inferred_archive_source(task, basedir, path)
+            else:
+                # The loader opens the normalized path, while template metadata
+                # and the copy destination basename still use the lookup path.
+                read_path = task._loader.path_dwim(path) if role_path else path
+                source_path = read_path
+                opener = None
+                normalized_stat = lookup_stat = None
+                if read_path != path:
+                    # Check that the selected spelling still names the opened file.
+                    normalized_stat = os.stat(read_path)
+                    resolved = os.path.realpath(read_path)
+                    different_target = resolved != os.path.realpath(path)
+                    if different_target:
+                        roots = _role_source_roots(task, basedir)
+                        leaf = os.path.basename(rel)
+                        hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
+                                       and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
+                        if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
+                                and any(_visible_below(resolved, os.path.realpath(root), hidden_leaf=hidden_leaf)
+                                        for root in roots)):
+                            raise OSError("normalized source is outside the visible role and playbook roots")
+                        if name == "template":
+                            lookup_stat = os.stat(path)
+                    if different_target or _ROLE_DIRECTORY_SEARCH_FLAG is not None:
+                        source_path = resolved
+                        opener = partial(_open_role_source, opener=_open_linked_role_source)
+                with _checked_role_source(source_path, opener=opener) as (fh, st):
+                    if normalized_stat is not None and not os.path.samestat(normalized_stat, st):
+                        raise OSError("normalized source changed during lookup")
+                    raw = fh.read()
+                if lookup_stat is not None and not os.path.samestat(lookup_stat, st):
+                    st = lookup_stat
         except (OSError, _RoleSourceLeaseError) as ex:
             if inferred:
                 continue
@@ -4001,7 +3996,6 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             # The candidate is advisory. Only request this exact file if the
             # runtime actually chooses it as a controller-side archive.
             node["_live_archive_source"] = rel
-            node["_live_archive_source_patterns"] = [rel]
             continue
         if decrypt_selected and raw.startswith(b"$ANSIBLE_VAULT;"):
             if controller_execution:
@@ -4242,6 +4236,29 @@ def _checked_role_source(path, *, opener=None):
             yield source, info
     finally:
         os.close(fd)
+
+
+def _read_inferred_archive_source(task, basedir, lookup_path):
+    """Read the validated Core-normalized archive, retaining its descriptor identity."""
+    selected_path = task._loader.path_dwim(lookup_path)
+    if "\0" in selected_path:
+        raise OSError("normalized archive source has an invalid path")
+    resolved = os.path.realpath(selected_path)
+    if not any(_visible_below(lookup_path, root) and _visible_below(selected_path, root)
+               and _visible_below(resolved, os.path.realpath(root)) for root in _role_source_roots(task, basedir)):
+        raise OSError("archive source is outside its task's source directories")
+
+    selected = os.stat(selected_path)
+    if not stat.S_ISREG(selected.st_mode):
+        raise _NonregularRoleSource(selected_path, selected.st_mode)
+    opener = partial(_open_role_source, opener=_open_linked_role_source)
+    try:
+        with _checked_role_source(resolved, opener=opener) as (source, info):
+            if not os.path.samestat(selected, info) or not os.path.samestat(os.stat(selected_path), info):
+                raise OSError("normalized archive source changed during lookup")
+            return source.read(), info, selected_path
+    except _RoleSourceLeaseError as error:
+        raise OSError(str(error)) from error
 
 
 def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):

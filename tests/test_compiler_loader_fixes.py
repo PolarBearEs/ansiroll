@@ -2818,6 +2818,125 @@ def test_unarchive_inferred_source_preserves_hash_merged_vars_file_provenance(
     assert installed.read_text() == "synthetic archive"
 
 
+@pytest.mark.parametrize("changed_before_open", [True, False], ids=["before-open", "after-open"])
+def test_unarchive_inferred_source_opens_only_validated_path(tmp_path, monkeypatch, changed_before_open):
+    from ansiroll import loader
+
+    root = tmp_path / "play"
+    root.mkdir()
+    normalized = str(root / "chosen.zip")
+    spelling = str(root / "staging" / ".." / "chosen.zip")
+    validated = str(root / "validated.zip")
+    changed = str(tmp_path / "different-spelling.zip")
+    old_info = SimpleNamespace(st_dev=1, st_ino=1, st_mode=stat.S_IFREG)
+    new_info = SimpleNamespace(st_dev=1, st_ino=2, st_mode=stat.S_IFREG)
+    resolve = os.path.realpath
+    inspect = os.stat
+    resolutions = []
+    stats = []
+
+    def realpath(path, *args, **kwargs):
+        if path == normalized:
+            resolutions.append(path)
+            return validated if len(resolutions) == 1 else changed
+        if path == spelling:
+            return changed
+        return resolve(path, *args, **kwargs)
+
+    def file_stat(path, *args, **kwargs):
+        if path == normalized:
+            stats.append(path)
+            return new_info if changed_before_open or len(stats) > 1 else old_info
+        return inspect(path, *args, **kwargs)
+
+    @contextmanager
+    def checked_source(path, *, opener):
+        assert path == validated
+        yield SimpleNamespace(read=lambda: pytest.fail("changed source reached the read")), old_info
+
+    task = SimpleNamespace(_role=SimpleNamespace(_role_path=str(root)),
+                           _loader=SimpleNamespace(path_dwim=lambda path: normalized))
+    node = {"action": "unarchive", "args": {}, "_file_source_defaults": [None]}
+    monkeypatch.setattr(loader, "_unarchive_default_source_args", lambda *args, **kwargs: {"src": "chosen.zip"})
+    monkeypatch.setattr(loader, "_find_needle", lambda *args: spelling)
+    monkeypatch.setattr(loader, "_find_role_source_path", lambda *args: spelling)
+    monkeypatch.setattr(loader, "_checked_role_source", checked_source)
+    monkeypatch.setattr(os.path, "realpath", realpath)
+    monkeypatch.setattr(os, "stat", file_stat)
+
+    loader._bake_sources(node, task, str(root))
+
+    assert resolutions == [normalized]
+    assert len(stats) == (1 if changed_before_open else 2)
+    assert not node["_baked"]
+
+
+def test_unarchive_inferred_play_source_matches_core_normalized_lookup(tmp_path):
+    files = tmp_path / "files"
+    linked_root = files / "alternate"
+    (linked_root / "nested").mkdir(parents=True)
+    (files / "link").symlink_to(linked_root / "nested", target_is_directory=True)
+    for directory, label in ((files, "normalized fixture"), (linked_root, "alternate fixture")):
+        with zipfile.ZipFile(directory / "archive.zip", "w") as archive:
+            archive.writestr("selected.txt", label)
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    archive_options: {src: files/link/../archive.zip}
+  tasks:
+    - ansible.builtin.unarchive:
+        dest: "{{ playbook_dir }}/extracted"
+      module_defaults:
+        ansible.builtin.unarchive: "{{ archive_options }}"
+""")
+    installed = destination / "selected.txt"
+    _ansible(playbook, returncode=0)
+    assert installed.read_text() == "normalized fixture"
+    installed.unlink()
+    compiled, _ = compile_playbook(str(playbook))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compiled)
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert installed.read_text() == "normalized fixture"
+
+
+def test_unarchive_inferred_vault_source_uses_exact_authored_normalized_path(tmp_path):
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    secret = VaultSecret(b"synthetic-test-password")
+    password = tmp_path / "password"
+    password.write_bytes(secret.bytes)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as payload:
+        payload.writestr("selected.txt", "synthetic vault fixture")
+    (tmp_path / "package.zip").write_bytes(
+        VaultLib([("default", secret)]).encrypt(archive.getvalue(), secret=secret))
+    (tmp_path / "staging").mkdir()
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    archive_options: {src: "{{ playbook_dir }}/staging/../package.zip"}
+  tasks:
+    - ansible.builtin.unarchive:
+        dest: "{{ playbook_dir }}/extracted"
+      module_defaults:
+        ansible.builtin.unarchive: "{{ archive_options }}"
+""")
+    installed = destination / "selected.txt"
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        _ansible(playbook, "--vault-password-file", str(password), strategy=strategy, returncode=0)
+        assert installed.read_text() == "synthetic vault fixture"
+        installed.unlink()
+
+
 def test_unarchive_inferred_vault_source_does_not_block_runtime_remote_archive(tmp_path, monkeypatch):
     files = tmp_path / "files"
     files.mkdir()
