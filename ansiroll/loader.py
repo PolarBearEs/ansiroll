@@ -879,6 +879,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         initial_writes = includes.runtime_writes.copy()
         initial_handler_writes = includes.handler_writes.copy()
         includes.prior_writes = known_writes.copy()
+        includes.prior_role_exports.clear()
         includes.variant_writes.clear()
         includes.resolved_template = False
         play_actions = set()
@@ -1991,7 +1992,7 @@ def _statically_skipped_include(task):
 
 
 def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True,
-                     defer_unknown_lookups=False):
+                     defer_unknown_lookups=False, vars_members=False):
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
@@ -2029,6 +2030,19 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
             names = meta.find_undeclared_variables(parsed)
         except TemplateSyntaxError:
             return True
+        if vars_members and "vars" in names:
+            from .runtime import _selector_input_paths, _selector_scope
+
+            computed = set()
+            analysis = _selector_scope(parsed, variables, retain_mutable=True)
+            reads = set(_selector_input_paths(parsed, variables=variables, computed=computed,
+                                             analysis=analysis, retain_mutable=True, resolve_aliases=True))
+            if not computed and not any(name == "vars" and not path for name, path in reads):
+                names.discard("vars")
+            else:
+                # An opaque lookup can read any of the visible bindings.
+                names.update(variables.keys())
+            names.update(name for name, _ in reads if name != "vars")
         calls = tuple(parsed.find_all(nodes.Call))
         for call in calls:
             if (not isinstance(call.node, nodes.Name)
@@ -2078,6 +2092,7 @@ class _IncludeVariables:
         # Only apply-time expressions use ordered writes. Handler ordering is
         # driven by notifications and flushes, so keep their writes separate.
         self.prior_writes = runtime_writes.copy()
+        self.prior_role_exports = set()
         self.handler_writes = set()
         self.ordered_apply = ordered_apply
         self.recursive = False
@@ -2124,6 +2139,7 @@ class _IncludeVariables:
         branch = _IncludeVariables(play_vars, self.all_vars, self.runtime_writes | self.variant_writes,
                                    controller_execution=self.controller_execution, ordered_apply=self.ordered_apply)
         branch.prior_writes = self.prior_writes.copy() if self.prior_writes is not None else None
+        branch.prior_role_exports = self.prior_role_exports.copy()
         branch.handler_writes = self.handler_writes
         branch.source_walk_cache = self.source_walk_cache
         branch.tag_vars = self.tag_vars
@@ -2396,10 +2412,15 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
         return _include_node(task, "include_tasks", raw_fname, basedir,
                              role_defaults, role_vars, [], None, None)
     checked_selector = _is_templated(raw_fname) and _uses_ordered_apply(task, raw_fname, includes)
-    fname = (_template_include_filename(task, raw_fname, includes, runtime_portable=checked_selector)
+    if (checked_selector and includes.controller_execution
+            and _uses_ordered_apply(task, raw_fname, includes, omitted_only=True)):
+        return _deferred_apply_include_task(task, actions, basedir, includes)
+    selector_reads = set() if checked_selector else None
+    fname = (_template_include_filename(task, raw_fname, includes, runtime_portable=checked_selector,
+                                        scope_reads=selector_reads)
              if _is_templated(raw_fname) else raw_fname)
     if fname is not None and (not isinstance(fname, str) or _is_templated(fname)):
-        return None
+        return _deferred_apply_include_task(task, actions, basedir, includes) if checked_selector else None
     if includes.build_only_selector_names and _is_templated(raw_fname):
         # This child is baked into a build-only parent body. Guard the
         # vars-file inputs it used even when the parent's filename is unchanged.
@@ -2427,6 +2448,7 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
             return _deferred_apply_include_task(task, actions, basedir, includes)
         if node.get("type") == "include":
             node["include_checked_selector"] = _tag_untrusted(raw_fname)
+            node["include_selector_inputs"] = sorted(set(node.get("include_selector_inputs", ())) | selector_reads)
     if node is None and includes.controller_execution and _has_templated_vars_files(_play_of(task)):
         return _expand_include_variants(task, (raw_fname,), {}, None, actions, basedir, only_tags, skip_tags, includes)
     return node
@@ -2472,6 +2494,8 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
     apply_metadata = {}
     writes = set()
     prior_writes = set()
+    role_exports = set()
+    apply_reads = set()
     role = getattr(task, "_role", None)
     roots = {os.path.realpath(basedir)}
     if role is not None:
@@ -2530,6 +2554,8 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
             writes.update(branch.runtime_writes | branch.variant_writes)
             includes.recursive |= branch.recursive
             prior_writes.update(branch.prior_writes or ())
+            role_exports.update(branch.prior_role_exports)
+            apply_reads.update(expanded.get("include_selector_inputs", ()))
             body = {"type": "block", "block": expanded["tasks"], "include_variant": _include_variant_label(key),
                     "include_id": expanded.get("include_id"), "tasks_ref": expanded.get("tasks_ref"),
                     "include_build_selected": build_selected}
@@ -2542,6 +2568,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
         return None
     includes.variant_writes.update(writes - includes.runtime_writes)
     includes.record_prior_writes(prior_writes)
+    includes.prior_role_exports.update(role_exports)
     includes.resolved_template = True
     role_defaults, role_vars = _role_vars(task)
     node = _include_node(task, "include_tasks", raw_fname, basedir, role_defaults, role_vars, bodies, None, None)
@@ -2549,7 +2576,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
     node["include_selector"] = _tag_untrusted(raw_fname)
     if len(sources) > 1:
         node["include_parent_selectors"] = _tag_untrusted(list(sources[1:]))
-    node["include_selector_inputs"] = sorted(set(inputs) | {
+    node["include_selector_inputs"] = sorted(set(inputs) | apply_reads | {
         name for body in bodies for name, _, _, _ in body.get("include_variant_inputs", ())
     })
     node["compile_selection"] = _include_variant_label(default_key)
@@ -2745,6 +2772,7 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
     apply_options = _include_apply_flags(task, ("check_mode", "diff", "no_log", "become"))
     applied = args.get("apply") or {}
     render_apply = _core_version() >= (2, 19) and task.loop is None
+    apply_reads = set()
     if ref is None:
         try:
             from ansible.playbook.helpers import load_list_of_blocks
@@ -2776,7 +2804,8 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
             parent._ansiroll_ordered_apply_vars = set()
             parent._ansiroll_apply_filename_vars = (
                 _compile_apply_filename_vars(task, parent.vars, includes, portable=True,
-                                             ordered_vars=parent._ansiroll_ordered_apply_vars) if nested_includes else {})
+                                             ordered_vars=parent._ansiroll_ordered_apply_vars,
+                                             scope_reads=apply_reads) if nested_includes else {})
         # Core finalizes apply before storing the include result. The register
         # can influence later selectors inside the body and after it returns.
         includes.record_prior_task(task)
@@ -2811,6 +2840,8 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                          role_defaults, role_vars, tasks, include_id, ref)
     if render_apply and applied.get("vars"):
         node["apply_vars"] = _tag_untrusted(applied["vars"])
+    if apply_reads:
+        node["include_selector_inputs"] = sorted(apply_reads)
     node.update(apply_options)
     return node
 
@@ -2969,12 +3000,15 @@ def _ordered_apply_inputs(task, higher_layers):
     return ordered_vars
 
 
-def _uses_ordered_apply(task, selector, includes):
+def _uses_ordered_apply(task, selector, includes, *, omitted_only=False):
     if not includes.ordered_apply:
         return False
     variables, higher_layers = _include_template_variables(task, includes)
     ordered_vars = _ordered_apply_inputs(task, higher_layers)
-    return bool(ordered_vars) and _depends_on_vars(selector, variables, ordered_vars.__contains__)
+    if omitted_only:
+        ordered_vars.difference_update(higher_layers[1])
+    return bool(ordered_vars) and _depends_on_vars(
+        selector, variables, lambda name: name == "vars" or name in ordered_vars, vars_members=True)
 
 
 def _include_scope_key(task):
@@ -3045,15 +3079,16 @@ _MAGIC_VAR_NAMES = frozenset((
 ))
 
 
-def _template_include_filename(task, value, includes, *, runtime_portable=False):
+def _template_include_filename(task, value, includes, *, runtime_portable=False, scope_reads=None):
     """Resolve an include filename using Ansible's own templar and precedence."""
-    resolved = _template_include_value(task, value, includes, runtime_portable=runtime_portable)
+    resolved = _template_include_value(task, value, includes, runtime_portable=runtime_portable,
+                                       scope_reads=scope_reads)
     if isinstance(resolved, str) and not _is_templated(resolved):
         includes.resolved_template = True
     return None if resolved is _UNRESOLVED_INCLUDE_VALUE else resolved
 
 
-def _compile_apply_filename_vars(task, variables, includes, *, portable=False, ordered_vars=None):
+def _compile_apply_filename_vars(task, variables, includes, *, portable=False, ordered_vars=None, scope_reads=None):
     """Project non-looped apply bindings into the filename resolver's scope."""
     compiled = {}
     for name, value in variables.items():
@@ -3061,13 +3096,17 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False, o
             compiled[name] = value
             continue
         if portable and isinstance(value, dict) and all(not _is_templated(key) for key in value):
-            compiled[name] = _compile_apply_filename_vars(task, value, includes, portable=True)
+            member_order = set() if ordered_vars is not None else None
+            compiled[name] = _compile_apply_filename_vars(
+                task, value, includes, portable=True, ordered_vars=member_order, scope_reads=scope_reads)
+            if member_order:
+                ordered_vars.add(name)
             continue
         # Templating a mapping lets Core drop an omitted value just as it does
         # when finalizing the original apply arguments.
         ordered_reads = set() if ordered_vars is not None else None
         rendered = _template_include_value(task, {name: value}, includes, portable=portable,
-                                           ordered_reads=ordered_reads)
+                                           ordered_reads=ordered_reads, scope_reads=scope_reads)
         if rendered is _UNRESOLVED_INCLUDE_VALUE:
             compiled[name] = rendered
         else:
@@ -3104,6 +3143,8 @@ def _include_template_variables(task, includes):
                   task_vars, role_params, include_params, extra_vars):
         variables = combine_vars(variables, layer)
     variables["playbook_dir"] = task._loader.get_basedir()
+    if includes.ordered_apply:
+        variables["vars"] = {name: value for name, value in variables.items() if name != "vars"}
     return variables, (role_vars, task_vars, role_params, include_params, extra_vars)
 
 
@@ -3186,7 +3227,8 @@ def _project_include_input(value, paths):
     return value
 
 
-def _template_include_value(task, value, includes, *, runtime_portable=False, portable=False, ordered_reads=None):
+def _template_include_value(task, value, includes, *, runtime_portable=False, portable=False,
+                            ordered_reads=None, scope_reads=None):
     from ansible.constants import DEFAULT_HASH_BEHAVIOUR
     from ansible.vars.reserved import is_reserved_name
     from .runtime import _clear_vars_file_blocks, _vars_file_reads_blocked
@@ -3256,7 +3298,13 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
         runtime_writes = all_writes | (prior_writes - {None}) if None in prior_writes else prior_writes
 
     def is_runtime(name):
+        if scope_reads is not None:
+            scope_reads.add(name)
         if name in loop_names:
+            return True
+        if runtime_portable and name in includes.prior_role_exports and not any(
+                name in layer and (DEFAULT_HASH_BEHAVIOUR != "merge" or not isinstance(layer[name], dict))
+                for layer in higher_layers):
             return True
         if ((name == "vars" and includes.controller_execution and incomplete_scope)
                 or (name in ("vars", "hostvars") and controller_vars_files)):
@@ -3281,7 +3329,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
         )
 
     if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
-                        defer_unknown_lookups=controller_vars_files):
+                        defer_unknown_lookups=controller_vars_files,
+                        vars_members=includes.ordered_apply):
         return _UNRESOLVED_INCLUDE_VALUE
     deferred_apply = _has_deferred_apply_values(higher_layers[1])
     if runtime_portable or includes.compile_selected_vars is None or portable or deferred_apply:
@@ -3367,6 +3416,7 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
     include_id = None
     tasks = []
     handlers = []
+    apply_reads = set()
     if ref is None:
         try:
             roots = [os.path.realpath(basedir)]
@@ -3384,15 +3434,6 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
                 handler_dep_chain = None
             blocks = role.compile(play, dep_chain=dep_chain)
             handler_blocks = role.get_handler_blocks(play, dep_chain=handler_dep_chain) or []
-            if includes.ordered_apply and not _statically_skipped_include(task):
-                from ansible import constants as C
-
-                public = task.public
-                if public is None:
-                    private, origin = C.config.get_config_value_and_origin("DEFAULT_PRIVATE_ROLE_VARS")
-                    public = origin != "default" and not private
-                if public:
-                    includes.record_prior_writes(role.get_vars(include_params=False, only_exports=True).keys())
             parent = task
             if args.get("apply"):
                 include = task.copy()
@@ -3409,7 +3450,22 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
             parent._ansiroll_ordered_apply_vars = set()
             parent._ansiroll_apply_filename_vars = (
                 _compile_apply_filename_vars(task, parent.vars, includes, portable=True,
-                                             ordered_vars=parent._ansiroll_ordered_apply_vars) if nested_includes else {})
+                                             ordered_vars=parent._ansiroll_ordered_apply_vars,
+                                             scope_reads=apply_reads) if nested_includes else {})
+        if includes.ordered_apply and not _statically_skipped_include(task):
+            from ansible import constants as C
+            from ansible.module_utils.parsing.convert_bool import boolean
+
+            public = task.public
+            if public is None:
+                private, origin = C.config.get_config_value_and_origin("DEFAULT_PRIVATE_ROLE_VARS")
+                public = origin != "default" and not private
+            elif not _is_templated(public):
+                public = boolean(public, strict=False)
+            if public:
+                exports = role.get_vars(include_params=False, only_exports=True).keys()
+                includes.record_prior_writes(exports)
+                includes.prior_role_exports.update(exports)
         task._role_path = role._role_path
         role_roots = (id(parent),) if parent is not task else ()
         _INCLUDE_ROLE_PARENTS.update(dict.fromkeys(role_roots, task))
@@ -3459,6 +3515,8 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
                     search_path=search_path, role_magic=_role_magic(task))
     if render_apply and isinstance(applied, dict) and applied.get("vars"):
         node["apply_vars"] = _tag_untrusted(applied["vars"])
+    if apply_reads:
+        node["include_selector_inputs"] = sorted(apply_reads)
     node.update(apply_options)
     return node
 
