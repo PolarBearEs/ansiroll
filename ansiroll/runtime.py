@@ -3680,6 +3680,13 @@ class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
 
+    def __eq__(self, other):
+        # Ordinary expressions still use the internal string subclass.
+        return other is self or other is _OMIT
+
+    def __hash__(self):
+        return hash(_OMIT)
+
 
 _KEYWORD_OMIT = _KeywordOmit()
 
@@ -5862,7 +5869,7 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
+        if not no_log and not include:
             if _contains_typed_mapping_keys(emitted_result):
                 emitted_result = _public_loop_payload(emitted_result)
             if _contains_typed_mapping_keys(item):
@@ -6825,7 +6832,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
-        if task.get("special") == "template" and _core_at_least(2, 19):
+        if task.get("special") in ("template", "set_fact") and _core_at_least(2, 19):
             ctx.setdefault("omit", _KEYWORD_OMIT)
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
@@ -8503,7 +8510,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return isinstance(value, _Omit) or (
+            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):
