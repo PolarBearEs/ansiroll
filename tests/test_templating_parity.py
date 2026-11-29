@@ -2884,6 +2884,43 @@ class LookupModule(LookupBase):
     assert output.read_bytes() == expected_content
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy tuple-key text output")
+@pytest.mark.parametrize("failure", ["sequence-lookup", "undefined-evaluation"])
+def test_legacy_template_tuple_key_fallback_checks_evaluation_failures(tmp_path, failure):
+    alias = "{{ lookup('fixture_failure', 'synthetic') }}" if failure == "sequence-lookup" else "{{ missing | lower }}"
+    expression = "value[0] | wrap_fixture_sequence" if failure == "sequence-lookup" else "value[0]"
+    playbook = """- hosts: localhost
+  gather_facts: false
+  vars:
+    value: [ALIAS]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""".replace("ALIAS", json.dumps(alias))
+    files = {
+        "sample.j2": "{{ {('north', 2): " + expression + "} }}",
+        "filter_plugins/fixture.py": """from collections import UserList
+
+class FilterModule:
+    def filters(self):
+        return {'wrap_fixture_sequence': lambda value: UserList([value])}
+""",
+        "lookup_plugins/fixture_failure.py": """from ansible.errors import AnsibleError
+from ansible.plugins.lookup import LookupBase
+
+class LookupModule(LookupBase):
+    def run(self, terms, **kwargs):
+        raise AnsibleError('synthetic lookup failed')
+""",
+    }
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing content\n")
+    _, recap = _assert_parity(tmp_path, playbook, files)
+    assert recap[3] == "1"
+    assert output.read_text() == "existing content\n"
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file finalizer")
 @pytest.mark.parametrize("kind,prefix", [
     ("namedtuple", "prefix "), ("ordered", "prefix "), ("list", "prefix "),

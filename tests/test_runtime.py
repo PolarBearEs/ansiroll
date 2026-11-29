@@ -1633,6 +1633,29 @@ def test_legacy_template_materializes_tuple_key_mapping_only_once(monkeypatch):
     assert lookups == ["counting"]
 
 
+@pytest.mark.parametrize("deferred", [False, True], ids=["inventory-view", "task-view"])
+def test_legacy_template_reuses_hostvars_reads_for_tuple_keys(monkeypatch, deferred):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    probe = "{{ lookup('counting') }}"
+    runtime = Runtime({}, "", {"inventory_hostname": "h", "probe": probe, "hostvars": {"h": {"probe": probe}}})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return name + "-" + str(len(calls))
+
+    runtime.templater.env.globals["lookup"] = lookup
+    task = _task("1", "Write mapping", "template",
+                 _baked={"out.j2": "{{ {'child': hostvars[inventory_hostname], ('north', 2): 'kept'} }}"},
+                 vars={"alias": "{{ lookup('task') }}/tail" if deferred else "literal"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, data, *_rest: data)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, runtime._task_ctx(task, {}))
+    assert b"'probe': 'counting-1'" in result
+    assert calls == (["counting", "task"] if deferred else ["counting"])
+
+
 def test_legacy_template_keeps_custom_container_iteration(monkeypatch):
     from collections import OrderedDict
 
@@ -1650,6 +1673,21 @@ def test_legacy_template_keeps_custom_container_iteration(monkeypatch):
     monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
     result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {})
     assert result == b'[{"second": 2, "first": 1}, [2, 1]]\n'
+
+
+def test_legacy_template_treats_user_string_as_text(monkeypatch):
+    from collections import UserString
+
+    class Text(UserString):
+        def __iter__(self):
+            pytest.fail("string-like output must not be walked as a sequence")
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.11")
+    runtime = Runtime({}, "", {})
+    runtime.templater.env.filters["as_text"] = Text
+    task = _task("1", "Write string-like output", "template", _baked={"out.j2": "{{ 'fixture' | as_text }}"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, data, *_rest: data)
+    assert runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {}) == b"fixture"
 
 
 @pytest.mark.parametrize("version", ["2.10.17", "2.16.11"])

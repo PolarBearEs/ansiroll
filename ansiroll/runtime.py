@@ -29,7 +29,7 @@ import time
 import hashlib
 import re
 import shlex
-from collections import ChainMap
+from collections import ChainMap, UserString
 from collections.abc import Generator, ItemsView, KeysView, Mapping, MutableMapping, MutableSequence, Sequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
@@ -3039,7 +3039,7 @@ class _HostVarView(_LazyTplDict):
         return super()._mutation_value(key, value)
 
     def _read_host_value(self, key, value):
-        return _read_lazy_member(self, value)
+        return _legacy_file_member(self, key, value, self._read_member)
 
 class _TaskHostVarView(_HostVarView):
     """Resolve current-host bindings with hostvars' rendered iteration rules."""
@@ -3064,7 +3064,10 @@ class _TaskHostVarView(_HostVarView):
             if key not in self._host:
                 raise KeyError(key)
             value = self._host[key]
-        return templater.resolve_variable(key, value, self._ctx, strict=self._ctx.strict)
+        if templater._legacy_file_members is None:
+            return templater.resolve_variable(key, value, self._ctx, strict=self._ctx.strict)
+        read = partial(templater.resolve_variable, key, ctx=self._ctx, strict=self._ctx.strict)
+        return _legacy_file_member(self, key, value, read)
 
     def _mutation_value(self, key, value):
         return self._resolve(key, value)
@@ -3803,6 +3806,10 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
+class _EvaluatedUndefinedError(jinja2.UndefinedError):
+    """The template tried to use a missing value during evaluation."""
+
+
 def _captured(msg, *, missing=False):
     """An error captured as an Undefined: raises with `msg` when actually used
     (strict: even stringification raises), but inspectable via
@@ -4464,6 +4471,10 @@ def _captured_jinja_error(error, syntax=False):
     elif syntax:
         message = "Syntax error in template: %s" % message
     missing = isinstance(error, jinja2.UndefinedError) and not isinstance(error, _CapturedTemplateError)
+    if missing and _legacy_templating():
+        # Keep ordinary undefined behavior for defaults and tests. Legacy
+        # file output still distinguishes a returned marker from a failure.
+        return jinja2.StrictUndefined(hint=message, exc=_EvaluatedUndefinedError)
     return _captured(message, missing=missing)
 
 
@@ -5341,6 +5352,11 @@ def _legacy_native_file(ctx):
         "DEFAULT_JINJA2_NATIVE") is True
 
 
+def _legacy_file_sequence(value):
+    # Text and primitive byte/range sequences cannot hold template failures.
+    return isinstance(value, Sequence) and not isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
+
+
 def _validate_legacy_file_members(value, strict):
     has_tuple_key = False
 
@@ -5356,10 +5372,10 @@ def _validate_legacy_file_members(value, strict):
     while pending:
         for member in pending[-1]:
             if _is_undef(member):
-                if strict:
+                if strict or member._undefined_exception is _EvaluatedUndefinedError:
                     member._fail_with_undefined_error()
                 _raise_captured_template_error(member)
-            elif isinstance(member, (Mapping, list, tuple, _LazyMappingEntries, _RawSnapshotList)):
+            elif isinstance(member, Mapping) or _legacy_file_sequence(member):
                 if id(member) not in seen:
                     seen[id(member)] = member
                     pending.append(mapping_members(member) if isinstance(member, Mapping) else iter(member))
@@ -5375,8 +5391,10 @@ def _legacy_file_text(value, templater, ctx, *, concatenate=False):
     previous = templater._legacy_file_members
     templater._legacy_file_members = {}
     try:
-        if (concatenate or isinstance(value, tuple) or native and isinstance(value, (Mapping, list))
-                or isinstance(value, Mapping) and not isinstance(value, (dict, _RawSnapshotMapping))):
+        text_mapping = isinstance(value, Mapping) and not isinstance(value, (dict, _RawSnapshotMapping))
+        text_sequence = _legacy_file_sequence(value) and not isinstance(
+            value, (list, _LazyMappingEntries, _RawSnapshotList))
+        if concatenate or text_mapping or text_sequence or native and isinstance(value, (Mapping, list)):
             _validate_legacy_file_members(value, strict)
             return str(value)
         try:
