@@ -1,7 +1,11 @@
 """Unit tests for the runtime's vendored Jinja2 filters and tests. No Ansible needed."""
 
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 import pytest
 
+from ansiroll import runtime
 from ansiroll.runtime import _Templater, _UnsafeTemplate, _f_to_yaml, _yaml_module, _yaml_plain
 
 
@@ -80,6 +84,89 @@ def test_to_uuid_stable(t):
     a = render(t, "{{ 'x' | to_uuid }}")
     b = render(t, "{{ 'x' | to_uuid }}")
     assert a == b and len(a) == 36
+
+
+def test_to_datetime_returns_native_values(t):
+    assert t.evaluate("'2024-02-29 01:02:03' | to_datetime", {}) == datetime(2024, 2, 29, 1, 2, 3)
+    assert t.evaluate(
+        "'29/02/2024 01:02:03.456 +0200' | ansible.builtin.to_datetime(format='%d/%m/%Y %H:%M:%S.%f %z')",
+        {},
+    ) == datetime(2024, 2, 29, 1, 2, 3, 456000, timezone(timedelta(hours=2)))
+
+
+@pytest.mark.parametrize("offset,hours", [("+02:00", 2), ("Z", 0)])
+def test_to_datetime_parses_iso_offsets(t, offset, hours):
+    result = t.evaluate("stamp | to_datetime('%Y-%m-%dT%H:%M:%S%z')", {
+        "stamp": "2024-02-29T01:02:03" + offset,
+    })
+    assert result.utcoffset() == timedelta(hours=hours)
+
+
+@pytest.mark.parametrize("offset,compact", [("+02:00", "+0200"), ("+02:00:00", "+0200"), ("Z", "+0000")])
+def test_to_datetime_retries_compact_offsets_on_legacy_python(monkeypatch, offset, compact):
+    def compact_strptime(value, pattern):
+        if not value.endswith(" " + compact):
+            raise ValueError("legacy parser requires a compact numeric offset")
+        return datetime.strptime(value, pattern)
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    monkeypatch.setattr(runtime, "_dt", SimpleNamespace(datetime=SimpleNamespace(strptime=compact_strptime)))
+    pattern = "%z %Y-%m-%dT%H:%M:%S"
+    assert runtime._f_to_datetime(offset + " 2024-02-29T01:02:03", pattern) == datetime.strptime(
+        compact + " 2024-02-29T01:02:03", pattern,
+    )
+
+
+def test_to_datetime_does_not_rewrite_offset_shaped_literals(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("2024-02-29 +02:00 +0900", "%Y-%m-%d +0200 %z")
+
+
+def test_to_datetime_legacy_offset_requires_uppercase_z_at_directive(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("TZ=z", "TZ=%z")
+
+
+def test_to_datetime_legacy_offset_leaves_trailing_format_fields(monkeypatch):
+    def compact_strptime(value, pattern):
+        if not value.endswith(" +0200"):
+            raise ValueError("legacy parser requires a compact numeric offset")
+        return datetime.strptime(value, pattern)
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    monkeypatch.setattr(runtime, "_dt", SimpleNamespace(datetime=SimpleNamespace(strptime=compact_strptime)))
+    result = runtime._f_to_datetime("+02:00:00", "%z:%S")
+    assert result.utcoffset() == timedelta(hours=2)
+    assert result.second == 0
+
+
+@pytest.mark.parametrize("offset", ["+02:30:45.123", "-00:00:00.2", "-023045.12"])
+def test_to_datetime_legacy_subminute_offsets_fail_explicitly(monkeypatch, offset):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    stamp = "2024-02-29 " + offset
+    pattern = "%Y-%m-%d %z"
+    with pytest.raises(ValueError, match="cannot represent a UTC offset with seconds or fractions"):
+        runtime._f_to_datetime(stamp, pattern)
+
+
+def test_to_datetime_legacy_offset_rejects_inconsistent_colons(monkeypatch):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(version_info=(3, 5)))
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("+02:00000", "%z%f")
+
+
+def test_to_datetime_uses_controller_timezone_names(monkeypatch):
+    monkeypatch.setattr(runtime, "_INJECTED_TIMEZONE_NAMES", ("UTC", "GMT", "EST", "EDT"), raising=False)
+    stamp = "2024-02-29 12:00:00 EST"
+    pattern = "%Y-%m-%d %H:%M:%S %Z"
+    assert runtime._f_to_datetime(stamp, pattern) == datetime(2024, 2, 29, 12)
+    value = runtime._f_to_datetime(stamp + " -0500", pattern + " %z")
+    assert value.tzname() == "EST"
+    assert value.utcoffset() == timedelta(hours=-5)
+    with pytest.raises(ValueError, match="does not match format"):
+        runtime._f_to_datetime("2024-02-29 12:00:00 PST", pattern)
 
 
 @pytest.mark.parametrize("expr,ctx,expected", [

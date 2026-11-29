@@ -960,6 +960,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     config_names = _controller_config_names(lookup_sources)
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
+    if core_version < (2, 19):
+        config_names.add("STRING_TYPE_FILTERS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
@@ -1605,7 +1607,7 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False):
+def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native_text_type=None):
     """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
     from .runtime import _FactKeyTemplate
 
@@ -1619,11 +1621,14 @@ def _tag_untrusted(value, template_syntax_only=False):
             return not TrustedAsTemplate.is_tagged_on(v)
 
     def walk(v):
-        if isinstance(v, str) and untrusted(v):
-            if not template_syntax_only or "{{" in v or "{%" in v:
+        if native_text_type is not None and isinstance(v, native_text_type):
+            return v
+        if tag_values and isinstance(v, str) and untrusted(v):
+            if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
             return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+                    and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
@@ -1838,6 +1843,8 @@ def _is_templated(value):
 
 def _loop_binding_names(loop_var, index_var, extended):
     names = {loop_var or "item", "ansible_loop_var"}
+    if isinstance(index_var, dict):
+        index_var = index_var.get("__ansiroll_unsafe__")
     if index_var:
         names.update((index_var, "ansible_index_var"))
     if extended:
@@ -1892,12 +1899,18 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True):
     """Follow Jinja variable references through known values."""
-    from jinja2 import Environment, TemplateSyntaxError, nodes
+    from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
-    env = Environment()
+    env = Environment(optimized=False)
+    env.globals.clear()
+    env.filters.clear()
+    env.tests.clear()
     seen = set()
+
+    def placeholder(*args, **kwargs):
+        return None
 
     def walk(value):
         if isinstance(value, dict):
@@ -1912,8 +1925,22 @@ def _depends_on_vars(value, variables, matches):
             parsed = env.parse(value)
         except TemplateSyntaxError:
             return False
-        for call in parsed.find_all(nodes.Call):
+        if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:
+            return True
+        # Jinja uses its compiler to discover external names. Let it analyze
+        # custom filters and tests without running any template code.
+        for node in parsed.find_all(nodes.Filter):
+            env.filters[node.name] = placeholder
+        for node in parsed.find_all(nodes.Test):
+            env.tests[node.name] = placeholder
+        try:
+            names = meta.find_undeclared_variables(parsed)
+        except TemplateSyntaxError:
+            return True
+        calls = tuple(parsed.find_all(nodes.Call))
+        for call in calls:
             if (not isinstance(call.node, nodes.Name)
+                    or call.node.name not in names
                     or call.node.name not in ("lookup", "query", "q")):
                 continue
             if not call.args or not isinstance(call.args[0], nodes.Const):
@@ -1927,8 +1954,14 @@ def _depends_on_vars(value, variables, matches):
                     return True
                 if depends_on_name(arg.value):
                     return True
-        return any(depends_on_name(node.name) for node in parsed.find_all(nodes.Name)
-                   if node.ctx == "load")
+        globals_called = (names - variables.keys()).intersection(callable_globals)
+        if globals_called:
+            # The compiler may validate a bounded result of a direct call.
+            # Reading the same global independently remains a dependency.
+            callees = {id(call.node) for call in calls if isinstance(call.node, nodes.Name)}
+            globals_called.difference_update(node.name for node in parsed.find_all(nodes.Name)
+                                             if node.ctx == "load" and id(node) not in callees)
+        return any(depends_on_name(name) for name in names - globals_called)
 
     def depends_on_name(name):
         if name in seen:
@@ -1991,6 +2024,10 @@ class _AppliedExecutionFlag(str):
     """An inherited flag whose value is resolved by the include invocation."""
 
 
+def _is_execution_flag_template(value, keyword):
+    return _is_templated(value) or (keyword == "check_mode" and isinstance(value, str) and "{#" in value)
+
+
 def _include_apply_flags(task, keywords, *, role=False):
     # Looped include_tasks keeps the original apply mapping; include_role
     # finalizes it separately for each item before expanding the role.
@@ -1999,14 +2036,16 @@ def _include_apply_flags(task, keywords, *, role=False):
     applied = (task.args or {}).get("apply")
     if not isinstance(applied, dict):
         return {}
-    flags = {key: _tag_untrusted(applied[key]) for key in keywords if _is_templated(applied.get(key))}
+    flags = {key: _tag_untrusted(applied[key]) for key in keywords
+             if _is_execution_flag_template(applied.get(key), key)}
     if not flags:
         return {}
     fallbacks = {}
     for key in flags:
         inherited = task._get_parent_attribute(key, omit=True)
         fallback = _execution_omit_fallback(inherited, keyword=key)
-        if key == "check_mode" and _is_templated(inherited) and not isinstance(inherited, _AppliedExecutionFlag):
+        if (key == "check_mode" and _is_execution_flag_template(inherited, key)
+                and not isinstance(inherited, _AppliedExecutionFlag)):
             fallback = {"__ansiroll_raw_apply_check_mode__": fallback}
         fallbacks[key] = fallback
     return {"apply_flags": flags, "apply_omit_fallback": fallbacks}
@@ -3261,9 +3300,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         "when": _conditions(task.when),
         "loop": _loop_of(task, basedir),
         "loop_var": _loop_var(task),
-        "index_var": _index_var(task),
+        "index_var": _tag_untrusted(_index_var(task, preserve_empty=True)),
         **_loop_control(task),
-        "loop_label": _loop_label(task),
+        "loop_label": _tag_untrusted(_loop_label(task)),
         "register": _register_of(task),
         "changed_when": _conditions(task.changed_when) or None,
         "failed_when": _conditions(task.failed_when) or None,
@@ -3641,7 +3680,7 @@ def _apply_file_source_defaults(task, action, node):
             entries.append(defaults[resolved])
     source_keys = {"decrypt", "remote_src", "src"}
     if action == "unarchive":
-        source_keys.add("copy")
+        source_keys.update(("copy", "creates"))
     else:
         source_keys.update(("content", "mode"))
     missing = source_keys - args.keys()
@@ -3701,12 +3740,41 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         and not _contains_dynamic_value(decrypt) and args.get("content") is None
         and (_source_flag(decrypt) if name == "copy" else bool(decrypt))
     )
+    loop = node.get("loop")
+    item_sources = ([_ITEM_RE.sub(lambda _match: str(item), src) for item in loop]
+                    if _JINJA_RE.search(src) and isinstance(loop, list) and _only_item(src) else None)
+    live_archive = (controller_execution and name == "unarchive" and _contains_dynamic_value(src)
+                    and "\0" not in src and task._loader._vault.secrets
+                    and (unknown_defaults or _contains_dynamic_value(decrypt) or bool(decrypt)))
+    archive_patterns = []
+    if live_archive:
+        loop_var = node.get("loop_var", "item")
+        index_var = node.get("index_var") if loop is not None else None
+        if isinstance(index_var, dict):
+            index_var = index_var.get("__ansiroll_unsafe__", index_var)
+        if index_var == "":
+            index_var = None
+        loop_names = (loop_var,) if index_var is None else (loop_var, index_var)
+        # Unknown binding names could shadow variables in the source.
+        if loop is None or all(isinstance(name, str) and name.isidentifier()
+                               and name not in ("ansible_loop", "ansible_loop_var", "ansible_index_var")
+                               for name in loop_names):
+            literal_loop = (loop_var, loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
+            parsed = _linked_role_source_patterns(
+                src, allow_absolute=True, literal_loop=literal_loop, index_var=index_var)
+            archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
+    live_archive = bool(archive_patterns)
+    if live_archive:
+        # A prior task can create an archive after baking has finished.
+        node["_live_archive_source"] = True
+        node["_live_archive_source_patterns"] = archive_patterns
+        if not _JINJA_RE.search(src) or (item_sources is not None and "{%" in src):
+            return  # A Jinja statement must select the complete path at runtime.
+
     candidates = []
     if _JINJA_RE.search(src):
-        loop = node.get("loop")
-        if isinstance(loop, list) and _only_item(src):
-            for it in loop:
-                candidates.append(_ITEM_RE.sub(str(it), src))
+        if item_sources is not None:
+            candidates = item_sources
         elif _bake_absolute_tree(node, src, basedir, with_meta, newline=newline):
             return
         # Baked search trees are keyed relative to a search dir, so they can never match a src that renders to an
@@ -3716,8 +3784,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             # src is dynamic (e.g. "services/{{ item.name }}.service.j2") and the loop is a runtime var; bake every
             # file it could resolve to.
             return
-        elif remote is None:
-            return  # remote_src decided at runtime; src may be a target path
+        elif remote is None or live_archive:
+            return  # The source location will be resolved when the task runs.
         else:
             node["fallback"] = True
             node["fallback_reason"] = "dynamic baked src not resolvable at compile time: %s" % src
@@ -3730,10 +3798,13 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     for rel in candidates:
         path = _find_needle(task, subdir, rel)
         if path is None:
-            if remote is None:
-                continue  # may be a target path if remote_src renders true
+            if remote is None or live_archive:
+                continue  # The path may be on the target or created later on the controller.
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
+            if controller_execution and name == "unarchive" and not _is_templated(src):
+                # Core checks the target's creates guard before finding the archive.
+                node["_missing_literal_unarchive_source"] = True
             return
         source_is_plaintext = True
         with open(path, "rb") as fh:
@@ -4395,7 +4466,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False):
     return dirs if tagged else [d for d, _ in dirs]
 
 
-def _linked_role_source_patterns(src):
+def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None, index_var=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4414,10 +4485,24 @@ def _linked_role_source_patterns(src):
         return ""
 
     head = literal(output_nodes[0], 0)
-    if (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
-            and not literal(output_nodes[-1], -1)):
+    complete_statement = (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
+                          and not literal(output_nodes[-1], -1))
+    if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
+    index_names = {index_var, "ansible_index_var"} if index_var is not None else set()
+    if literal_loop is not None and not isinstance(literal_loop[0], str):
+        return None
+    if literal_loop is None and index_names & referenced:
+        return None
+    bound_loop = literal_loop is not None and bool(
+        ({literal_loop[0], "ansible_loop_var", "ansible_loop"} | index_names) & referenced)
+    exact_only = complete_statement or bound_loop or (
+        literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
+    scalar_types = (str, int, float)
+
+    def has_unknown(value):
+        return isinstance(value, str) and "\0" in value
 
     def expand(sequence, bindings):
         paths = [("", bindings)]
@@ -4437,21 +4522,63 @@ def _linked_role_source_patterns(src):
     def expand_assignment(node, bindings):
         target = node.target
         if not isinstance(target, nodes.Name):
+            if allow_absolute:
+                raise ValueError("unsupported archive source assignment")
             unknown = {name.name: "\0" for name in target.find_all(nodes.Name)}
             return [("", {**bindings, **unknown})]
         if target.name not in referenced:
             return [("", bindings)]
         if isinstance(node, nodes.Assign):
-            values = expand_node(node.node, bindings)
+            if exact_only and isinstance(node.node, nodes.Name):
+                values = [(bindings.get(node.node.name, "\0"), bindings)]
+            elif exact_only and isinstance(node.node, nodes.Const) and isinstance(node.node.value, scalar_types):
+                value = node.node.value
+                if has_unknown(value):
+                    raise ValueError("NUL in linked source literal")
+                values = [(value, bindings)]
+            else:
+                values = expand_node(node.node, bindings)
         else:
             values = [("\0", bindings)]
             if node.filter is None:
                 try:
                     values = expand(node.body, bindings)
                 except ValueError:
+                    if allow_absolute:
+                        raise
                     # Captured output does not otherwise affect the path.
                     pass
+            elif allow_absolute:
+                raise ValueError("unsupported archive source capture filter")
         return [("", {**bindings, target.name: value}) for value, _ in values]
+
+    def test_truth(test, bindings):
+        if isinstance(test, nodes.Const):
+            return bool(test.value)
+        if not exact_only or not bindings:
+            return None
+        if isinstance(test, nodes.Name):
+            if test.name not in bindings:
+                return None
+            value = bindings[test.name]
+            if not has_unknown(value):
+                return bool(value)
+            raise ValueError("unsupported exact source condition")
+        if isinstance(test, nodes.Not):
+            truth = test_truth(test.node, bindings)
+            return None if truth is None else not truth
+        if isinstance(test, nodes.Compare) and len(test.ops) == 1:
+            left, right = test.expr, test.ops[0].expr
+            if isinstance(left, nodes.Const):
+                left, right = right, left
+            op = test.ops[0].op
+            if (isinstance(left, nodes.Name) and left.name in bindings and not has_unknown(bindings[left.name])
+                    and isinstance(right, nodes.Const) and op in ("eq", "ne")):
+                equal = bindings[left.name] == right.value
+                return equal if op == "eq" else not equal
+        if any(node.name in bindings for node in test.find_all(nodes.Name)):
+            raise ValueError("unsupported exact source condition")
+        return None
 
     def expand_node(node, bindings):
         if node is None:
@@ -4459,12 +4586,20 @@ def _linked_role_source_patterns(src):
             # when combined with the rest of a path.
             return [("", bindings)]
         if isinstance(node, nodes.TemplateData):
+            if allow_absolute and has_unknown(node.data):
+                raise ValueError("NUL in linked source literal")
             return [(node.data, bindings)]
         if isinstance(node, nodes.Const) and isinstance(node.value, str):
+            if allow_absolute and "\0" in node.value:
+                raise ValueError("NUL in linked source literal")
             return [(node.value, bindings)]
         if isinstance(node, nodes.Name):
-            return [(bindings.get(node.name, "\0"), bindings)]
+            return [(str(bindings.get(node.name, "\0")), bindings)]
         if isinstance(node, nodes.Add):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
+            if exact_only:
+                return [("\0", bindings)]
             # When an operand is a string, a successful addition preserves its
             # literal text even if the other operand is dynamic.
             return expand((node.left, node.right), bindings)
@@ -4475,32 +4610,58 @@ def _linked_role_source_patterns(src):
         if isinstance(node, nodes.If):
             choices = []
             for branch in (node, *node.elif_):
-                if not isinstance(branch.test, nodes.Const) or branch.test.value:
+                truth = test_truth(branch.test, bindings)
+                if truth is not False:
                     choices.extend(expand(branch.body, bindings))
-                if isinstance(branch.test, nodes.Const) and branch.test.value:
+                if truth is True:
                     return choices
             return choices + expand(node.else_, bindings)
         if isinstance(node, nodes.CondExpr):
-            branches = (node.expr1, node.expr2)
-            if isinstance(node.test, nodes.Const):
-                branches = (node.expr1 if node.test.value else node.expr2,)
+            truth = test_truth(node.test, bindings)
+            branches = (node.expr1, node.expr2) if truth is None else (node.expr1 if truth else node.expr2,)
             return [path for branch in branches for path in expand_node(branch, bindings)]
         if isinstance(node, nodes.Expr):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
             return [("\0", bindings)]
         raise ValueError("unsupported linked source statement")
 
+    bindings = ({},)
+    if bound_loop:
+        name, values = literal_loop
+        bindings = []
+        for index, value in enumerate(values):
+            item = value if isinstance(value, scalar_types) and not has_unknown(value) else "\0"
+            current = {name: item, "ansible_loop_var": name}
+            if index_var is not None:
+                current.update({index_var: index, "ansible_index_var": index_var})
+            bindings.append(current)
     try:
-        candidates = expand(body, {})
+        candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
         return None
     patterns = []
-    for candidate in dict.fromkeys(path for path, _ in candidates):
-        if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
+    for candidate in candidates:
+        if not candidate or (not allow_absolute and os.path.isabs(candidate)) or ".." in candidate.split(os.sep):
+            continue
+        # Complete statement paths and finite loop selections must resolve to
+        # exact names. Unsupported output expressions cannot authorize a wildcard.
+        if exact_only and "\0" in candidate:
             continue
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate)))
+        if allow_absolute and "\0" not in candidate:
+            pattern = candidate
+        elif allow_absolute:
+            # Preserve every literal character so matching and Ansible lookup use the same spelling.
+            if not candidate.strip("\0"):
+                continue
+            tokens = tuple(part for part in re.split("(\0)", candidate) if part)
+            pattern = [(tokens, False)]
+        else:
+            pattern = _linked_role_source_pattern(candidate)
+        patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 
 
@@ -4902,11 +5063,10 @@ def _loop_control(task):
     return out
 
 
-def _index_var(task):
+def _index_var(task, *, preserve_empty=False):
     lc = getattr(task, "loop_control", None)
-    if lc is not None and getattr(lc, "index_var", None):
-        return lc.index_var
-    return None
+    name = getattr(lc, "index_var", None)
+    return name if preserve_empty else name or None
 
 
 def _loop_var(task):
@@ -4954,6 +5114,11 @@ def _execution_keyword(task, keyword, *, node_key=None):
     value = getattr(task, keyword, None)
     if isinstance(value, _AppliedExecutionFlag):
         return {key: {"__ansiroll_apply_flag__": value.keyword}}
+    if keyword == "check_mode" and value is None and _core_version() >= (2, 14):
+        # The public value is None for both an unset keyword and an explicit
+        # null. Core 2.14+ dispatches modules using the task's flag directly.
+        if task._get_parent_attribute(keyword) is None:
+            return {key: None, "check_mode_null": True}
     value = _tag_untrusted(value)
     result = {key: value}
     if keyword == "check_mode" and isinstance(value, str):
@@ -4977,8 +5142,8 @@ def _execution_keyword(task, keyword, *, node_key=None):
                 result[key + "_on_omit"] = "invalid"
     elif _is_templated(value) and _core_version() >= (2, 19):
         inherited = task._get_parent_attribute(keyword, omit=True)
-        if inherited is not Sentinel:
-            result[key + "_on_omit"] = _execution_omit_fallback(inherited)
+        if inherited is not Sentinel or keyword == "become":
+            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword)
     return result
 
 
@@ -4989,8 +5154,14 @@ def _execution_omit_fallback(value, *, keyword=None):
     if isinstance(value, _AppliedExecutionFlag):
         return {"__ansiroll_apply_flag__": value.keyword}
     if value is Sentinel:
-        return {"__ansiroll_invocation_check_mode__": True} if keyword == "check_mode" else None
-    if _is_templated(value):
+        if keyword == "check_mode":
+            return {"__ansiroll_invocation_check_mode__": True}
+        if keyword == "become":
+            from ansible import constants as C, context
+
+            return bool(context.CLIARGS.get("become", C.DEFAULT_BECOME))
+        return None
+    if _is_execution_flag_template(value, keyword):
         return _tag_untrusted(value)
     try:
         return boolean(value) if value is not None else False
