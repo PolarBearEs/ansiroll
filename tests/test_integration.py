@@ -5643,6 +5643,13 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
         var: _sample
     - ansible.builtin.debug:
         var: _ansible_sample
+    - ansible.builtin.debug:
+        var: _ansible_verbose_always
+      vars: {_ansible_verbose_always: exposed marker-name fixture}
+    - ansible.builtin.debug:
+        var: _ansible_verbose_always
+      vars: {_ansible_verbose_always: censored marker-name fixture}
+      no_log: true
 """)
     artifact = tmp_path / "compiled.py"
     artifact.write_text(compile_playbook(str(playbook))[0])
@@ -5659,6 +5666,52 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
     assert "tuple value fixture" in proc.stdout
     assert '"_sample": "explicit variable fixture"' in proc.stdout
     assert '"_ansible_sample": "prefixed variable fixture"' in proc.stdout
+    assert '"_ansible_verbose_always": "exposed marker-name fixture"' in proc.stdout
+    assert "censored marker-name fixture" not in proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("verbosity", ['"2.0"', "0.5", "null"])
+def test_standalone_debug_matches_native_verbosity_conversion(tmp_path, monkeypatch, verbosity):
+    playbook = f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: conversion fixture
+        verbosity: {verbosity}
+"""
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                          text=True, timeout=30)
+
+    assert (proc.returncode == 0) == (linear.returncode == 0), (
+        proc.stdout + proc.stderr + linear.stdout + linear.stderr
+    )
+    if linear.returncode == 0:
+        assert ("conversion fixture" in proc.stdout) == ("conversion fixture" in linear.stdout)
+
+
+def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_token(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: above threshold fixture
+        verbosity: 1
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", '{"omit": 1}')
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipping: [localhost]" in proc.stdout
+    assert "above threshold fixture" not in proc.stdout
 
 
 def test_compiled_simple_runs_and_matches(tmp_path):

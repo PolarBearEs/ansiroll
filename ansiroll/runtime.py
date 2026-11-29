@@ -1312,6 +1312,23 @@ def _fail_on_undef(value, *, allow_missing=False):
     return value
 
 
+def _debug_verbosity(args, legacy_omit_token):
+    value = args.get("verbosity", 0)
+    if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
+        return 0
+    if (isinstance(value, str) and isinstance(legacy_omit_token, str)
+            and value == legacy_omit_token and _legacy_templating()
+            and re.fullmatch(r"__omit_place_holder__[0-9a-f]{40}", legacy_omit_token)):
+        return 0
+    if _core_at_least(2, 18) and not isinstance(value, int):
+        value = Decimal(value)
+        if not value.is_finite() or value != value.to_integral_value():
+            raise ValueError("debug verbosity must be an integer")
+    elif _core_at_least(2, 15) and not isinstance(value, (int, str)):
+        raise TypeError("debug verbosity must be an integer")
+    return int(value)
+
+
 def _debug_var_value(value):
     if not _core_at_least(2, 19):
         try:
@@ -5737,6 +5754,10 @@ class Runtime:
                     frame["included_vars_references"] = references
             self.on_result(frame)
         elif self.pretty:
+            debug_display = getattr(result, "debug_display", None)
+            if not no_log and status in ("ok", "changed") and debug_display is not None:
+                key, value = debug_display
+                display_result = {**display_result, key: value}
             self._emit_pretty(frame, display_result)
         else:
             sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=str) + "\n")
@@ -7570,7 +7591,10 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
+        debug_display = getattr(res, "debug_display", None)
         res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        if debug_display is not None:
+            res.debug_display = debug_display
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -7900,9 +7924,7 @@ class Runtime:
                         }
                     raise
             # Standalone artifacts run at verbosity zero.
-            verbosity = args.get("verbosity")
-            if (self.on_result is None and verbosity not in (None, _OMIT, _KEYWORD_OMIT, ctx.get("omit", _OMIT))
-                    and int(verbosity) > 0):
+            if self.on_result is None and _debug_verbosity(args, self._legacy_omit_token) > 0:
                 return {"changed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
@@ -7915,8 +7937,13 @@ class Runtime:
                     val = _captured(str(ex))
                 except Exception:
                     val = ctx.get(key, self.vars.get(key))
-                return {"changed": False, key: _debug_var_value(val),
-                        "_ansible_verbose_always": True}
+                val = _debug_var_value(val)
+                result = {"changed": False, key: val, "_ansible_verbose_always": True}
+                if self.on_result is None and self.pretty and key == "_ansible_verbose_always":
+                    # Keep the requested value out of the internal marker and raw result.
+                    result = _ExecutorResult(result)
+                    result.debug_display = (key, val)
+                return result
             return {
                 "changed": False,
                 "msg": args.get("msg", "Hello world!"),
