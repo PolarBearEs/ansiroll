@@ -4176,8 +4176,8 @@ def _role_source_mode(path):
         return None
 
 
-def _visible_role_directory(path, cache):
-    key = ("linked-directory", path)
+def _visible_role_directory(path, cache, *, include_hidden_files=False):
+    key = ("linked-directory", path, include_hidden_files)
     if key in cache:
         return cache[key]
     directories, links, files, hidden_dirs = [], set(), [], {}
@@ -4191,6 +4191,8 @@ def _visible_role_directory(path, cache):
                 if entry.name.startswith("."):
                     if is_directory:
                         hidden_dirs[entry.name] = entry.is_symlink()
+                    elif include_hidden_files:
+                        files.append(entry.name)
                     continue
                 if is_directory:
                     directories.append(entry.name)
@@ -4318,37 +4320,56 @@ def _skipped_role_source_layout(base, visible_roots, cache):
     return result
 
 
-def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache):
+def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache, matches_source):
     """Record directory and endpoint existence without saving omitted names or payloads."""
     from .runtime import Runtime
 
     real_base = os.path.realpath(base)
-    pending = list(sorted(omitted_dirs.items(), reverse=True))
+    pending = [(relative, os.path.normpath(os.path.join(real_base, relative)), linked, ())
+               for relative, linked in sorted(omitted_dirs.items(), reverse=True)]
     markers = set()
     route_directories, endpoints = set(), set()
     dot_endpoints = {name for name in wanted if name.startswith(".")}
     remaining = 4096
     while pending:
-        relative, linked = pending.pop()
+        relative, path, linked, link_targets = pending.pop()
         marker = Runtime._omitted_role_directory(relative)
-        path = os.path.normpath(os.path.join(real_base, relative))
-        if (linked or not remaining or os.path.realpath(path) != path
-                or not any(os.path.commonpath((path, root)) == root for root in visible_roots)):
+        if not remaining:
+            markers.add(marker + ":link")
+            continue
+        target = os.path.realpath(path)
+        if linked:
+            allowed = target not in link_targets and any(_visible_below(target, root) for root in visible_roots)
+        else:
+            allowed = target == path and any(os.path.commonpath((path, root)) == root for root in visible_roots)
+        if not allowed:
             markers.add(marker + ":link")
             continue
         remaining -= 1
-        listing = _visible_role_directory(path, cache)
+        listing = _visible_role_directory(target, cache, include_hidden_files=bool(linked or link_targets))
         if listing is None:
             markers.add(marker + ":link")
             continue
+        if linked:
+            if os.path.dirname(target) != os.path.dirname(path):
+                # A parent component can leave the inspected subtree.
+                markers.add(marker + ":parent")
+            link_targets += (target,)
         directories, links, files, hidden_dirs = listing
         markers.add(marker)
         route_directories.add(relative)
         children = {name: name in links for name in directories}
         children.update(hidden_dirs)
-        pending.extend((os.path.join(relative, name), children[name]) for name in sorted(children, reverse=True))
-        for name in wanted.intersection(files + list(children)) | dot_endpoints:
-            if _role_source_mode(os.path.join(path, name)) is not None:
+        pending.extend((os.path.join(relative, name), os.path.join(target, name), children[name], link_targets)
+                       for name in sorted(children, reverse=True))
+        available_names = set(files).union(children)
+        names = wanted.intersection(available_names) | dot_endpoints
+        if link_targets:
+            # A live-only endpoint might have no matching baked filename.
+            names.update(name for name in available_names
+                         if matches_source(os.path.join(relative, name), name, ()))
+        for name in names:
+            if _role_source_mode(os.path.join(target, name)) is not None:
                 endpoint = os.path.join(relative, name)
                 endpoints.add(endpoint)
                 markers.add(Runtime._omitted_role_directory(endpoint) + ":entry")
@@ -4843,8 +4864,8 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             # Mark omitted directories without putting their names or
             # contents in the bundle. Keep the visible routes to them.
             markers, hidden_directories, endpoints = _omitted_role_route_markers(
-                base, omitted_hidden_dirs, wanted, visible_roots, source_walk_cache)
-            if endpoints or any(marker.endswith(":link") for marker in markers):
+                base, omitted_hidden_dirs, wanted, visible_roots, source_walk_cache, matches_source)
+            if endpoints or any(marker.endswith((":link", ":parent")) for marker in markers):
                 # A visible directory can be canceled before entering an omitted route.
                 root_dirs.update(directories)
                 root_aliases.update(aliases)
@@ -4921,7 +4942,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
         # live payload. Keep it for lookup and account for reachability here.
         def needs_live_archive(index, directories, aliases, files):
             markers, hidden_directories, endpoints = omitted_routes.get(index, ((), (), ()))
-            if any(marker.endswith(":link") for marker in markers):
+            if any(marker.endswith((":link", ":parent")) for marker in markers):
                 # An unchecked route must still let the controller decide.
                 return True
             raw_paths = set(endpoints)

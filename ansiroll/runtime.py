@@ -7642,6 +7642,10 @@ class Runtime:
                     if "/".join(prefix) not in directories:
                         return None
                 else:
+                    if omitted_depth is not None:
+                        marker = Runtime._omitted_role_directory("/".join(prefix))
+                        if marker + ":parent" in directories:
+                            return "\0live"
                     prefix.pop()
                     if omitted_depth is not None and len(prefix) < omitted_depth:
                         omitted_depth = None

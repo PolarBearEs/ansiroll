@@ -1311,34 +1311,78 @@ def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("early_branch", [False, True])
-@pytest.mark.parametrize("omitted_link", [False, True])
+@pytest.mark.parametrize("layout", ["directory", "link", "empty-link", "outside-link"])
 def test_compile_dynamic_archive_reaches_omitted_endpoint_after_visible_cancellation(
-        tmp_path, monkeypatch, early_branch, omitted_link):
+        tmp_path, monkeypatch, early_branch, layout):
     from types import SimpleNamespace
 
     from ansiroll import loader
     from ansiroll.runtime import Runtime
 
     early, late = tmp_path / "early", tmp_path / "late"
-    if omitted_link:
-        _write(early, {"target/app.zip": "early fixture"})
-        (early / ".scratch").symlink_to("target", target_is_directory=True)
-    else:
+    if layout == "directory":
         _write(early, {".scratch/app.zip": "early fixture"})
+    else:
+        target = tmp_path / "outside" if layout == "outside-link" else early / "target"
+        target.mkdir(parents=True)
+        early.mkdir(exist_ok=True)
+        (early / ".scratch").symlink_to(target, target_is_directory=True)
+        if layout != "empty-link":
+            _write(target, {"app.zip": "early fixture"})
     _write(late, {".scratch/app.zip": "later fixture"})
     (late / "branch").mkdir()
     if early_branch:
         (early / "branch").mkdir()
     roots = [(str(early), False), (str(late), True)]
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    monkeypatch.setattr(loader, "_role_source_roots", lambda *args: (str(early), str(late)))
     task = {"action": "unarchive"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
 
     key = Runtime._baked_source_key(task, "branch/../.scratch/app.zip")
-    if early_branch:
+    if early_branch and layout != "empty-link":
         assert key == "\0live"
     else:
         assert task["_baked"][key] == "later fixture"
+    assert task["_baked_role_live_archive"] is (layout != "empty-link")
+    assert "early fixture" not in task["_baked"].values()
+
+
+def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    _write(early, {"target/.other.zip": "early fixture"})
+    _write(late, {"app.zip": "later fixture"})
+    (early / ".scratch").symlink_to("target", target_is_directory=True)
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+    assert Runtime._baked_source_key(task, ".scratch/../.scratch/.other.zip") == "\0live"
+    assert task["_baked_role_live_archive"]
+    assert "early fixture" not in task["_baked"].values()
+
+
+def test_compile_dynamic_archive_revalidates_parent_of_omitted_symlink(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    _write(early, {"target/app.zip": "early fixture"})
+    _write(late, {"app.zip": "later fixture"})
+    (early / "target/nested").mkdir()
+    (early / ".scratch").symlink_to("target/nested", target_is_directory=True)
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+    assert Runtime._baked_source_key(task, ".scratch/../app.zip") == "\0live"
     assert task["_baked_role_live_archive"]
     assert "early fixture" not in task["_baked"].values()
 
