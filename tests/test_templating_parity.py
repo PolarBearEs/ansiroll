@@ -1500,6 +1500,13 @@ def test_legacy_datetime_filter_preserves_native_lazy_list_operations(tmp_path, 
                 "{% set ignored = alias | ansible.legacy.to_datetime('" + mode + "') %}"
                 "{{ alias | ansible.legacy.to_datetime('count') }}:{{ alias | length }}"
             )}})
+    for source in (
+            "{{ dates | ansible.legacy.to_datetime('repeat-count') }}",
+            "{{ ['present'] | ansible.legacy.to_datetime('repr-count') }}",
+            "{{ ['present'] | ansible.legacy.to_datetime('str-count') }}",
+            "{% set first = dates[0] %}{{ dates | ansible.legacy.to_datetime('count') }}",
+    ):
+        tasks.append({"debug": {"msg": source}})
     play = {"hosts": "localhost", "gather_facts": False,
             "vars": {"dates": ["present", "{{ missing_date }}"]}, "tasks": tasks}
     messages, _ = _assert_parity(tmp_path, json.dumps([play]), {"filter_plugins/dates.py": """
@@ -1522,6 +1529,13 @@ def to_datetime(dates, mode):
         assert len(repeated) == 4
     elif mode == "read":
         (dates + ["other"])[1]
+    elif mode == "repeat-count":
+        repeated = dates * 2
+        repeated[0]
+        return "repeat-count=%d" % repeated.count("present")
+    elif mode in ("repr-count", "str-count"):
+        formatted = repr(dates) if mode == "repr-count" else str(dates)
+        return "%s=%d:%s" % (mode, dates.count("present"), formatted)
     elif mode.startswith("count"):
         before = dates.count("present")
         if mode == "count-read":
@@ -1539,7 +1553,8 @@ class FilterModule:
 """}, use_strategy=use_strategy)
     expected = ["missing"] * 5 + ["kept", "kept", "missing"]
     expected += ["count=0:0"] + ["count=0:1"] * 3
-    assert messages == expected + ["count=0:0:2"] * 2 + expected + ["count=1:1:2", "count=1:1:3"]
+    assert messages == (expected + ["count=0:0:2"] * 2 + expected + ["count=1:1:2", "count=1:1:3"]
+                        + ["repeat-count=1", "repr-count=0:['present']", "str-count=0:['present']", "count=1:1"])
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")

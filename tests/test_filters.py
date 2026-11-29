@@ -340,6 +340,42 @@ class FilterModule:
         assert templater.render_string(source, context) == "missing"
 
 
+def test_legacy_datetime_filter_cache_is_limited_to_condition(monkeypatch):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = runtime.Runtime({}, "", {}).templater
+    templater.register_plugins([{"kind": "filter", "name": "fixture_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda values: values.count("present")}
+"""}])
+    for _ in range(3):
+        assert templater.evaluate("dates | ansible.legacy.to_datetime == 0", {"dates": ["present"]})
+        assert templater._datetime_filter_lists is None
+
+
+def test_legacy_datetime_filter_reuses_jinja_list_observations(monkeypatch):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = runtime.Runtime({}, "", {}).templater
+    templater.register_plugins([{"kind": "filter", "name": "fixture_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda values: "%d:%s" % (values.count("present"), values[0])}
+"""}])
+    calls = []
+
+    def observed():
+        calls.append(None)
+        return "present"
+
+    templater.env.globals["observed"] = observed
+    result = templater.render_string(
+        "{% set first = dates[0] %}{{ dates | ansible.legacy.to_datetime }}:{{ dates[0] }}",
+        {"dates": ["{{ observed() }}", "{{ undefined }}"]},
+    )
+    assert result == "1:present:present"
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
 @pytest.mark.parametrize(("result", "expected"), [
     ("iter([1, 2])", [1, 2]),

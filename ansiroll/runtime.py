@@ -3281,6 +3281,9 @@ class _LazyTplList(list):
         return ctx
 
     def __getitem__(self, i):
+        view = self._datetime_view(i if type(i) is int else None)
+        if view is not None:
+            return view[i]
         v = list.__getitem__(self, i)
         if isinstance(i, slice):
             if self._uses_datetime_members():
@@ -3292,6 +3295,10 @@ class _LazyTplList(list):
         return _read_lazy_member(self, value)
 
     def __iter__(self):
+        view = self._datetime_view()
+        if view is not None:
+            yield from view
+            return
         for v in list.__iter__(self):
             yield self._read_member(v)
 
@@ -3334,6 +3341,13 @@ class _LazyTplList(list):
     def _uses_datetime_members(self):
         templater = getattr(self._rt, "templater", None)
         return getattr(templater, "_datetime_filter_scope", None) is not None
+
+    def _datetime_view(self, index=None):
+        templater = getattr(self._rt, "templater", None)
+        lists = getattr(templater, "_datetime_filter_lists", None)
+        if lists is not None:
+            return _datetime_list_view(self, lists, index)
+        return None
 
     def _datetime_storage(self, values):
         return [_DatetimeFilterListMember(self, value) for value in values]
@@ -3405,8 +3419,8 @@ class _LazyTplList(list):
 
     def __mul__(self, other):
         if self._uses_datetime_members():
-            own = self._datetime_storage(list.__iter__(self))
-            return _DatetimeFilterList(list.__mul__(own, other), self._rt, self._ctx)
+            repeated = list.__mul__(self, other)
+            return _DatetimeFilterList(self._datetime_storage(repeated), self._rt, self._ctx)
         return list.__mul__(list(iter(self)), other)
 
     __rmul__ = __mul__
@@ -3434,7 +3448,8 @@ class _LazyTplList(list):
         return list(iter(self)).count(item)
 
     def __repr__(self):
-        value = list(self)
+        view = self._datetime_view()
+        value = list(view.copy() if view is not None else self)
         return repr(_finalize_file_value(value, preserve_omit=True)
                     if self._delegated and _core_at_least(2, 19) else value)
 
@@ -4065,8 +4080,16 @@ class _DatetimeFilterList(_LazyTplList):
     def _uses_datetime_members(self):
         return True
 
+    def _datetime_view(self, index=None):
+        return None
+
     def _datetime_storage(self, values):
         return [member.copy() if isinstance(member, _DatetimeFilterListMember) else member for member in values]
+
+    def __repr__(self):
+        return repr(list(self.copy()))
+
+    __str__ = __repr__
 
 
 class _DatetimeFilterTuple(_LazyTplTuple):
@@ -4127,18 +4150,9 @@ class _DatetimeFilterScope:
 
     def wrap_list(self, value):
         identity = id(value)
-        previous = self.lists.get(identity)
-        if identity in self.active_lists:
-            return previous[1]
-        original = list.copy(value)
-        if previous is not None and _same_list_members(previous[2], original):
-            result = previous[1]
-        else:
-            result = _DatetimeFilterList([], self.runtime, {})
-            list.extend(result, (_DatetimeFilterListMember(value, member) for member in original))
-        self.lists[identity] = value, result, original
-        self.active_lists[identity] = result
-        return result
+        if identity not in self.active_lists:
+            self.active_lists[identity] = _datetime_list_view(value, self.lists)
+        return self.active_lists[identity]
 
     def write_back_lists(self):
         # Mutations in the plugin must remain visible through Jinja aliases.
@@ -4155,8 +4169,28 @@ class _DatetimeFilterScope:
                 self.lists[identity] = source, result, values
 
 
+def _datetime_list_view(source, lists, index=None):
+    identity = id(source)
+    cached = lists.get(identity)
+    if cached is not None:
+        _, view, original = cached
+        # An indexed read only needs its own slot. The filter checks the
+        # whole list once when it starts using this view.
+        if index is not None and len(source) == len(original):
+            if list.__getitem__(source, index) is original[index]:
+                return view
+        elif _same_list_members(original, source):
+            return view
+    original = list.copy(source)
+    # Both Jinja reads and the local filter observe the same lazy slots.
+    view = _DatetimeFilterList([_DatetimeFilterListMember(source, member) for member in original],
+                               source._rt, source._ctx)
+    lists[identity] = source, view, original
+    return view
+
+
 def _same_list_members(left, right):
-    return len(left) == len(right) and all(a is b for a, b in zip(left, right))
+    return len(left) == len(right) and all(a is b for a, b in zip(left, list.__iter__(right)))
 
 
 def _wrap_custom_plugin(fn, templater):
@@ -4805,8 +4839,9 @@ class _Templater:
                     if _is_undef(value):
                         return value
             previous = self._datetime_filter_scope
+            previous_lists = self._datetime_filter_lists
             if modern:
-                if self._datetime_filter_lists is None:
+                if previous_lists is None:
                     self._datetime_filter_lists = {}
                 scope = self._datetime_filter_scope = _DatetimeFilterScope(self, accept_lazy)
             try:
@@ -4820,6 +4855,7 @@ class _Templater:
                 return _captured_jinja_error(ex)
             finally:
                 self._datetime_filter_scope = previous
+                self._datetime_filter_lists = previous_lists
                 if modern:
                     scope.write_back_lists()
 
@@ -5012,6 +5048,11 @@ class _Templater:
             return _PlayVarScope(ctx, self, strict)
         return ctx
 
+    def _new_datetime_filter_lists(self):
+        if (self._local_datetime_priority is not None or self._datetime_plugin_candidates) and _core_at_least(2, 19):
+            return {}
+        return None
+
     def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
                       file_newline=None, file_options=(), file_header=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
@@ -5038,7 +5079,7 @@ class _Templater:
         scope = ctx.get("vars")
         self._current_ctx = scope if isinstance(scope, _HandlerNameVars) else ctx
         previous_datetime_lists = self._datetime_filter_lists
-        self._datetime_filter_lists = None
+        self._datetime_filter_lists = self._new_datetime_filter_lists()
         previous_interpolation = self._untrusted_task_interpolation
         alias = previous_interpolation is not None and isinstance(text, (_TaskVarTemplate, _PlayVarTemplate))
         if alias:
@@ -5455,6 +5496,8 @@ class _Templater:
         expr_key = (expr, strict, lazy_names, None)
         previous = self._current_ctx
         self._current_ctx = ctx
+        previous_datetime_lists = self._datetime_filter_lists
+        self._datetime_filter_lists = self._new_datetime_filter_lists()
         try:
             compiled = self._expr_cache.get(expr_key)
             if compiled is None:
@@ -5467,6 +5510,7 @@ class _Templater:
             return compiled(ctx)
         finally:
             self._current_ctx = previous
+            self._datetime_filter_lists = previous_datetime_lists
 
 
 def _is_undef(v):
