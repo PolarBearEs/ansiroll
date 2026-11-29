@@ -191,6 +191,25 @@ def test_padded_inline_collections_reject_undefined_members(tmp_path, monkeypatc
     assert recap[3] == "1"
 
 
+@pytest.mark.parametrize("legacy_native", [False, True])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_key_views_match_core(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if MODERN_TEMPLATING and legacy_native:
+        pytest.skip("modern Core has a single mode")
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        labels: "{{ {'prod': 'unused'}.keys() }} "
+    - debug:
+        msg: "{{ labels | list | to_json }}"
+""", use_strategy=use_strategy)
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_padded_inline_output_reads_shared_containers_once(tmp_path, use_strategy):

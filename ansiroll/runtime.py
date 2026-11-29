@@ -3770,8 +3770,8 @@ def _finalize_legacy_inline_segment(context, value):
 
 
 def _finalize_padded_legacy_segment(context, value):
-    if isinstance(value, range):
-        return list(value)
+    if isinstance(value, (range, KeysView, type({}.keys()))):
+        value = list(value)
     return _finalize_legacy_inline_segment(context, value)
 
 
@@ -3784,7 +3784,7 @@ def _modern_inline_collection(value, seen):
             _modern_inline_collection(key, seen): _modern_inline_collection(member, seen)
             for key, member in value.items() if not isinstance(member, _Omit)
         }
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple, KeysView, type({}.keys()))):
         result = [_modern_inline_collection(member, seen) for member in value if not isinstance(member, _Omit)]
     elif isinstance(value, _Omit):
         # Omit mapping keys survive, using Core's representation in text.
