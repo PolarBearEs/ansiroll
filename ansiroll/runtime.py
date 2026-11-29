@@ -1297,8 +1297,8 @@ def _setup_omit(args):
 
 def _omit_debug_args(args, legacy_token):
     def omitted(value):
-        return isinstance(value, _Omit) or (
-            legacy_token is not None and not isinstance(legacy_token, _Omit)
+        return isinstance(value, _Omit) or value is _KEYWORD_OMIT or (
+            legacy_token is not None and legacy_token is not _OMIT
             and isinstance(value, str) and value == legacy_token)
 
     def clean(value):
@@ -1334,8 +1334,6 @@ def _fail_on_undef(value, *, allow_missing=False):
 
 def _debug_verbosity(args):
     value = args.get("verbosity", 0)
-    if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
-        return 0
     if _core_at_least(2, 18) and not isinstance(value, int):
         value = Decimal(value)
         if not value.is_finite() or value != value.to_integral_value():
@@ -5267,6 +5265,7 @@ class Runtime:
         self._replayed_play_vars = {}
         self._initial_host_vars = self._task_host_vars()
         self._legacy_omit_token = self._initial_host_vars.get("omit", _OMIT)
+        self._standalone_debug_omit = None
         self._vars_file_host_vars = self._initial_host_vars
         self.python = python or sys.executable
         self.check_mode = check_mode
@@ -6635,9 +6634,8 @@ class Runtime:
         if special == "set_fact" and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
-        elif special == "debug" and self.on_result is None and _legacy_templating():
-            # Standalone host variables cannot supply Ansible's internal token.
-            higher_vars["omit"] = _OMIT
+        elif special == "debug" and _legacy_templating():
+            higher_vars["omit"] = self._debug_omit_token()
         ctx.pop(_HIGH_VARS_KEY, None)
         ctx.pop(_INCLUDE_PARAMS_KEY, None)
         task_vars = {key: value for key, value in (task.get("vars") or {}).items()
@@ -7903,6 +7901,14 @@ class Runtime:
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
+    def _debug_omit_token(self):
+        if self.on_result is not None:
+            return self._legacy_omit_token
+        if self._standalone_debug_omit is None:
+            # Legacy Core compares rendered strings to its generated token.
+            self._standalone_debug_omit = _Omit("__omit_place_holder__" + os.urandom(20).hex())
+        return self._standalone_debug_omit
+
     def _run_special(self, special, task, ctx, become=False, args_cache=None):
         name = special.split(".")[-1]
         if name == "set_fact":
@@ -7911,7 +7917,9 @@ class Runtime:
         if name == "assert":
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
-        args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        # Modern debug arguments share keyword rendering's native omit and text behavior.
+        args_ctx = self._check_mode_template_context(ctx) if name == "debug" and not _legacy_templating() else ctx
+        args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.
         if (
@@ -7929,7 +7937,7 @@ class Runtime:
                 raise ValueError("assert args must resolve to a dictionary")
             args = {**params, **{key: value for key, value in args.items() if key != "_variable_params"}}
         if name == "debug":
-            args = _omit_debug_args(args, self._legacy_omit_token if _legacy_templating() else None)
+            args = _omit_debug_args(args, self._debug_omit_token() if _legacy_templating() else None)
         authored = task.get("args") or {}
         self._executed_task_args = {**args, "that": authored["that"]} if name == "assert" and "that" in authored else args
         if name == "debug":
@@ -7961,8 +7969,8 @@ class Runtime:
                     val = ctx.get(key, self.vars.get(key))
                 val = _debug_var_value(val)
                 result = {"changed": False, key: val, "_ansible_verbose_always": True}
-                if self.on_result is None and self.pretty and key == "_ansible_verbose_always":
-                    # Keep the requested value out of the internal marker and raw result.
+                if self.on_result is None and self.pretty and key in ("_ansible_verbose_always", "_ansible_item_label"):
+                    # Keep the requested value when the executor writes a marker with the same name.
                     result = _ExecutorResult(result)
                     result.debug_display = (key, val)
                 return result

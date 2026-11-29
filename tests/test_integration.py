@@ -5670,6 +5670,29 @@ def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monke
     assert "censored marker-name fixture" not in proc.stdout + proc.stderr
 
 
+def test_standalone_debug_does_not_display_the_loop_label_as_the_requested_var(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    _ansible_item_label: requested value fixture
+  tasks:
+    - ansible.builtin.debug: {var: _ansible_item_label}
+      loop: [one]
+      loop_control:
+        label: label fixture
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "(item=label fixture)" in proc.stdout
+    assert '"_ansible_item_label": "requested value fixture"' in proc.stdout
+
+
 @pytest.mark.parametrize("verbosity", ['"2.0"', "0.5", "null"])
 def test_standalone_debug_matches_native_verbosity_conversion(tmp_path, monkeypatch, verbosity):
     playbook = f"""- hosts: localhost

@@ -5199,6 +5199,43 @@ def test_debug_omits_rendered_arguments(tmp_path, monkeypatch, use_strategy, nat
     assert recap == ("6", "0", "0", "0", "0", "0", "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ omit ~ '' }}"
+        verbosity: "{{ omit ~ '' }}"
+    - set_fact: {omit: ready}
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: ready}
+    - debug: {msg: "{{ omit }}"}
+""", use_strategy=use_strategy)
+    assert messages == ["Hello world!", "ready", "Hello world!"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core removes omit from rendered text")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg:
+          keep: "{{ omit }} "
+          drop: "{{ omit -}} "
+      register: result
+    - debug: {msg: "{{ result.msg | to_json }}"}
+""", use_strategy=use_strategy)
+    assert [json.loads(message) for message in messages] == [{"keep": " "}]
+
+
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
     from ansible.release import __version__
     from packaging.version import Version
