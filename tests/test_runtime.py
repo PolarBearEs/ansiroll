@@ -2238,6 +2238,58 @@ def test_delegated_template_keeps_deep_sibling_with_literal_marker(native_text):
     assert value["literal"] is literal
 
 
+@pytest.mark.parametrize("peer_depth", [None, 840], ids=["local-codec", "shallower-peer"])
+def test_delegated_template_deep_binding_uses_wire_nesting_budget(tmp_path, monkeypatch, peer_depth):
+    import struct
+    from ansiroll import runtime
+
+    if peer_depth is not None:
+        monkeypatch.setattr(runtime, "_INJECTED_WIRE_RECEIVE_DEPTH", peer_depth, raising=False)
+
+    nested = "leaf"
+    for _ in range(1200):
+        nested = [nested]
+    fixture = {"data": nested, "literal": runtime._UnsafeText("{{ fixture }}"),
+               "vault": runtime._UnavailableControllerVault(), "shallow": "ready"}
+    try:
+        json.loads(json.dumps({"t": "delegate", "vars": {"fixture": {"data": nested}}}, default=str))
+    except RecursionError:
+        supported = False
+    else:
+        supported = True
+
+    metadata = {}
+    values = runtime._delegate_vars({"fixture": fixture}, template_metadata=metadata)
+    with (tmp_path / "frame").open("w+b") as stream:
+        runtime._chan_send(stream.fileno(), {"t": "delegate", "vars": values, "template_metadata": metadata})
+        stream.seek(0)
+        size, = struct.unpack(">I", stream.read(4))
+        frame = json.loads(stream.read(size))
+    sent = frame["vars"]["fixture"]
+    assert sent["shallow"] == "ready"
+    assert sent["literal"] == "{{ fixture }}"
+    assert sent["vault"] is None
+    packed = frame["template_metadata"]["fixture"]
+    assert packed["unsafe_paths"] == [["literal"]]
+    errors = packed["errors"]
+    assert errors[-1] == [["vault"], runtime._CONTROLLER_VAULT_ERROR]
+    if supported and peer_depth is None:
+        assert len(errors) == 1
+        leaf = sent["data"]
+        for _ in range(1200):
+            leaf = leaf[0]
+        assert leaf == "leaf"
+    else:
+        assert len(errors) == 2
+        path, reason = errors[0]
+        assert path[0] == "data" and path[1:] == [0] * (len(path) - 1)
+        assert "RecursionError" in reason
+        leaf = sent
+        for key in path:
+            leaf = leaf[key]
+        assert leaf is None
+
+
 def test_delegated_template_scans_shared_registered_result_once(monkeypatch):
     from ansiroll import runtime
 

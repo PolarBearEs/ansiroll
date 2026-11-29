@@ -10629,14 +10629,75 @@ _SYNCHRONIZE_VARS = frozenset((
 ))
 
 
+# Packed values can sit inside a result frame, private_result, and loop_allitems.
+_WIRE_VALUE_ENVELOPE_DEPTH = 4
+# Bound capability probes even on a codec with no recursion guard.
+_WIRE_DEPTH_PROBE_LIMIT = 65536
+
+
+def _json_wire_depth(requested, *, decode_only=False):
+    """Find a supported container depth using the channel's JSON codec."""
+    def supported(depth):
+        try:
+            if decode_only:
+                wire = '{"x":' * depth + "null" + "}" * depth
+            else:
+                nested = None
+                for _ in range(depth):
+                    nested = {"x": nested}
+                wire = json.dumps(nested, default=str)
+            json.loads(wire)
+        except RecursionError:
+            return False
+        return True
+
+    if supported(requested):
+        return requested
+    low, high = 0, requested
+    while high - low > 1:
+        depth = (low + high) // 2
+        if supported(depth):
+            low = depth
+        else:
+            high = depth
+    return low
+
+
+def _json_wire_receive_depth():
+    # The controller can run under a different interpreter from its agent.
+    requested = max(1, min(sys.getrecursionlimit(), _WIRE_DEPTH_PROBE_LIMIT))
+    while True:
+        depth = _json_wire_depth(requested, decode_only=True)
+        if depth < requested or depth == _WIRE_DEPTH_PROBE_LIMIT:
+            return depth
+        requested = min(requested * 2, _WIRE_DEPTH_PROBE_LIMIT)
+
+
 def _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=None, unsafe_paths=None,
-                             on_bad_key=None):
+                             on_bad_key=None, *, envelope_depth=_WIRE_VALUE_ENVELOPE_DEPTH):
     """Keep each member's position and classify failures at its own path."""
-    def prepare(value, path):
+    peer_depth = globals().get("_INJECTED_WIRE_RECEIVE_DEPTH", _WIRE_DEPTH_PROBE_LIMIT)
+    depth_limit = max(1, min(512, sys.getrecursionlimit() // 2, peer_depth - envelope_depth))
+    depth_verified = False
+    path = []
+
+    def prepare(value):
+        nonlocal depth_limit, depth_verified
+        mapping = isinstance(value, (dict, _RawSnapshotMapping))
+        sequence = not mapping and isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList))
+        if (mapping or sequence) and len(path) >= depth_limit:
+            if not depth_verified:
+                requested = min(2 * depth_limit + envelope_depth, peer_depth)
+                supported = _json_wire_depth(requested)
+                depth_verified = supported < requested or requested == peer_depth
+                depth_limit = max(1, supported - envelope_depth)
+            if len(path) >= depth_limit:
+                # Some lazy cycles yield distinct wrappers on each access.
+                raise RecursionError("JSON wire nesting limit exceeded")
         if isinstance(value, _UnavailableControllerVault):
-            errors.append((path, _CONTROLLER_VAULT_ERROR))
+            errors.append((tuple(path), _CONTROLLER_VAULT_ERROR))
             return None, None
-        if isinstance(value, (dict, _RawSnapshotMapping)):
+        if mapping:
             keys = list(value)
             native_text_type = scalars[2] if scalars is not None else None
             if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
@@ -10659,9 +10720,9 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=Non
                 keys = supported_keys
                 wire_keys = [str(index) for index in range(len(keys))]
                 if keys:
-                    mapping_keys.append((path, encoded_keys))
+                    mapping_keys.append((tuple(path), encoded_keys))
             return {}, zip(wire_keys, keys)
-        if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
+        if sequence:
             indices = range(len(value))
             return [None] * len(indices), zip(indices, indices)
         value = _fail_on_undef(value)
@@ -10669,54 +10730,53 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=Non
             paths, scalar_types, native_text_type = scalars
             if native_text_type is not None and isinstance(value, native_text_type):
                 marker = _wire_mapping_key(value, native_text_type)
-                paths.append((path, marker))
+                paths.append((tuple(path), marker))
                 return marker["native_text"][0], None
             if isinstance(value, scalar_types):
-                paths.append((path, _encode_delegated_key(value)))
+                paths.append((tuple(path), _encode_delegated_key(value)))
                 return None, None
         if unsafe_paths is not None and _needs_template_literal_marker(value):
-            unsafe_paths.append(path)
+            unsafe_paths.append(tuple(path))
         return value, None
 
-    result, children = prepare(value, ())
+    result, children = prepare(value)
     if children is None:
         return result
     active = {id(value)}
-    stack = [(value, (), result, children)]
-    depth_limit = sys.getrecursionlimit()
+    stack = [(value, result, children)]
     # Preserve depth-first resolution without consuming Python stack frames
     # for each nesting level in an otherwise JSON-compatible binding.
     while stack:
-        source, path, encoded, children = stack[-1]
+        source, encoded, children = stack[-1]
         for wire_key, key in children:
-            member_path = (*path, wire_key)
+            path.append(wire_key)
             member, descendants = None, None
             try:
-                # A lazy view can create a fresh wrapper each time a cycle is read.
-                if len(stack) >= depth_limit:
-                    raise RecursionError("maximum recursion depth exceeded")
                 value = source[key]
                 if id(value) in active:
                     raise ValueError("Circular reference detected")
-                member, descendants = prepare(value, member_path)
+                member, descendants = prepare(value)
             except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
-                errors.append((member_path, str(error)))
+                errors.append((tuple(path), str(error)))
             except jinja2.UndefinedError as error:
                 if error.__cause__ is None:
-                    undefined.append(member_path)
+                    undefined.append(tuple(path))
                 else:
                     # Native Ansible chains a deferred template error to its cause.
-                    errors.append((member_path, str(error.__cause__)))
+                    errors.append((tuple(path), str(error.__cause__)))
             except Exception as error:
-                errors.append((member_path, "%s: %s" % (type(error).__name__, error)))
+                errors.append((tuple(path), "%s: %s" % (type(error).__name__, error)))
             encoded[wire_key] = member
             if descendants is not None:
                 active.add(id(value))
-                stack.append((value, member_path, member, descendants))
+                stack.append((value, member, descendants))
                 break
+            path.pop()
         else:
             active.remove(id(source))
             stack.pop()
+            if path:
+                path.pop()
     return result
 
 
@@ -10778,14 +10838,15 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+                          on_bad_key=None, envelope_depth=_WIRE_VALUE_ENVELOPE_DEPTH):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
-                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
+                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key,
+                                     envelope_depth=envelope_depth)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -11226,7 +11287,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             # resolve the same context a second time.
             if metadata is not None:
                 plain_containers.clear()
-                packed = _pack_delegated_value(value, preserve_scalars=True)
+                packed = _pack_delegated_value(value, preserve_scalars=True, envelope_depth=2)
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
                     metadata[key] = packed
@@ -11238,7 +11299,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=literal_data or (unavailable_vault and eager_snapshot))
+                    preserve_unsafe=literal_data or (unavailable_vault and eager_snapshot), envelope_depth=2)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:

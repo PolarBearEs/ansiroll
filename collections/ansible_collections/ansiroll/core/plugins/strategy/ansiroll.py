@@ -1600,7 +1600,12 @@ class StrategyModule(StrategyBase):
             self._local_rt = None
 
     def _agent_header(self, host, hv, become_pass):
+        from ansiroll.runtime import _json_wire_receive_depth
+
+        if not hasattr(self, "_wire_receive_depth"):
+            self._wire_receive_depth = _json_wire_receive_depth()
         return (self._var_header(host, hv, become_pass)
+                + "_INJECTED_WIRE_RECEIVE_DEPTH = %r\n" % self._wire_receive_depth
                 + "_INJECTED_DELEGATE_ON_TARGET = %r\n" % bool(self._delegate_on_target)
                 + "_INJECTED_SKIP_RUN_ONCE = %r\n"
                 % (host.name != getattr(self, "_first_host_name", host.name))
