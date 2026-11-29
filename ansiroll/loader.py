@@ -504,7 +504,9 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     key_scope = {key: _tag_untrusted(value, template_syntax_only=True) if isinstance(value, str) else value
                  for key, value in variables.items()}
     key_scope["__ansiroll_controller_config"] = {
-        key: getattr(C, key) for key in ("DEFAULT_JINJA2_NATIVE", "STRING_TYPE_FILTERS") if hasattr(C, key)
+        key: getattr(C, key)
+        for key in ("DEFAULT_JINJA2_NATIVE", "DEFAULT_NULL_REPRESENTATION", "STRING_TYPE_FILTERS")
+        if hasattr(C, key)
     }
     pending = [(source, (), None, ())]
     scope = {}

@@ -193,7 +193,7 @@ def test_padded_inline_collections_reject_undefined_members(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("legacy_native", [False, True])
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
-def test_padded_inline_key_views_match_core(tmp_path, monkeypatch, use_strategy, legacy_native):
+def test_padded_inline_mapping_views_match_core(tmp_path, monkeypatch, use_strategy, legacy_native):
     if MODERN_TEMPLATING and legacy_native:
         pytest.skip("modern Core has a single mode")
     if not MODERN_TEMPLATING:
@@ -204,9 +204,11 @@ def test_padded_inline_key_views_match_core(tmp_path, monkeypatch, use_strategy,
   gather_facts: false
   tasks:
     - set_fact:
-        labels: "{{ {'prod': 'unused'}.keys() }} "
+        labels: "{{ {'prod': 'ready'}.keys() }} "
+        pairs: "{{ {'prod': 'ready'}.items() }} "
+        values: "{{ {'prod': 'ready'}.values() }} "
     - debug:
-        msg: "{{ labels | list | to_json }}"
+        msg: "{{ [labels | list, pairs | list, values | list] | to_json }}"
 """, use_strategy=use_strategy)
 
 

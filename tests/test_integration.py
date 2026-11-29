@@ -5279,6 +5279,45 @@ def test_timeout_vars_file_retains_role_defaults_for_alternate_selector_arm(tmp_
     assert called == [("ansible.builtin.setup", {"gather_timeout": 45})]
 
 
+def test_controller_timeout_tracks_branch_selected_by_configured_null_text(tmp_path, monkeypatch):
+    from ansible import constants as C
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    monkeypatch.setattr(C, "DEFAULT_NULL_REPRESENTATION", "NULL")
+    monkeypatch.setenv("ANSIROLL_TIMEOUT_SUFFIX", "x")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(json.dumps([{
+        "hosts": "localhost",
+        "vars": {"nullable": None, "key": "{{ nullable }}\n", "first": 23, "second": 80},
+        "gather_timeout": (
+            "{{ (first if key == 'NULL' else second) + (lookup('env', 'ANSIROLL_TIMEOUT_SUFFIX') | length) }}"
+        ),
+        "tasks": [],
+    }]))
+    source, _ = compile_playbook(str(playbook))
+    plan = _compiled_plays(source, tmp_path)[0]
+    legacy = _core_version() < (2, 19)
+    selected, unused = ("first", "second") if legacy else ("second", "first")
+    assert plan["gather_timeout"] == (24 if legacy else 81)
+
+    for name in (selected, unused):
+        frames = []
+        calls = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"},
+                          extra_vars={name: 45}, on_result=frames.append)
+        monkeypatch.setattr(
+            runtime, "run_module", lambda action, args, **kwargs: calls.append((action, args)) or {"ansible_facts": {}}
+        )
+        runtime.run_play(plan)
+        if name == unused:
+            assert calls == [("ansible.builtin.setup", {"gather_timeout": plan["gather_timeout"]})]
+        else:
+            assert not calls
+            assert "cannot be rendered before setup" in frames[0]["result"]["msg"]
+
+
 def test_controller_timeout_uses_local_computed_key_invalidation(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIROLL_TIMEOUT_SUFFIX", "x")
     playbook = tmp_path / "play.yml"

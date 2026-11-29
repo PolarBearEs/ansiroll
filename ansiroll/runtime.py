@@ -30,7 +30,7 @@ import hashlib
 import re
 import shlex
 from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections.abc import Generator, ItemsView, KeysView, MappingView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
@@ -3770,7 +3770,7 @@ def _finalize_legacy_inline_segment(context, value):
 
 
 def _finalize_padded_legacy_segment(context, value):
-    if isinstance(value, (range, KeysView, type({}.keys()))):
+    if isinstance(value, (range, MappingView)):
         value = list(value)
     return _finalize_legacy_inline_segment(context, value)
 
@@ -3784,7 +3784,7 @@ def _modern_inline_collection(value, seen):
             _modern_inline_collection(key, seen): _modern_inline_collection(member, seen)
             for key, member in value.items() if not isinstance(member, _Omit)
         }
-    elif isinstance(value, (list, tuple, KeysView, type({}.keys()))):
+    elif isinstance(value, (list, tuple, MappingView)):
         result = [_modern_inline_collection(member, seen) for member in value if not isinstance(member, _Omit)]
     elif isinstance(value, _Omit):
         # Omit mapping keys survive, using Core's representation in text.
