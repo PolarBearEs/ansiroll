@@ -74,6 +74,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_DEBUG_ARGUMENTS_TEMPLATE = "__ansiroll_debug_arguments_template"
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 
@@ -101,7 +102,7 @@ def _vars_snapshot(ctx):
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LOOP_CONTROL_TEMPLATE}
+                _LOOP_CONTROL_TEMPLATE, _DEBUG_ARGUMENTS_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -183,6 +184,7 @@ class _Omit(str):
 
 
 _OMIT = _Omit("__omit_place_holder__ansiroll")
+_STANDALONE_LEGACY_OMIT = None
 
 
 class _FactKeyTemplate(str):
@@ -1296,10 +1298,13 @@ def _setup_omit(args):
 
 
 def _omit_debug_args(args, legacy_token):
+    compare_legacy_text = legacy_token is not None and (
+        legacy_token is not _OMIT or legacy_token is _STANDALONE_LEGACY_OMIT
+    )
+
     def omitted(value):
-        return isinstance(value, _Omit) or value is _KEYWORD_OMIT or (
-            legacy_token is not None and legacy_token is not _OMIT
-            and isinstance(value, str) and value == legacy_token)
+        return (isinstance(value, _Omit) or value is _KEYWORD_OMIT
+                or compare_legacy_text and isinstance(value, str) and value == legacy_token)
 
     def clean(value):
         if isinstance(value, dict):
@@ -5082,7 +5087,8 @@ class _Templater:
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
                     result = result == "True"
-            if loop_control and isinstance(result, str) and not isinstance(result, _Omit):
+            debug_arguments = file_newline is None and ctx.get(_DEBUG_ARGUMENTS_TEMPLATE)
+            if (loop_control or debug_arguments) and isinstance(result, str) and not isinstance(result, _Omit):
                 missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
                 if missing > 0:
                     result = type(result)(result + "\n" * missing)
@@ -5264,8 +5270,7 @@ class Runtime:
         self._play_var_names = set()
         self._replayed_play_vars = {}
         self._initial_host_vars = self._task_host_vars()
-        self._legacy_omit_token = self._initial_host_vars.get("omit", _OMIT)
-        self._standalone_debug_omit = None
+        self._legacy_omit_token = _STANDALONE_LEGACY_OMIT or self._initial_host_vars.get("omit", _OMIT)
         self._vars_file_host_vars = self._initial_host_vars
         self.python = python or sys.executable
         self.check_mode = check_mode
@@ -5383,6 +5388,8 @@ class Runtime:
         # Ansible ranks playbook_dir above play, block and task vars, set_fact and registers.
         if self._playbook_dir:
             ctx["playbook_dir"] = self._playbook_dir
+        if _STANDALONE_LEGACY_OMIT is not None:
+            ctx["omit"] = _STANDALONE_LEGACY_OMIT
 
     def _store_register(self, task, result):
         name = task.get("register")
@@ -6631,11 +6638,9 @@ class Runtime:
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
         special = task.get("special")
-        if special == "set_fact" and _legacy_templating():
+        if special in ("set_fact", "debug") and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
-        elif special == "debug" and _legacy_templating():
-            higher_vars["omit"] = self._debug_omit_token()
         ctx.pop(_HIGH_VARS_KEY, None)
         ctx.pop(_INCLUDE_PARAMS_KEY, None)
         task_vars = {key: value for key, value in (task.get("vars") or {}).items()
@@ -7901,14 +7906,6 @@ class Runtime:
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
-    def _debug_omit_token(self):
-        if self.on_result is not None:
-            return self._legacy_omit_token
-        if self._standalone_debug_omit is None:
-            # Legacy Core compares rendered strings to its generated token.
-            self._standalone_debug_omit = _Omit("__omit_place_holder__" + os.urandom(20).hex())
-        return self._standalone_debug_omit
-
     def _run_special(self, special, task, ctx, become=False, args_cache=None):
         name = special.split(".")[-1]
         if name == "set_fact":
@@ -7917,8 +7914,11 @@ class Runtime:
         if name == "assert":
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
-        # Modern debug arguments share keyword rendering's native omit and text behavior.
-        args_ctx = self._check_mode_template_context(ctx) if name == "debug" and not _legacy_templating() else ctx
+        args_ctx = ctx
+        if name == "debug" and not _legacy_templating():
+            # Use native keyword segments while retaining authored message newlines.
+            args_ctx = self._check_mode_template_context(ctx)
+            args_ctx[_DEBUG_ARGUMENTS_TEMPLATE] = True
         args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.
@@ -7937,7 +7937,7 @@ class Runtime:
                 raise ValueError("assert args must resolve to a dictionary")
             args = {**params, **{key: value for key, value in args.items() if key != "_variable_params"}}
         if name == "debug":
-            args = _omit_debug_args(args, self._debug_omit_token() if _legacy_templating() else None)
+            args = _omit_debug_args(args, self._legacy_omit_token if _legacy_templating() else None)
         authored = task.get("args") or {}
         self._executed_task_args = {**args, "that": authored["that"]} if name == "assert" and "that" in authored else args
         if name == "debug":

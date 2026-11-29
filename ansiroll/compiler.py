@@ -54,6 +54,8 @@ _FOOTER = '''
 
 if __name__ == "__main__":
     import sys as _sys
+    if _legacy_templating():
+        _STANDALONE_LEGACY_OMIT = _OMIT = _Omit("__omit_place_holder__" + os.urandom(20).hex())
     _host = globals().get("_INJECTED_HOST") or os.environ.get("ANSIROLL_HOST", _ANSIROLL_HOST)
     _host_vars = {"inventory_hostname": _host}
     _host_vars.update(_BAKED_GROUP_VARS)

@@ -5209,6 +5209,9 @@ def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_
     - debug:
         msg: "{{ omit ~ '' }}"
         verbosity: "{{ omit ~ '' }}"
+    - set_fact: {saved: "x{{ omit }}"}
+    - debug: {msg: "{{ saved[1:] }}"}
+      when: saved == ('x' ~ omit)
     - set_fact: {omit: ready}
 - hosts: localhost
   gather_facts: false
@@ -5216,7 +5219,7 @@ def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_
     - debug: {msg: ready}
     - debug: {msg: "{{ omit }}"}
 """, use_strategy=use_strategy)
-    assert messages == ["Hello world!", "ready", "Hello world!"]
+    assert messages == ["Hello world!", "Hello world!", "ready", "Hello world!"]
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core removes omit from rendered text")
@@ -5232,8 +5235,14 @@ def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
           drop: "{{ omit -}} "
       register: result
     - debug: {msg: "{{ result.msg | to_json }}"}
+    - debug:
+        msg: |
+          status: {{ 42 }}
+      register: status
+    - debug: {msg: "status length={{ status.msg | length }}"}
 """, use_strategy=use_strategy)
-    assert [json.loads(message) for message in messages] == [{"keep": " "}]
+    assert json.loads(messages[0]) == {"keep": " "}
+    assert messages[1:] == ["status: 42\n", "status length=11"]
 
 
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
