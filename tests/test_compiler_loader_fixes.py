@@ -371,6 +371,11 @@ def test_legacy_native_linked_source_keeps_literal_path_when_padding_cannot_conv
     assert not _linked_role_source_matches(pattern, "sites/chosen")
     assert not _linked_role_source_matches(pattern, "other/unrelated ")
 
+    _, literal_patterns = _linked_role_source_patterns("{{ 'sites/config' }} ")
+    (_, literal_pattern), = literal_patterns
+    assert _linked_role_source_matches(literal_pattern, "sites/config ")
+    assert not _linked_role_source_matches(literal_pattern, "sites/config")
+
 
 def test_compile_dynamic_role_source_keeps_a_reachable_parent_path(tmp_path):
     _write(tmp_path, {"pb.yml": """

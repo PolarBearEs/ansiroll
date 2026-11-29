@@ -3965,12 +3965,12 @@ def _role_source_prefix_parts(node):
         yield None
 
 
-def _legacy_native_source_variant(path):
+def _legacy_native_source_variant(path, src):
     from .runtime import _legacy_padded_expression_value
 
     prefix, dynamic, _ = path.partition("\0")
     if not dynamic:
-        return _legacy_padded_expression_value(path, {})
+        return _legacy_padded_expression_value(path, src, {})
     return "\0" if _legacy_native_source_can_convert(prefix) else path
 
 
@@ -4563,7 +4563,7 @@ def _linked_role_source_patterns(src):
     if _legacy_native_source_padding_is_optional(src):
         # Legacy native conversion can remove authored padding and reconstruct
         # quotes after parsing the expression's rendered value.
-        paths = map(_legacy_native_source_variant, paths)
+        paths = (_legacy_native_source_variant(path, src) for path in paths)
     patterns = []
     for candidate in dict.fromkeys(_with_inline_newlines(src, path) for path in paths if isinstance(path, str)):
         if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
