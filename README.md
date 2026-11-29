@@ -50,6 +50,12 @@ The Python output and manifest need distinct destinations. If the filesystem
 only reveals an alias when creating a file, the compiler rejects it before
 writing data and may leave an empty output file.
 
+If the system cannot distinguish two non-append diagnostic handles with the
+same file, status flags, and offset, the compiler replays them as a single
+stream. This keeps the messages in order even if independent writes would
+have overlapped. Both handles advance past the replayed messages so later
+diagnostics follow them.
+
 When overwriting files on a filesystem that requires truncation at open time,
 the compiler uses Linux `/proc/self/fd` to reopen the validated file. If the
 initial create-open fails, this retry requires a file owned by the compiler's
