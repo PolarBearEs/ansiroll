@@ -23,6 +23,7 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+from tests import ansible_playbook_command
 
 pytest.importorskip("ansible")
 
@@ -2369,6 +2370,223 @@ class ActionModule(ActionBase):
 """, "-i", str(inventory))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "synthetic-fixture-password" not in result.stdout + result.stderr
+
+
+def test_controller_synchronize_replays_native_diagnostics(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 20):
+        pytest.skip("native controller diagnostics in this test require Core 2.20")
+    plugins = tmp_path / "action_plugins"
+    plugins.mkdir()
+    (plugins / "synchronize.py").write_text("""from ansible.errors import AnsibleError
+from ansible.plugins.action import ActionBase
+from ansible.utils.display import Display
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        if self._task.args.get("fail"):
+            try:
+                raise ValueError("controller diagnostic inner failure")
+            except ValueError as ex:
+                raise AnsibleError("controller diagnostic outer failure") from ex
+        display = Display()
+        display.warning("controller diagnostic warning", obj=self._task.get_ds(),
+                        help_text="controller diagnostic warning help")
+        display.deprecated("controller diagnostic deprecation", collection_name="sample.fixture",
+                           version="9.0", obj=self._task.get_ds())
+        return {"changed": False}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - synchronize: {}
+    - synchronize: {fail: true}
+"""
+    env = {"ANSIBLE_DEPRECATION_WARNINGS": "1", "ANSIBLE_DISPLAY_TRACEBACK": "never"}
+    linear = _run_strategy_play(tmp_path, playbook, environment={**env, "ANSIBLE_STRATEGY": "linear"}, timeout=90)
+    compiled = _run_strategy_play(tmp_path, playbook, environment=env, timeout=90)
+    assert linear.returncode == compiled.returncode == 2, compiled.stdout + compiled.stderr
+
+    def diagnostic(output, prefix):
+        match = re.search(r"(?m)^" + re.escape(prefix) + r".*\nOrigin: [^\n]+", output)
+        assert match, output
+        return match.group()
+
+    assert diagnostic(compiled.stderr, "[WARNING]: controller diagnostic warning") == diagnostic(
+        linear.stderr, "[WARNING]: controller diagnostic warning")
+    assert "controller diagnostic warning help\n" in compiled.stderr
+    assert diagnostic(compiled.stderr, "[DEPRECATION WARNING]: controller diagnostic deprecation") == diagnostic(
+        linear.stderr, "[DEPRECATION WARNING]: controller diagnostic deprecation")
+    prefix = "[ERROR]: Task failed: controller diagnostic outer failure: controller diagnostic inner failure"
+    assert diagnostic(compiled.stdout, prefix) == diagnostic(linear.stdout, prefix)
+
+
+def test_controller_conditional_and_loop_failures_report_native_primary_error(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 21):
+        pytest.skip("requires native unified task results")
+    plugins = tmp_path / "action_plugins"
+    plugins.mkdir()
+    (plugins / "synchronize.py").write_text("""from ansible.plugins.action import ActionBase
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        if self._task.args.get("success"):
+            return {"changed": False}
+        return {"failed": True, "msg": "fixture action error", "fixture": "value"}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - synchronize: {success: true}
+      failed_when: true
+      ignore_errors: true
+    - synchronize: {}
+      failed_when: true
+      ignore_errors: true
+      register: explicit
+    - synchronize: {}
+      failed_when: absent_fixture_condition
+      ignore_errors: true
+      register: invalid
+    - synchronize: {}
+      loop: [fixture-item]
+      ignore_errors: true
+    - assert:
+        that:
+          - explicit.msg == 'fixture action error'
+          - invalid.msg == 'fixture action error'
+"""
+    native_headlines = None
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIBLE_DISPLAY_TRACEBACK": "never",
+        }, timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        errors = re.findall(r"(?m)^\[ERROR\]: .*$", result.stdout)
+        assert len(errors) == 4, errors
+        if native_headlines is None:
+            native_headlines = errors[:2]
+        else:
+            assert errors[:2] == native_headlines
+        assert all("A 'failed_when' expression evaluated to 'True'." in error for error in errors[:2])
+        assert "A 'failed_when' expression failed" in errors[2]
+        assert "absent_fixture_condition" in errors[2]
+        assert "fixture action error" in errors[3]
+
+
+def test_controller_diagnostic_round_trip_preserves_linked_and_grouped_events():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    event = messages.Event(
+        msg="outer",
+        chain=messages.EventChain(msg_reason="cause", traceback_reason="previous", event=messages.Event(msg="inner")),
+        events=(messages.Event(msg="grouped"),),
+    )
+    deprecator = messages.PluginInfo(resolved_name="sample.fixture.action", type=messages.PluginType.ACTION)
+    result = {"failed": True, "exception": messages.ErrorSummary(event=event),
+              "warnings": [messages.WarningSummary(event=event)],
+              "deprecations": [messages.DeprecationSummary(event=event, deprecator=deprecator, version="9.0")]}
+    encoded = strategy._encode_controller_diagnostics(result)
+    wire = json.loads(json.dumps(encoded))
+
+    callback = strategy._restore_callback_diagnostics(SimpleNamespace(), {"failed": True}, wire)
+    assert callback == result
+    assert isinstance(result["exception"], messages.ErrorSummary)
+
+
+def test_controller_callback_restores_only_diagnostics_on_actual_loop_items():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    task = SimpleNamespace(loop=[0])
+    data = {"results": [{"warnings": 1}]}
+    assert strategy._restore_callback_diagnostics(task, data) == data
+
+    results = {"results": [{"results": [{"warnings": 1}]}]}
+    diagnostics = {"0": {"summaries": {"warnings": [{"event": {"msg": "fixture warning"}}]}}}
+    restored = strategy._restore_callback_diagnostics(task, results, loop_diagnostics=diagnostics)
+    assert restored["results"] == [{**data, "warnings": [
+        messages.WarningSummary(event=messages.Event(msg="fixture warning")),
+    ]}]
+    assert results == {"results": [data]}
+
+
+def test_controller_callback_restores_legacy_captured_error_event():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    diagnostics = {"exception": {"event": {"msg": "fixture error"}, "error_type": "legacy controller class"}}
+
+    restored = strategy._restore_callback_diagnostics(SimpleNamespace(), {"failed": False}, diagnostics)
+    assert restored["exception"] == messages.ErrorSummary(event=messages.Event(msg="fixture error"))
+
+
+def test_controller_callback_preserves_loop_and_index_bindings():
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    task = SimpleNamespace(loop=[0])
+    diagnostics = {
+        "exception": {"event": {"msg": "fixture error"}},
+        "deprecations": [{"event": {"msg": "fixture deprecation"}}],
+        "warnings": [{"event": {"msg": "fixture warning"}}],
+    }
+    item = _loop_item_result(_ExecutorResult({}, callback_diagnostics=diagnostics),
+                             _LoopItem("exception", "original item", "deprecations", 0, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+    restored = strategy._restore_callback_diagnostics(
+        task, frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
+
+    assert restored["results"] == [{**item, "warnings": [messages.WarningSummary(event=messages.Event(
+        msg="fixture warning",
+    ))]}]
+
+
+def test_controller_callback_uses_executor_loop_names(monkeypatch):
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    raw_result = {"ansible_loop_var": "warnings", "warnings": ["fixture warning"]}
+    warnings = [{"event": {"msg": "fixture warning", "help_text": "fixture help"}}]
+    result = _ExecutorResult(raw_result, callback_diagnostics={"warnings": warnings})
+    item = _loop_item_result(result, _LoopItem("item", "original item", None, None, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+
+    restored = strategy._restore_callback_diagnostics(
+        SimpleNamespace(loop=[0]), frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
+    assert restored["results"][0]["warnings"] == [messages.WarningSummary(
+        event=messages.Event(msg="fixture warning", help_text="fixture help"),
+    )]
+    assert restored["results"][0]["ansible_loop_var"] == "warnings"
+
+
+def test_controller_diagnostic_replay_tolerates_malformed_module_deprecation_metadata():
+    pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    result = {"deprecations": [
+        {"msg": "legacy warning", "version": 2.3},
+        {"event": {"msg": "malformed metadata"}, "deprecator": "broken"},
+        {"event": {"msg": "missing plugin name"}, "deprecator": {"type": "ACTION"}},
+    ]}
+
+    restored = strategy._restore_callback_diagnostics(SimpleNamespace(), result)
+
+    assert [item.event.msg for item in restored["deprecations"]] == [
+        "legacy warning", "malformed metadata", "missing plugin name",
+    ]
+    assert restored["deprecations"][-1].deprecator is None
 
 
 def test_controller_synchronize_uses_check_mode_from_include_apply(tmp_path):
@@ -5923,6 +6141,122 @@ def test_strategy_reports_runtime_created_controller_source_close_error(tmp_path
     assert result == {"error": "could not read controller source %r: mocked close error" % str(source)}
 
 
+def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.parsing.vault import VaultLib, VaultSecret
+    from ansiroll.loader import _linked_role_source_patterns
+
+    strategy = _load_strategy_module()
+    root = tmp_path / "playbook"
+    root.mkdir()
+    (root / "nested").mkdir()
+    inside = root / "archive-live.zip"
+    inside.write_bytes(b"inside")
+    unrelated = root / "unrelated.zip"
+    secret = VaultSecret(b"synthetic-test-password")
+    unrelated.write_bytes(VaultLib([("default", secret)]).encrypt(b"unrelated", secret=secret))
+    outside = tmp_path / "archive-outside.zip"
+    outside.write_bytes(b"outside")
+    alias = root / "archive-linked.zip"
+    alias.symlink_to(outside)
+    loader = DataLoader()
+    loader.set_basedir(str(root))
+    loader.set_vault_secrets([("default", secret)])
+    task = SimpleNamespace(_loader=loader, action="unarchive", get_search_path=lambda: [str(root)])
+    read = strategy.StrategyModule._read_controller_source
+    patterns = [pattern for _, pattern in _linked_role_source_patterns(
+        str(tmp_path) + "/{{ directories }}archive-{{ name }}.zip", allow_absolute=True)[1]]
+
+    def read_archive(path, decrypt=True):
+        return read(str(path), role_task=task, archive_decrypt=decrypt, archive_patterns=patterns)
+
+    assert base64.b64decode(read_archive(inside, decrypt=False)["data"]) == b"inside"
+    assert "does not match the task's src" in read_archive(unrelated)["error"]
+    assert "does not match the task's src" in read_archive(root / "nested" / ".." / inside.name)["error"]
+    for path in (outside, alias):
+        result = read_archive(path)
+        assert "outside its task's source directories" in result["error"]
+
+
+@pytest.mark.parametrize("requested_path", ["files/unlisted.zip", "./files/first.zip"])
+@pytest.mark.parametrize("selector", ["loop", "conditional"])
+def test_strategy_denies_archive_outside_exact_paths_before_lookup(monkeypatch, requested_path, selector):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(
+        _vault=SimpleNamespace(secrets=[object()]),
+        path_dwim_relative_stack=lambda *_: pytest.fail("denied archive reached source lookup"),
+    ))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip", "files/second.zip"], "loop_var": "archive_path"}
+    expected = node["loop"]
+    if selector == "conditional":
+        node["args"]["src"] = "{{ 'files/first.zip' if selected else 'files/second.zip' }}"
+        node["loop"] = None
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    patterns = node["_live_archive_source_patterns"]
+    assert patterns == expected
+
+    result = _load_strategy_module().StrategyModule._read_controller_source(
+        requested_path, role_task=task, archive_decrypt=True, archive_patterns=patterns)
+    assert "does not match the task's src" in result["error"]
+
+
+def test_strategy_does_not_schedule_live_archive_for_unresolved_literal_loop_binding(monkeypatch):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip"], "loop_var": "{{ selected_loop_variable }}"}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+
+    loader._bake_sources(node, task, ".", controller_execution=True)
+
+    assert "_live_archive_source_patterns" not in node
+
+
+def test_strategy_checks_wildcard_archive_spelling_before_source_lookup(monkeypatch):
+    from ansible.errors import AnsibleError
+    from ansiroll import loader
+
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "./archives/{{ name }}.zip"}}
+    requested = []
+
+    def lookup_source(search_path, subdir, path):
+        requested.append(path)
+        raise AnsibleError("mock source is absent")
+
+    task = SimpleNamespace(
+        _loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()]), path_dwim_relative_stack=lookup_source),
+        action="unarchive", get_search_path=lambda: [],
+    )
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    read = _load_strategy_module().StrategyModule._read_controller_source
+    for path in ("./archives/fixture.zip", "archives/fixture.zip"):
+        assert "error" in read(path, role_task=task, archive_decrypt=False,
+                               archive_patterns=node["_live_archive_source_patterns"])
+    assert requested == ["./archives/fixture.zip"]
+
+
+@pytest.mark.parametrize(("index_var", "loop", "expected"), [
+    ("archive_index", ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ({"__ansiroll_unsafe__": "archive_index"}, ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ("{{ index_name }}", ["first", "second"], None),
+    ("archive_index", "{{ entries }}", None),
+])
+def test_strategy_live_archive_policy_uses_only_known_loop_indices(monkeypatch, index_var, loop, expected):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "archives/{{ archive_index }}.zip"},
+            "loop": loop, "loop_var": "item", "index_var": index_var}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    assert node.get("_live_archive_source_patterns") == expected
+
+
 @pytest.mark.parametrize("action", ["copy", "template"])
 def test_strategy_preserves_runtime_created_source_mode(tmp_path, action):
     delegation = "      delegate_to: localhost" if action == "template" else ""
@@ -6024,7 +6358,8 @@ def test_strategy_controller_only_play_uses_controller_python(tmp_path):
     assert "controller only" in proc.stdout
 
 
-def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="localhost,", timeout=None):
+def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="localhost,", timeout=None,
+                       command=("ansible-playbook",)):
     path = tmp_path / "play.yml"
     path.write_text(playbook)
     env = os.environ.copy()
@@ -6034,7 +6369,7 @@ def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="l
     env["ANSIBLE_NOCOLOR"] = "1"
     env.update(environment or {})
     return subprocess.run(
-        ["ansible-playbook", "-i", inventory, str(path), *args],
+        [*command, "-i", inventory, str(path), *args],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -7281,6 +7616,178 @@ def test_strategy_captures_env_from_host_selected_vars_file(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def test_strategy_agent_receives_only_its_selected_vars_file(tmp_path, monkeypatch):
+    from ansible.inventory.manager import InventoryManager
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook import Playbook
+    from ansible.vars.manager import VariableManager
+
+    names = ("alpha", "beta")
+    monkeypatch.setenv("ANSIROLL_TEST_PROFILE_SHADOWED", "lookup-value-shadowed")
+    monkeypatch.setenv("ANSIROLL_TEST_PROFILE_DEFAULT", "lookup-value-default")
+    for name in (*names, "fallback"):
+        key = f"ANSIROLL_TEST_PROFILE_{name.upper()}"
+        monkeypatch.setenv(key, f"lookup-value-{name}")
+        (tmp_path / f"profile-{name}.yml").write_text(
+            f'profile_value: "file-value-{name}"\nprofile_lookup: "{{{{ lookup(\'env\', \'{key}\') }}}}"\n')
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  connection: local
+  vars:
+    profile_lookup: "{{ lookup('env', 'ANSIROLL_TEST_PROFILE_SHADOWED') }}"
+    default_lookup: "{{ lookup('env', 'ANSIROLL_TEST_PROFILE_DEFAULT') }}"
+  vars_files: ['profile-{{ inventory_hostname | default("fallback") }}.yml']
+  tasks:
+    - command: /bin/true
+""")
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    inventory = InventoryManager(loader=loader, sources="alpha,beta,")
+    manager = VariableManager(loader=loader, inventory=inventory)
+    play = Playbook.load(str(playbook), variable_manager=manager, loader=loader).get_plays()[0]
+    strategy_type = _load_strategy_module().StrategyModule
+    strategy = strategy_type.__new__(strategy_type)
+    strategy._cur_play = play
+    strategy._loader = loader
+    strategy._variable_manager = manager
+    strategy._delegate_on_target = strategy._check_mode = strategy._diff_mode = False
+    source, _, task_map = strategy._compile(play, manager.get_vars(play=play), None)
+    monkeypatch.setattr(strategy, "_resolve_become_password", lambda *args: None)
+    monkeypatch.setattr(strategy, "_pump", lambda *args, **kwargs: False)
+    for name in names:
+        payloads = []
+        monkeypatch.setattr(strategy, "_open_channel", lambda *args: SimpleNamespace(
+            send_blob=payloads.append, close=lambda: None))
+        assert not strategy._run_host(inventory.get_host(name), source, task_map, None, False)
+        payload, = payloads
+        plan, = _compiled_plays(payload, tmp_path)
+        combined = payload + json.dumps(plan)
+        assert "lookup-value-shadowed" not in combined
+        assert "lookup-value-default" in combined
+        for candidate in (*names, "fallback"):
+            assert (f"file-value-{candidate}" in combined) == (candidate == name)
+            assert (f"lookup-value-{candidate}" in combined) == (candidate == name)
+
+
+def test_strategy_vars_file_serialization_preserves_nested_text_trust(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+
+    loader = DataLoader()
+    source = tmp_path / "vars.yml"
+    source.write_text("checks: [!unsafe ordinary-data, authored-text]\n")
+    try:
+        variables = loader.load_from_file(str(source), trusted_as_template=True)
+    except TypeError:
+        variables = loader.load_from_file(str(source))
+    blob = _load_strategy_module()._json_blob(variables, [], play_scope=True)
+    assert json.loads(blob)["checks"] == [{"__ansiroll_unsafe__": "ordinary-data"}, "authored-text"]
+
+
+@pytest.mark.parametrize("play_scope", [False, True], ids=["startup", "refresh"])
+def test_controller_snapshot_keeps_unavailable_vault_members_lazy(monkeypatch, play_scope):
+    from ansible.errors import AnsibleError
+
+    from ansiroll import runtime
+
+    try:
+        from ansible.parsing.vault import EncryptedString
+    except ImportError:
+        from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode as EncryptedString
+
+        unavailable = EncryptedString("inert")
+        readable = EncryptedString("inert-literal")
+        unavailable.vault = readable.vault = object()
+    else:
+        unavailable = EncryptedString(ciphertext="inert")
+        readable = EncryptedString(ciphertext="inert-literal")
+
+    literal = "literal {# note #}"
+
+    def mock_text(value):
+        if value._ciphertext in ("inert-literal", b"inert-literal"):
+            return literal
+        raise AnsibleError("synthetic unavailable value")
+
+    monkeypatch.setattr(EncryptedString, "__str__", mock_text)
+    source = {"profile": {"setting": "readable", "unavailable": unavailable}, "top": unavailable, "literal": readable}
+    serialized = _load_strategy_module()._json_blob(source, [], play_scope=play_scope, preserve_vault=True)
+    wire = json.loads(serialized)
+    assert wire["literal"] == {"__ansiroll_unsafe__": literal}
+    values = runtime._decode_controller_vars_file_values(wire)
+
+    assert runtime.Runtime({}, "", {}).template(values["profile"]["setting"], {}) == "readable"
+    with pytest.raises(runtime.VarsFilesError, match="Vault value is undecryptable"):
+        values["profile"]["unavailable"].resolve()
+    metadata = {}
+    delegate = runtime._delegate_vars(values, template_metadata=metadata)
+    assert delegate["profile"] == {"setting": values["profile"]["setting"], "unavailable": None}
+    assert delegate["top"] is None
+    assert metadata["profile"]["errors"] == [(("unavailable",), runtime._CONTROLLER_VAULT_ERROR)]
+    assert metadata["top"]["errors"] == [((), runtime._CONTROLLER_VAULT_ERROR)]
+
+
+def test_strategy_keeps_unused_inline_vault_value_lazy(tmp_path):
+    from textwrap import indent
+
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    key = VaultSecret(b"synthetic-test-password")
+    encrypted = VaultLib([("default", key)]).encrypt(b"synthetic content", secret=key).decode()
+    (tmp_path / "profile-fixed.yml").write_text("unused: !vault |\n" + indent(encrypted, "  "))
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars: {profile: fixed}
+  vars_files: ['profile-{{ profile }}.yml']
+  tasks:
+    - debug: {msg: reached}
+""", timeout=40)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reached" in result.stdout
+
+
+@pytest.mark.parametrize("constant_name", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_handler_names_use_controller_scope(tmp_path, constant_name):
+    (tmp_path / "profile-default.yml").write_text("handler_name: native-handler\n")
+    name = "'native-handler'" if constant_name else "handler_name"
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars_files: ['profile-{{ profile | default("default") }}.yml']
+  tasks:
+    - debug: {msg: notify-handler}
+      changed_when: true
+      notify: native-handler
+  handlers:
+    - name: "{{ %s }}"
+      debug: {msg: handled}
+""" % name, environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_name))})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "handled" in result.stdout
+    fallback = "templated handler names with dynamic vars files require core linear" in result.stdout + result.stderr
+    assert fallback is not constant_name
+
+
+@pytest.mark.parametrize("constant_source", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_nested_import_uses_controller_scope(tmp_path, constant_source):
+    (tmp_path / "profile-localhost.yml").write_text("task_source: selected.yml\n")
+    source = "'selected.yml'" if constant_source else "task_source"
+    (tmp_path / "wrapper.yml").write_text('- import_tasks: "{{ %s }}"\n' % source)
+    (tmp_path / "selected.yml").write_text("- debug: {msg: imported-from-profile}\n")
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars_files: ['profile-{{ inventory_hostname | default("localhost") }}.yml']
+  tasks:
+    - include_tasks: wrapper.yml
+""", environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_source))})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "imported-from-profile" in result.stdout
+    fallback = "vars-file task selection requires core linear" in result.stdout + result.stderr
+    assert fallback is not constant_source
+
+
 def test_strategy_honors_play_level_local_connection(tmp_path):
     proc = _run_strategy_play(
         tmp_path,
@@ -8464,6 +8971,64 @@ def test_expanded_include_honors_explicit_and_templated_false_become(tmp_path, m
 
 
 @pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])
+@pytest.mark.parametrize("all_skipped", [True, False], ids=["all-skipped", "last-skipped"])
+def test_skipped_include_loop_register_and_recap(tmp_path, runner, all_skipped):
+    from ansiroll.loader import _core_version
+
+    (tmp_path / "child.yml").write_text("- debug: {msg: executed-child}\n")
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+"""
+    playbook = play + """\
+    - include_tasks: child.yml
+      loop: [1, 2]
+      when: CONDITION
+      register: selected
+""".replace("CONDITION", "false" if all_skipped else "item == 1")
+    if runner != "standalone":
+        # The second play reads the register from the controller's fact cache.
+        playbook += play
+    legacy = _core_version() < (2, 11)
+    aggregate_skipped = all_skipped and not legacy
+    playbook += """\
+    - assert:
+        that:
+          - (selected is skipped) == EXPECTED
+          - selected.msg == 'MESSAGE'
+          - selected.results | length == 2
+          - (selected.results[0] is skipped) == FIRST_SKIPPED
+          - selected.results[1] is skipped
+""".replace("FIRST_SKIPPED", "true" if all_skipped else "false").replace(
+        "EXPECTED", "true" if aggregate_skipped else "false").replace(
+        "MESSAGE", "All items skipped" if aggregate_skipped else "All items completed")
+    if all_skipped and legacy:
+        playbook += """\
+          - selected.skipped is undefined
+          - selected.failed is undefined
+"""
+    if runner == "standalone":
+        path = tmp_path / "play.yml"
+        path.write_text(playbook)
+        script = tmp_path / "compiled.py"
+        script.write_text(compile_playbook(str(path))[0])
+        proc = subprocess.run(
+            [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+        )
+    else:
+        strategy = "linear" if runner == "linear" else "ansiroll.core.ansiroll"
+        proc = _run_strategy_play(
+            tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy}, timeout=60,
+            command=ansible_playbook_command(),
+        )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ("executed-child" in proc.stdout) is not all_skipped
+    assert re.search(r"localhost\s+:.*\bskipped=%d\b" % int(all_skipped), proc.stdout)
+
+
+@pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])
 def test_expanded_include_matches_apply_var_scope_and_resolves_no_log_per_item(tmp_path, runner):
     from ansiroll.loader import _core_version
 
@@ -8643,33 +9208,80 @@ def test_strategy_selects_vars_file_using_inventory_before_set_fact(tmp_path):
 
 
 @pytest.mark.parametrize("no_log", [False, True])
-@pytest.mark.parametrize("alias", [False, True], ids=["devnull", "devnull-symlink"])
+@pytest.mark.parametrize("alias", [None, False, True], ids=["single-selector", "devnull", "devnull-symlink"])
 def test_strategy_refreshes_vars_file_selection_after_gathering_facts(tmp_path, no_log, alias):
     empty_file = os.devnull
     if alias:
         empty_file = tmp_path / "empty.yml"
         empty_file.symlink_to(os.devnull)
-    (tmp_path / "settings-before.yml").write_text("before_gathering: old\n")
+    (tmp_path / "settings-before.yml").write_text("before_gathering: old\nsetup_probe: selected\n")
     (tmp_path / ("settings-" + platform.system() + ".yml")).write_text(
         'after_gathering: "{{ lookup(\'env\', \'ANSIROLL_TEST_FACT_SELECTED_ENV\') }}"\n')
     playbook = """- hosts: localhost
   gather_facts: true
   no_log: NO_LOG
   connection: local
+  vars:
+    setup_probe: authored
+  environment:
+    ANSIROLL_SETUP_PROBE: "{{ setup_probe }}"
   vars_files:
-    - DEVNULL
-    - ['settings-{{ ansible_facts.get(''system'', ''missing'') }}.yml', 'settings-before.yml']
+DEVNULL
+    - SELECTOR
   tasks:
     - assert:
         that:
           - before_gathering is undefined
           - after_gathering == 'fact-selected'
-""".replace("NO_LOG", str(no_log).lower()).replace("DEVNULL", json.dumps(str(empty_file)))
+          - ansible_facts.env.ANSIROLL_SETUP_PROBE == 'selected'
+""".replace("NO_LOG", str(no_log).lower()).replace(
+        "DEVNULL\n", "" if alias is None else "    - " + json.dumps(str(empty_file)) + "\n").replace(
+        "SELECTOR", """'settings-{{ ansible_facts.system | default("before") }}.yml'""" if alias is None
+        else """['settings-{{ ansible_facts.get("system", "missing") }}.yml', 'settings-before.yml']""")
     proc = _run_strategy_play(
         tmp_path, playbook, "-e", "ansible_python_interpreter=" + sys.executable,
         environment={"ANSIROLL_TEST_FACT_SELECTED_ENV": "fact-selected"},
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("read_alias", [False, True])
+def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path, read_alias):
+    from textwrap import indent
+
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    secret = VaultSecret(b"synthetic-test-password")
+    ciphertext = VaultLib([("default", secret)]).encrypt(b"unused fixture", secret=secret).decode()
+    (tmp_path / "profile-before.yml").write_text("{}\n")
+    (tmp_path / ("profile-" + platform.system() + ".yml")).write_text(
+        'profile:\n  setting: !unsafe "ready {# literal #}"\n  unused: !vault |\n' + indent(ciphertext, "    "))
+    value = "unused_alias" if read_alias else "profile.setting"
+    (tmp_path / "profile.j2").write_text("{{ " + value + " }}\n")
+    playbook = """- hosts: localhost
+  gather_facts: true
+  connection: local
+  vars:
+    unused_alias: "prefix {{ profile.unused }}"
+  vars_files:
+    - ['profile-{{ ansible_facts.system }}.yml', profile-before.yml]
+  tasks:
+    - template:
+        src: profile.j2
+        dest: "{{ playbook_dir }}/selected.txt"
+      delegate_to: localhost
+"""
+    output = tmp_path / "selected.txt"
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-e", "ansible_python_interpreter=" + sys.executable,
+                                    environment={"ANSIBLE_STRATEGY": strategy})
+        if read_alias:
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert not output.exists()
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert output.read_text() == "ready {# literal #}\n"
+            output.unlink()
 
 
 def test_strategy_refreshes_cached_vars_file_with_playbook_relative_inventory_vars(tmp_path):
@@ -8726,7 +9338,7 @@ def test_strategy_rejects_invalid_vars_file_selected_after_setup(tmp_path, inval
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
     assert expected in output, output
-    assert "value-was-dropped" not in output
+    assert '"msg": "value-was-dropped"' not in output
 
 
 @pytest.mark.parametrize("fast", [False, True])
@@ -10109,7 +10721,8 @@ def _run_vars_file_include_profile(plan, profile, **extra_vars):
     return runtime, [frame["result"]["msg"] for frame in frames if "msg" in frame.get("result", {})]
 
 
-def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path):
+@pytest.mark.parametrize("selector", ["task_file", "vars.get('task_file', 'default.yml')"])
+def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path, selector):
     (tmp_path / "profile-localhost.yml").write_text("task_file: selected.yml\n")
     (tmp_path / "default.yml").write_text("- fail: {msg: compile-default-chosen}\n")
     (tmp_path / "selected.yml").write_text("- debug: {msg: host-selected-include}\n")
@@ -10119,8 +10732,8 @@ def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path)
   vars: {task_file: default.yml}
   vars_files: ['profile-{{ inventory_hostname }}.yml']
   tasks:
-    - include_tasks: '{{ task_file }}'
-""")
+    - include_tasks: "{{ SELECTOR }}"
+""".replace("SELECTOR", selector))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "host-selected-include" in result.stdout
 
