@@ -4244,7 +4244,7 @@ def _finalize_legacy_inline_segment(context, value):
     # Materialized keys also carry provenance from any unsafe data read
     # while rendering the assignments that produced the mapping.
     templater = context.environment._ansiroll_templater
-    if templater._legacy_inline_unsafe or _contains_wire_types(keys, _NO_TEMPLATE):
+    if templater._legacy_inline_has_unsafe() or _contains_wire_types(keys, _NO_TEMPLATE):
         return _mark_unsafe(result, condition_text=True)
     return result
 
@@ -4822,30 +4822,25 @@ class _Templater:
                 self._untrusted_task_interpolation = True
             if observed is not None:
                 self._legacy_inline_unsafe = True
-        elif observed is not None and observed is not True and isinstance(value, (dict, list, tuple)):
-            if observed is False:
-                # Inspect raw members so unused lazy values stay unresolved.
-                self._legacy_inline_unsafe = _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True)
-            else:
-                observed[id(value)] = value
+        elif isinstance(observed, dict) and isinstance(value, (dict, list, tuple)):
+            observed[id(value)] = value
         return value
 
     def _legacy_inline_has_unsafe(self):
         observed = self._legacy_inline_unsafe
+        # Inspect raw members so unused lazy values stay unresolved.
         return observed is True or isinstance(observed, dict) and any(
             _contains_wire_types(value, _NO_TEMPLATE, raw_unsafe=True) for value in observed.values())
 
     @contextmanager
-    def _track_legacy_inline_unsafe(self, *, defer=False):
+    def _track_legacy_inline_unsafe(self):
         previous = self._legacy_inline_unsafe
-        self._legacy_inline_unsafe = {} if defer else False
+        self._legacy_inline_unsafe = {}
         try:
             yield
         finally:
             observed = self._legacy_inline_unsafe
-            if previous is False and self._legacy_inline_has_unsafe():
-                previous = True
-            elif isinstance(previous, dict):
+            if isinstance(previous, dict):
                 if observed is True:
                     previous = True
                 elif isinstance(observed, dict):
@@ -5259,7 +5254,7 @@ class _Templater:
                     self._expr_cache[expr_key] = compiled
                 if native_bare:
                     # Numeric and other non-text results cannot carry this marker.
-                    with self._track_legacy_inline_unsafe(defer=True):
+                    with self._track_legacy_inline_unsafe():
                         result = compiled(ctx)
                         if isinstance(result, _LegacyNativeText) and self._legacy_inline_has_unsafe():
                             result = _LegacyNativeUnsafeText(result)

@@ -66,6 +66,9 @@ def test_legacy_native_provenance_scans_only_for_markable_results(monkeypatch):
 
     monkeypatch.setattr(runtime, "_contains_wire_types", record_scan)
     assert templater.render_string("{{ source | length }}", ctx) == len(source)
+    for native in (False, True):
+        ctx["__ansiroll_controller_config"]["DEFAULT_JINJA2_NATIVE"] = native
+        assert templater.render_string("{% set x = source %}{{ x | length }}", ctx) == str(len(source))
     assert scanned == []
     result = templater.render_string("{{ length | string }}", ctx)
     assert result == str(len(source))
