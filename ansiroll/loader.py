@@ -4051,8 +4051,9 @@ def _open_role_source(path):
 
 
 @contextmanager
-def _open_checked_copy_source(path, mode="rb", **options):
-    fd = _open_role_source(path)
+def _open_checked_copy_source(path, mode="rb", *, opener=None, **options):
+    opener = opener or _open_role_source
+    fd = opener(path)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -4097,13 +4098,15 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
             path = os.path.join(walk_root, fn)
             if fn.startswith(".") or not pattern.match(path) or not os.path.isfile(path):
                 continue
-            if not _visible_below(os.path.realpath(path), root):
+            resolved = os.path.realpath(path)
+            if not _visible_below(resolved, root):
                 continue
             try:
-                st = os.stat(path)
                 if legacy_copy:
+                    st = os.stat(resolved, follow_symlinks=False)
                     with _open_checked_copy_source(
-                        path, "r", encoding="utf-8", errors="surrogateescape", newline=newline,
+                        resolved, "r", opener=_open_linked_role_source,
+                        encoding="utf-8", errors="surrogateescape", newline=newline,
                     ) as (fh, info):
                         if not os.path.samestat(st, info):
                             raise OSError("source changed while it was being opened")
@@ -4113,6 +4116,7 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
                             return False
                         baked[path] = fh.read()
                 else:
+                    st = os.stat(path)
                     size += st.st_size
                     if size > _ABSOLUTE_TREE_LIMIT:
                         return False

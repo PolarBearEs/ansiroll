@@ -2845,7 +2845,7 @@ def test_absolute_legacy_copy_rejects_nonregular_opened_candidate(tmp_path, monk
     checked = []
 
     def source_open(path, flags, *args, **kwargs):
-        if path == str(source):
+        if path == str(source) or path == source.name and kwargs.get("dir_fd") is not None:
             checked.append(flags)
             return original_open(os.devnull, flags, *args, **kwargs)
         return original_open(path, flags, *args, **kwargs)
@@ -2857,6 +2857,29 @@ def test_absolute_legacy_copy_rejects_nonregular_opened_candidate(tmp_path, monk
     assert len(checked) == 1 and checked[0] & os.O_NONBLOCK
     assert "not a regular file" in node["_baked"][str(source)]["__ansiroll_source_error__"]
     assert not node.get("_baked_meta")
+
+
+def test_absolute_legacy_copy_opens_validated_canonical_path(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    folder = tmp_path / "assets"
+    folder.mkdir()
+    source = folder / "source.bin"
+    source.write_text("fixture")
+    alias = folder / "alias.txt"
+    alias.symlink_to(source.name)
+    original = loader._open_linked_role_source
+    opened = []
+
+    def record(path):
+        opened.append(path)
+        return original(path)
+
+    monkeypatch.setattr(loader, "_open_linked_role_source", record)
+    node = {"action": "ansible.legacy.copy"}
+    assert loader._bake_absolute_tree(node, str(folder / "{{ name }}.txt"), str(tmp_path), True, newline="")
+    assert opened == [str(source)]
+    assert node["_baked"] == {str(alias): "fixture"}
 
 
 @pytest.mark.parametrize("case", [
