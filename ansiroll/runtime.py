@@ -81,8 +81,9 @@ _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 class _OmittedApplyBecome:
     """Keep the inherited default while deferring inventory lookup to the task."""
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, parent=None):
         self.fallback = fallback
+        self.parent = parent
 
 
 def _rendered_number(value, source, ctx):
@@ -6277,8 +6278,11 @@ class Runtime:
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
                     inherited = self._bound_apply_flag(inherited, ctx)
-                    if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
-                        inherited = _OmittedApplyBecome(inherited)
+                    if key == "become":
+                        parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
+                        if isinstance(inherited, _OmittedApplyBecome):
+                            inherited = inherited.fallback
+                        inherited = _OmittedApplyBecome(inherited, parent)
                     flags[key] = inherited
             applied_vars = _setup_omit(self.template(authored_vars, apply_ctx))
         except Exception as ex:
@@ -7448,8 +7452,20 @@ class Runtime:
     @staticmethod
     def _bound_apply_flag(value, ctx):
         if isinstance(value, dict) and "__ansiroll_apply_flag__" in value:
-            return ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            bound = ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            return Runtime._resolve_omitted_apply_become(value, bound)
         return value
+
+    @staticmethod
+    def _resolve_omitted_apply_become(value, bound):
+        if not isinstance(bound, _OmittedApplyBecome) or "on_omit" not in value:
+            return bound
+        fallback = value["on_omit"]
+        if isinstance(fallback, dict) and "__ansiroll_apply_flag__" in fallback:
+            fallback = Runtime._resolve_omitted_apply_become(fallback, bound.parent)
+            if isinstance(fallback, _OmittedApplyBecome):
+                fallback = fallback.fallback
+        return _OmittedApplyBecome(fallback, bound.parent)
 
     def _resolve_task_no_log(self, task, ctx):
         try:

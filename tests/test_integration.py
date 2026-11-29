@@ -6619,6 +6619,74 @@ def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch)
     assert observed == [True, True]
 
 
+@pytest.mark.parametrize(("dependency_become", "child_override", "inventory", "expected"), [
+    ("false", False, None, [False]),
+    ("false", True, None, [False]),
+    ("false", False, True, [True]),
+    ("'{{ dependency_mode }}'", False, None, [False]),
+    ("'{{ dependency_mode }}'", True, True, []),
+])
+@pytest.mark.parametrize("nested_apply", [None, "tasks", "role"])
+def test_omit_from_role_apply_restores_each_dependency_task_keyword(
+        tmp_path, monkeypatch, dependency_become, child_override, inventory, expected, nested_apply):
+    from ansible import context
+    from ansible.utils.context_objects import CLIArgs
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply keyword omission")
+    monkeypatch.setattr(context, "CLIARGS", CLIArgs(dict(context.CLIARGS, become=True)))
+    parent = tmp_path / "roles/parent"
+    owner = tmp_path / "roles/inner" if nested_apply == "role" else parent
+    (owner / "meta").mkdir(parents=True)
+    (owner / "meta/main.yml").write_text("dependencies:\n  - role: dependency\n    become: %s\n" % dependency_become)
+    (parent / "tasks").mkdir(parents=True)
+    if nested_apply == "role":
+        (parent / "tasks/main.yml").write_text("""- include_role:
+    name: inner
+    apply: {become: '{{ omit }}'}
+""")
+        (owner / "tasks").mkdir()
+    (owner / "tasks/main.yml").write_text("- debug: {msg: fixture}\n")
+    dependency = tmp_path / "roles/dependency/tasks"
+    dependency.mkdir(parents=True)
+    child = "- ping:\n" + ("  become: '{{ omit }}'\n" if child_override else "")
+    if nested_apply == "tasks":
+        (dependency / "child.yml").write_text(child)
+        child = """- include_tasks:
+    file: child.yml
+    apply: {become: '{{ omit }}'}
+"""
+    (dependency / "main.yml").write_text(child)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {dependency_mode: false}
+  tasks:
+    - include_role:
+        name: parent
+        apply: {become: '{{ omit }}'}
+""")
+    plans, _ = parse_playbook(str(playbook))
+    host_vars = {"inventory_hostname": "localhost"}
+    if inventory is not None:
+        host_vars["ansible_become"] = inventory
+    frames = []
+    runtime = Runtime({}, "", host_vars, on_result=frames.append)
+    observed = []
+
+    def run_module(action, args, become=False):
+        observed.append(become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(plans[0])
+    assert observed == expected
+    assert runtime.failed is (not expected)
+    if runtime.failed:
+        assert "invalid inherited become value" in frames[-1]["result"]["msg"]
+
+
 @pytest.mark.parametrize(("scope", "child_override", "expected"), [
     ("block", "", [False]),
     ("block", "  become: '{{ omit }}'\n", []),
@@ -8661,7 +8729,8 @@ def test_expanded_nested_include_honors_inherited_run_once(tmp_path):
 
 
 @pytest.mark.parametrize("omit_once", [False, True])
-def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once):
+@pytest.mark.parametrize("keyword", ["check_mode", "become"])
+def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once, keyword):
     from ansiroll.loader import _core_version
 
     if _core_version() < (2, 19):
@@ -8674,25 +8743,28 @@ def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, 
   tasks:
     - include_tasks:
         file: recursive.yml
-        apply: {check_mode: APPLIED}
+        apply: {KEYWORD: APPLIED}
     - assert: {that: depth == 40}
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     (tmp_path / "recursive.yml").write_text("""- command: step
 - set_fact:
     depth: '{{ (depth | default(0) | int) + 1 }}'
     safe: '{{ not safe }}'
 - include_tasks:
     file: recursive.yml
-    apply: {check_mode: APPLIED}
+    apply: {KEYWORD: APPLIED}
   when: depth < 40
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     source, manifest = compile_playbook(str(playbook))
     assert not manifest["fallback_tasks"]
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
     modes = []
     monkeypatch.setattr(runtime, "_run_accelerated_action", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runtime, "run_module", lambda *args, **kwargs: modes.append(runtime.check_mode)
-                        or {"changed": False})
+    def run_module(action, args, become=False):
+        modes.append(runtime.check_mode if keyword == "check_mode" else become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert modes == [True, omit_once] + [True, False] * 19
