@@ -37,7 +37,7 @@ import threading
 import time
 from collections.abc import Mapping, MappingView, Set
 from dataclasses import asdict
-from functools import wraps
+from functools import partial, wraps
 from itertools import count
 
 DOCUMENTATION = """
@@ -2462,7 +2462,7 @@ def _truthy(value):
 
 
 class _LegacyFactResultQueue(collections.deque):
-    """Inspect 2.10 results at dequeue time, before linear publishes facts."""
+    """Inspect legacy results at dequeue time, before linear publishes facts."""
 
     def __init__(self, results, record):
         super().__init__(results)
@@ -2472,6 +2472,22 @@ class _LegacyFactResultQueue(collections.deque):
         result = super().popleft()
         self._record(result)
         return result
+
+
+class _LegacyDebugFactItem(dict):
+    """Run a deferred fact write at linear's per-item fact check."""
+
+    def __init__(self, item, publish):
+        super().__init__(item)
+        self._publish = publish
+
+    def __contains__(self, key):
+        # Core 2.19–2.20 checks this key after the item's notifications
+        # and inventory changes, just before it skips facts for debug.
+        if key == "ansible_facts" and self._publish is not None:
+            publish, self._publish = self._publish, None
+            publish(self)
+        return super().__contains__(key)
 
 
 _UNROUTED_FACT_RESULT = object()
@@ -2502,26 +2518,30 @@ class _SetFactLinearStrategy(_LinearStrategy):
                               (result._host, result._task))
                 key = (host.name, task._uuid)
                 original = self._queued_task_cache.get(key, {}).get("task")
-                if _has_delegated_fact_flag(original):
+                tracks_delegation = _has_delegated_fact_flag(original)
+                templated_action = original is not None and _looks_templated(original.action)
+                if tracks_delegation or (_UnifiedTaskResult is None and templated_action):
                     if task.action in C._ACTION_SET_FACT or original.action in C._ACTION_SET_FACT:
-                        target = task.delegate_to if _delegated_fact_flag(task.delegate_facts) is True else None
-                        self._fact_routes.setdefault(key, []).append(target if isinstance(target, str) else None)
-                    elif _looks_templated(original.action):
+                        delegate = task.delegate_to if isinstance(task.delegate_to, str) else None
+                        delegated_facts = tracks_delegation and _delegated_fact_flag(task.delegate_facts) is True
+                        self._fact_routes.setdefault(key, []).append((delegate if delegated_facts else None, delegate))
+                    elif templated_action:
                         # Keep the place of items that don't resolve to set_fact,
                         # including skipped items that never resolve the action.
-                        self._fact_routes.setdefault(key, []).append(_UNROUTED_FACT_RESULT)
+                        self._fact_routes.setdefault(key, []).append((_UNROUTED_FACT_RESULT, None))
             return send_callback(method, *args, **kwargs)
 
         # Core 2.10 consumes raw queues inline without a conversion hook.
-        raw_queues = ("_results", "_handler_results") if not (
-            hasattr(_LinearStrategy, "normalize_task_result")
-            or hasattr(_LinearStrategy, "_convert_wire_task_result_to_raw")
-            or _UnifiedTaskResult is not None
-        ) else ()
+        raw_queues = {}
+        if _UnifiedTaskResult is None:
+            if hasattr(_LinearStrategy, "_convert_wire_task_result_to_raw"):
+                raw_queues["_results"] = self._stage_legacy_debug_loop_facts
+            elif not hasattr(_LinearStrategy, "normalize_task_result"):
+                raw_queues = dict.fromkeys(("_results", "_handler_results"), self._record_legacy_routes)
         if raw_queues:
             with self._results_lock:
-                for name in raw_queues:
-                    setattr(self, name, _LegacyFactResultQueue(getattr(self, name), self._record_legacy_routes))
+                for name, on_dequeue in raw_queues.items():
+                    setattr(self, name, _LegacyFactResultQueue(getattr(self, name), on_dequeue))
         self._tqm.send_callback = capture_item
         try:
             return super().run(iterator, play_context)
@@ -2571,20 +2591,66 @@ class _SetFactLinearStrategy(_LinearStrategy):
         routes = self._fact_routes.pop((host.name, task_uuid), ())
         items = data.get("results")
         if (routes and isinstance(items, list) and len(routes) == len(items)
-                and getattr(task, "action", None) not in C._ACTION_DEBUG
                 and not (result.is_failed() or result.is_unreachable() or result.is_skipped())):
             # Hold the item itself so its identity cannot be reused before
             # linear consumes the route or finishes the aggregate.
-            self._legacy_fact_items.update((id(item), (item, host, target)) for item, target in zip(items, routes)
-                                           if target is not _UNROUTED_FACT_RESULT and "ansible_facts" in item)
+            self._legacy_fact_items.update(
+                (id(item), (item, host, target, delegate)) for item, (target, delegate) in zip(items, routes)
+                if target is not _UNROUTED_FACT_RESULT and "ansible_facts" in item
+            )
+
+    def _stage_legacy_debug_loop_facts(self, result):
+        task = result.task
+        if task.action not in C._ACTION_DEBUG:
+            return
+        items = result._loop_results
+        for index, item in enumerate(items):
+            route = self._legacy_fact_items.pop(id(item), None)
+            if route is not None:
+                _, host, target, delegate = route
+                items[index] = _LegacyDebugFactItem(
+                    item, partial(self._publish_legacy_debug_loop_facts, host, target, delegate, task),
+                )
+
+    def _publish_legacy_debug_loop_facts(self, host, target, delegate, task, item):
+        from ansible.plugins.strategy import ALWAYS_DELEGATE_FACT_PREFIXES
+
+        payload = item.get("ansible_facts")
+        loop_var = item.get("ansible_loop_var")
+        loop_bindings = (loop_var, item.get("ansible_index_var"))
+        # Core writes loop metadata after the action result, so a colliding
+        # variable can replace the fact payload or obscure its provenance.
+        if (not isinstance(payload, dict) or not isinstance(loop_var, str)
+                or "ansible_facts" in loop_bindings):
+            return
+        facts = dict(payload)
+        if target is None:
+            if delegate:
+                prefixes = tuple(ALWAYS_DELEGATE_FACT_PREFIXES)
+                always_facts = {key: facts.pop(key) for key in list(facts) if key.startswith(prefixes)}
+                if always_facts:
+                    self._variable_manager.set_host_facts(
+                        self._fact_recipient(delegate), {"ansible_facts": always_facts},
+                    )
+            recipients = self.get_task_hosts(self._fact_iterator, host, task)
+        else:
+            recipients = [self._fact_recipient(target)]
+        cacheable = "_ansible_facts_cacheable" not in loop_bindings and item.get("_ansible_facts_cacheable")
+        for recipient in recipients:
+            if cacheable:
+                self._variable_manager.set_host_facts(recipient, dict(facts))
+            self._variable_manager.set_nonpersistent_facts(recipient, dict(facts))
 
     def get_delegated_hosts(self, result, task):
-        route = self._legacy_fact_items.pop(id(result), None)
-        if route is not None:
-            _, host, target = route
-            if target is None:
-                return self.get_task_hosts(self._fact_iterator, host, task)
-            return [self._fact_recipient(target)]
+        # Core also calls this method to publish always-delegated facts
+        # when delegate_facts is false. Those facts use the native route.
+        if task.delegate_to is not None and task.delegate_facts:
+            route = self._legacy_fact_items.pop(id(result), None)
+            if route is not None:
+                _, host, target, _ = route
+                if target is None:
+                    return self.get_task_hosts(self._fact_iterator, host, task)
+                return [self._fact_recipient(target)]
         hosts = super().get_delegated_hosts(result, task)
         return [self._fact_recipient(name) for name in hosts] if task.action in C._ACTION_SET_FACT else hosts
 
@@ -2594,7 +2660,7 @@ class _SetFactLinearStrategy(_LinearStrategy):
         if data.loop_var is not None:
             return result
         key = (host.name, task._uuid)
-        routes = self._fact_routes.pop(key, ())
+        routes = [target for target, _ in self._fact_routes.pop(key, ())]
         if not routes and not self._routed_fact_task(key, task):
             return result
         if data.loop_results is None:
