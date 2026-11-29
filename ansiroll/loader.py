@@ -1929,15 +1929,21 @@ def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
                     if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(expected, opened):
                         raise OSError("filter source changed during lookup")
                     with os.fdopen(fd, "rb", closefd=False) as fh:
-                        source = decode_source(fh.read())
+                        raw_source = fh.read()
                 finally:
                     os.close(fd)
             else:
-                with open(path, encoding="utf-8") as fh:
-                    source = fh.read()
-        except (OSError, UnicodeError, SyntaxError, LookupError) as ex:
+                with open(path, "rb") as fh:
+                    raw_source = fh.read()
+        except OSError as ex:
             if legacy_datetime_only:
                 raise ValueError("cannot bundle filter source %r for legacy to_datetime" % path) from ex
+            continue
+        try:
+            source = decode_source(raw_source)
+        except (UnicodeError, SyntaxError, LookupError):
+            # Invalid Python source can be skipped. Failed identity checks
+            # above must still stop configured candidate discovery.
             continue
         yield {"kind": kind, "name": name[:-3], "source": source, "_directory": real_dir}
 

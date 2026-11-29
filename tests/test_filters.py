@@ -399,10 +399,36 @@ class FilterModule:
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("method", ["extend", "__iadd__"])
+def test_bundled_datetime_modules_follow_templater_lifetime(monkeypatch):
+    import gc
+    import sys
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    plugin = {
+        "kind": "filter", "name": "lifecycle_fixture", "legacy_datetime_only": True,
+        "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: __name__}
+""",
+    }
+    templaters = [_Templater() for _ in range(3)]
+    for templater in templaters:
+        templater.register_plugins([plugin])
+    del templater
+    names = [templater.render_string("{{ 'fixture' | ansible.legacy.to_datetime }}", {})
+             for templater in templaters]
+    assert len(set(names)) == len(names)
+    assert all(name in sys.modules for name in names)
+    templaters.clear()
+    gc.collect()
+    assert all(name not in sys.modules for name in names)
+
+
+@pytest.mark.parametrize("method", ["extend", "__iadd__", "__imul__"])
 @pytest.mark.parametrize("location", ["template", "filter"])
 @pytest.mark.parametrize("observed_before", [False, True])
-def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location, observed_before):
+def test_datetime_filter_list_keeps_duplicated_slots_independent(monkeypatch, method, location, observed_before):
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
     rt = runtime.Runtime({}, "", {})
     rt.templater._datetime_filter_lists = {}
@@ -417,8 +443,8 @@ def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location, o
         return original_iter(value)
 
     monkeypatch.setattr(runtime._LazyTplList, "__iter__", bounded_iter)
-    result = getattr(dates, method)(dates)
-    assert result is (dates if method == "__iadd__" else None)
+    result = getattr(dates, method)(2 if method == "__imul__" else dates)
+    assert result is (None if method == "extend" else dates)
     assert len(dates) == 4
     if location == "template":
         assert list.copy(dates) == ["present", "{{ undefined }}"] * 2

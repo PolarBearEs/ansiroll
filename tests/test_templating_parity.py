@@ -1505,6 +1505,7 @@ def test_legacy_datetime_filter_preserves_native_lazy_list_operations(tmp_path, 
             )}})
     for source in (
             "{{ dates | ansible.legacy.to_datetime('repeat-count') }}",
+            "{{ dates | ansible.legacy.to_datetime('in-place-repeat-count') }}",
             "{{ ['present'] | ansible.legacy.to_datetime('repr-count') }}",
             "{{ ['present'] | ansible.legacy.to_datetime('str-count') }}",
             "{% set first = dates[0] %}{{ dates | ansible.legacy.to_datetime('count') }}",
@@ -1536,6 +1537,10 @@ def to_datetime(dates, mode):
         repeated = dates * 2
         repeated[0]
         return "repeat-count=%d" % repeated.count("present")
+    elif mode == "in-place-repeat-count":
+        dates *= 2
+        dates[0]
+        return "in-place-repeat-count=%d" % dates.count("present")
     elif mode in ("repr-count", "str-count"):
         formatted = repr(dates) if mode == "repr-count" else str(dates)
         return "%s=%d:%s" % (mode, dates.count("present"), formatted)
@@ -1557,7 +1562,8 @@ class FilterModule:
     expected = ["missing"] * 5 + ["kept", "kept", "missing"]
     expected += ["count=0:0"] + ["count=0:1"] * 3
     assert messages == (expected + ["count=0:0:2"] * 2 + expected + ["count=1:1:2", "count=1:1:3"]
-                        + ["repeat-count=1", "repr-count=0:['present']", "str-count=0:['present']", "count=1:1"])
+                        + ["repeat-count=1", "in-place-repeat-count=1", "repr-count=0:['present']",
+                           "str-count=0:['present']", "count=1:1"])
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
@@ -1919,6 +1925,20 @@ def test_legacy_to_datetime_refuses_uncontained_filter_candidates(tmp_path, monk
         list(loader._read_jinja_plugins(str(directory), "filter", legacy_datetime_only=True))
 
 
+def test_configured_datetime_filter_identity_checks_precede_source_decoding(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    directory = tmp_path / "configured"
+    directory.mkdir()
+    (directory / "dates.py").write_text("fixture")
+    replaced = tmp_path / "replacement"
+    replaced.write_bytes(b"# coding: unregistered-fixture-encoding\n")
+    monkeypatch.setattr(loader, "_open_linked_role_source", lambda path: os.open(replaced, os.O_RDONLY))
+    with pytest.raises(ValueError, match="cannot bundle filter source") as error:
+        list(loader._read_jinja_plugins(str(directory), "filter", legacy_datetime_only=True))
+    assert "filter source changed" in str(error.value.__cause__)
+
+
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
 @pytest.mark.parametrize("use_strategy", [False, True])
 @pytest.mark.parametrize("configured", [False, True])
@@ -1955,15 +1975,19 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
-@pytest.mark.parametrize("source_kind", ["annotations", "encoding"])
-def test_configured_datetime_filter_uses_python_source_semantics(tmp_path, monkeypatch, source_kind):
+@pytest.mark.parametrize("source_kind", ["annotations", "adjacent-encoding", "configured-encoding", "invalid-candidate"])
+def test_bundled_datetime_filter_uses_python_source_semantics(tmp_path, monkeypatch, source_kind):
     from ansible.plugins.loader import filter_loader
 
-    configured = tmp_path / "configured"
-    configured.mkdir()
-    monkeypatch.setattr(filter_loader, "config", [str(configured)])
-    monkeypatch.setattr(filter_loader, "_paths", None)
-    monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(configured))
+    adjacent = source_kind == "adjacent-encoding"
+    directory = tmp_path / ("filter_plugins" if adjacent else "configured")
+    directory.mkdir()
+    if not adjacent:
+        monkeypatch.setattr(filter_loader, "config", [str(directory)])
+        monkeypatch.setattr(filter_loader, "_paths", None)
+        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(directory))
+    if source_kind == "invalid-candidate":
+        (directory / "before.py").write_bytes(b"# coding: unregistered-fixture-encoding\n")
     if source_kind == "annotations":
         source = '''from __future__ import annotations
 from dataclasses import dataclass
@@ -1990,7 +2014,7 @@ class FilterModule:
     def filters(self):
         return {"to_datetime": to_datetime}
 '''
-    (configured / "dates.py").write_bytes(source.encode("latin-1"))
+    (directory / "dates.py").write_bytes(source.encode("latin-1"))
     messages, _ = _assert_parity(tmp_path, '''
 - hosts: localhost
   gather_facts: false

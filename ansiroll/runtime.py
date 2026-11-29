@@ -3404,7 +3404,15 @@ class _LazyTplList(list):
         return self._mutate_datetime_list(list.__iadd__, other)
 
     def __imul__(self, count):
-        return self._mutate_datetime_list(list.__imul__, count)
+        return self._mutate_datetime_list(_LazyTplList._repeat_members, count)
+
+    def _repeat_members(self, count):
+        size = len(self)
+        list.__imul__(self, count)
+        if isinstance(self, _DatetimeFilterList) and len(self) > size:
+            suffix = slice(size, None)
+            list.__setitem__(self, suffix, self._datetime_storage(list.__getitem__(self, suffix)))
+        return self
 
     def append(self, *args):
         return self._mutate_datetime_list(list.append, *args)
@@ -5037,9 +5045,9 @@ class _Templater:
 
         self.env.filters[_LEGACY_DATETIME_FILTER] = call
 
-    @staticmethod
-    def _load_jinja_plugin(plugin, method):
+    def _load_jinja_plugin(self, plugin, method):
         from types import ModuleType
+        from weakref import finalize
 
         kind, name = plugin.get("kind"), plugin.get("name")
         path = "%s_plugins/%s.py" % (kind, name)
@@ -5052,10 +5060,17 @@ class _Templater:
         try:
             exec(compile(plugin.get("source"), "<%s>" % path, "exec"), vars(module))
             module_cls = getattr(module, "FilterModule" if kind == "filter" else "TestModule", None)
-            return getattr(module_cls(), method)() if module_cls is not None else {}
+            if module_cls is None:
+                sys.modules.pop(module_name, None)
+                return {}
+            exports = getattr(module_cls(), method)()
         except Exception:
             sys.modules.pop(module_name, None)
             return {}  # a whole-file failure cannot be attributed to a name
+        # The module remains available to exported callables until the
+        # owning templater is collected.
+        finalize(self, sys.modules.pop, module_name, None)
+        return exports
 
     def _resolve_legacy_datetime_filter(self):
         candidates = sorted(self._datetime_plugin_candidates, key=operator.itemgetter(0))
