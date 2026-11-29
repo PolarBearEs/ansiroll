@@ -257,10 +257,65 @@ def _legacy_environment_validator(validate, aliases):
     return validate_environment
 
 
+class _OmitKeyJsonFactCache:
+    """Keep typed omit keys alongside the readable jsonfile projection."""
+
+    _metadata_key = "_ansiroll:typed-omit-facts:v1"
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+
+    def __getattr__(self, name):
+        return getattr(self._plugin, name)
+
+    def set(self, key, value):
+        from ansiroll.runtime import _has_omit_mapping_key, _pack_delegated_value, _public_loop_payload
+
+        packed = {name: _pack_delegated_value(fact, preserve_scalars=True)
+                  for name, fact in value.items() if _has_omit_mapping_key(fact)}
+        if not packed:
+            return self._plugin.set(key, value)
+        projection = {**value, **{name: _public_loop_payload(value[name]) for name in packed}}
+        projection[self._metadata_key] = packed
+        return self._plugin.set(key, projection)
+
+    def get(self, key):
+        from ansiroll.runtime import _restore_delegated_mapping_keys, _restore_rescue_scalars
+
+        value = self._plugin.get(key)
+        metadata = value.get(self._metadata_key) if isinstance(value, dict) else None
+        if not isinstance(metadata, dict):
+            return value
+        restored = dict(value)
+        del restored[self._metadata_key]
+        for name, packed in metadata.items():
+            fact = _restore_rescue_scalars(packed)
+            restored[name] = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
+        return restored
+
+
+def _enable_omit_key_json_cache(manager):
+    from ansible.plugins.cache.jsonfile import CacheModule
+
+    cache = getattr(manager, "_fact_cache", None)
+    if isinstance(cache, _OmitKeyJsonFactCache):
+        return
+    if isinstance(cache, CacheModule):
+        manager._fact_cache = _OmitKeyJsonFactCache(cache)
+    elif isinstance(plugin := getattr(cache, "_plugin", None), CacheModule):
+        # Before Core switched to using cache plugins directly, the
+        # variable manager accessed them through a mutable mapping.
+        cache._plugin = _OmitKeyJsonFactCache(plugin)
+
+
 class StrategyModule(StrategyBase):
 
     def run(self, iterator, play_context):
+        from ansiroll.loader import _core_version
+
         play = iterator._play
+        if _core_version() >= (2, 19):
+            _enable_omit_key_json_cache(self._variable_manager)
         self._cur_play = play
         self._set_hosts_cache(play)
         self._profile_enabled = _truthy(os.environ.get("ANSIROLL_PROFILE"))

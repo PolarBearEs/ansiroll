@@ -2479,14 +2479,14 @@ def test_template_file_can_look_up_an_omit_key_before_serialization(tmp_path, de
         + ("      delegate_to: localhost\n" if delegated else "")
         + ("      loop: \"{{ [{omit: 'kept', '__omit_place_holder__ansiroll': 'literal'}] }}\"\n" if looped else ""),
         {"sample.j2": "{{ (item if item is defined else {omit: 'kept'}).get(play_alias, 'missed') }} "
-                      "{{ {omit: 'kept'}.get(task_alias, 'missed') }}"})
+                      "{{ {omit: 'kept'}.get(task_alias, 'missed') }} {{ [task_alias] | join }}"})
     output = tmp_path / "rendered.txt"
     native = _ansible(path, tmp_path)
-    assert output.read_bytes() == b"kept kept"
+    assert output.read_bytes() == b"kept kept <<Omit>>"
     output.unlink()
     actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
     assert actual == native
-    assert output.read_bytes() == b"kept kept"
+    assert output.read_bytes() == b"kept kept <<Omit>>"
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
@@ -2516,6 +2516,41 @@ def test_strategy_keeps_omit_keys_in_hostvars_and_dynamic_inventory(tmp_path):
           - hostvars.localhost.values_by_key['__omit_place_holder__ansiroll'] == 'literal'
 """)
     proc = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_strategy_restores_omit_keys_from_jsonfile_fact_cache(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN", "jsonfile")
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN_CONNECTION", str(cache))
+    first = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        cacheable: true
+        values_by_key: "{{ {omit: 'typed', '__omit_place_holder__ansiroll': 'literal'} }}"
+        plain_cached: ready
+""")
+    proc = _ansible(first, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any(cache.iterdir())
+    second = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - values_by_key[omit] == 'typed'
+          - values_by_key['__omit_place_holder__ansiroll'] == 'literal'
+          - ansible_facts.values_by_key == values_by_key
+          - plain_cached == 'ready'
+          - ansible_facts.plain_cached == 'ready'
+          - "'_ansiroll:typed-omit-facts:v1' not in ansible_facts"
+""")
+    proc = _ansible(second, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
