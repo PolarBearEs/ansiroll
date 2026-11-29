@@ -11310,6 +11310,9 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+    modern_template = template_metadata is not None and _core_at_least(2, 19)
+    template_markers = (_UnavailableControllerVault, _KeywordOmit) if modern_template else (
+        _UnavailableControllerVault,)
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
@@ -11346,9 +11349,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
-            if eager_snapshot and not unavailable_vault:
+            if modern_template and key == "omit" and (value is _OMIT or value is _KEYWORD_OMIT):
+                # The file renderer must use the same marker as the unpacked keys.
+                safe[key] = None
+                template_metadata[key] = {"undefined": [], "scalars": [((), {"keyword_omit": True})]}
+                continue
+            typed_template = template_metadata is not None and _contains_wire_types(value, template_markers)
+            if eager_snapshot and not typed_template:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
@@ -11358,13 +11365,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or (template_native_text and (
+                    typed_template or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                    preserve_unsafe=typed_template and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:

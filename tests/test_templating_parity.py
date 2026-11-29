@@ -5729,6 +5729,27 @@ def test_debug_reads_fact_keys_saved_as_omit(tmp_path, use_strategy):
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+def test_delegated_template_reads_fact_keys_saved_as_omit(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        mapping: "{{ {'__omit_place_holder__ansiroll': 'literal', omit: 'kept'} }}"
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ mapping[omit] }}/{{ mapping['__omit_place_holder__ansiroll'] }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == "kept/literal"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "kept/literal"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
 @pytest.mark.parametrize("mode", ["pretty", "framed", "strategy"])
 def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mode):
     from ansiroll.runtime import RESULT_MARKER
