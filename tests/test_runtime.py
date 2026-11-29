@@ -1795,6 +1795,31 @@ def test_modern_file_update_snapshots_keywords_before_reading_positional_keys(mo
     assert templater.render_string(text, {}, file_newline="\n") == [{}, "ready", True]
 
 
+def test_modern_file_update_preserves_entries_appended_to_a_key_list(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Source:
+        def __init__(self):
+            self.names = ["first"]
+
+        def keys(self):
+            return self.names
+
+        def __getitem__(self, key):
+            if key == "first":
+                self.names.append("second")
+            return key
+
+    expected = {}
+    expected.update(Source())
+    templater.env.globals["make_source"] = Source
+    text = "{% set data = {} %}{% set _ = data.update(make_source()) %}{{ data }}"
+    assert templater.render_string(text, {}, file_newline="\n") == expected
+
+
 def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
     from ansiroll import runtime
 

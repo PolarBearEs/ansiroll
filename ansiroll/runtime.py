@@ -4443,7 +4443,10 @@ def _file_update_source(mapping, source):
             return source
         pairs = dict.items(source)
     elif hasattr(source, "keys"):
-        pairs = ((key, source[key]) for key in list(source.keys()))
+        keys = source.keys()
+        if type(keys) is not list:
+            keys = list(keys)
+        pairs = ((key, source[key]) for key in keys)
     else:
         pairs = source
 
