@@ -84,6 +84,27 @@ def test_omitted_become_does_not_render_comment_only_data(monkeypatch, source):
         rt._execution_flag(task, "become_override", rt.ctx(), False)
 
 
+@pytest.mark.parametrize("keyword", ["{{ omit }}", None])
+def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"ansible_become": "{{ none }}"})
+    task = {"become_override": keyword, "become_override_on_omit": False}
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag(task, "become_override", rt.ctx(), False)
+
+
+def test_legacy_native_become_converts_macro_output_before_comparison(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.20")
+    rt = Runtime({}, "", {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True}})
+    source = "{% macro flag(value) %}{{ value }}{% endmacro %}{{ flag('False') != flag(false) }}"
+    task = {"become_override": source}
+    assert rt._execution_flag(task, "become_override", rt.ctx(), False) == (False, False)
+
+
 def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
     from ansiroll import runtime
 

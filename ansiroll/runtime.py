@@ -82,8 +82,9 @@ _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 class _OmittedApplyBecome:
     """Keep the inherited default while deferring inventory lookup to the task."""
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, parent=None):
         self.fallback = fallback
+        self.parent = parent
 
 
 def _rendered_number(value, source, ctx):
@@ -1422,6 +1423,10 @@ class _UnsupportedLookup(Exception):
     """No built-in implementation for this lookup plugin name."""
 
 
+class _FileLookupOptionError(TypeError):
+    """The file plugin rejected a strip option."""
+
+
 def _ansible_boolean(value):
     """ansible.module_utils.parsing.convert_bool.boolean(value, strict=False)."""
     if isinstance(value, bool):
@@ -1456,7 +1461,7 @@ _BOOLEANS_TRUE = frozenset(("y", "yes", "on", "1", "true", "t", 1))
 _BOOLEANS_FALSE = frozenset(("n", "no", "off", "0", "false", "f", 0))
 
 
-def _boolean(value, strict=False):
+def _boolean(value, strict=False, *, reject_unhashable=False):
     """Keyword/action-arg coercion: ansible.module_utils.parsing.convert_bool
     .boolean, which (unlike the `bool` filter) also accepts y/t and n/f."""
     if isinstance(value, bool):
@@ -1471,6 +1476,8 @@ def _boolean(value, strict=False):
         if not strict or value in _BOOLEANS_FALSE:
             return False
     except TypeError:
+        if reject_unhashable:
+            raise
         if not strict:
             return False
     raise TypeError("Invalid boolean value")
@@ -2038,9 +2045,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
     if name == "file":
+        # Core 2.14+ falls back to the option default for explicit null.
+        if kwargs.get("rstrip", True) is None and _core_at_least(2, 14):
+            kwargs = dict(kwargs, rstrip=True)
         vals = []
         lstrip = kwargs.get("lstrip", False)
         rstrip = kwargs.get("rstrip", True)
+        # Core 2.12 began treating these as typed lookup options.
+        if _core_at_least(2, 12):
+            # Core 2.19's non-strict conversion accepts unhashable values.
+            reject_unhashable = not _core_at_least(2, 19)
+            try:
+                lstrip = _boolean(lstrip, reject_unhashable=reject_unhashable)
+                rstrip = _boolean(rstrip, reject_unhashable=reject_unhashable)
+            except TypeError as error:
+                raise _FileLookupOptionError(str(error)) from error
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             for term in map(str, args):
@@ -2060,12 +2079,12 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     if os.path.exists(cand):
                         path = cand
                         break
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
                 text = f.read()
             if lstrip:
                 text = text.lstrip()
             if rstrip:
-                text = text.rstrip("\r\n")
+                text = text.rstrip()
             vals.append(text)
         return vals
     if name == "pipe":
@@ -3566,6 +3585,12 @@ def _finalize_legacy_native_text(value, source):
             if _core_at_least(2, 14, 1):
                 parsed = value[0] + parsed + value[0]
             value = type(value)(parsed)
+    return _restore_legacy_native_newlines(value, source)
+
+
+def _restore_legacy_native_newlines(value, source):
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
     missing = (len(source) - len(source.rstrip("\n"))) - (len(value) - len(value.rstrip("\n")))
     if missing > 0:
         padded = value + "\n" * missing
@@ -3637,10 +3662,11 @@ def _native_output_value(value, plain_strings=False, seen=None):
 
 def _concat_legacy_keyword_segments(nodes):
     parts = list(nodes)
-    # Keep a single segment's type, including a null explicitly converted to text.
-    if len(parts) < 2:
-        return parts[0] if parts else None
-    return "".join(map(str, parts))
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    # Macros consume native concatenation before the outer render completes.
+    return _finalize_legacy_native_text(value, "")
 
 
 def _finalize_text_segment(context, value):
@@ -4489,6 +4515,8 @@ class _Templater:
             # Lookup output is data and is never templated again.
             return _mark_unsafe(
                 _lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), k.get("wantlist", False))
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4508,6 +4536,8 @@ class _Templater:
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             return _mark_unsafe(
                 _query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), True)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
@@ -4515,6 +4545,17 @@ class _Templater:
             return _captured_jinja_error(e)
         except Exception as e:
             return _captured(str(e))
+
+    def _file_lookup_option_failure(self, name, error, mode, wantlist):
+        if mode not in ("warn", "ignore"):
+            return _captured(str(error))
+        if mode == "warn":
+            message = "An unhandled exception occurred while running the lookup plugin '%s': %s" % (name, error)
+            if self._runtime is None:
+                sys.stderr.write("[WARNING]: %s\n" % message)
+            else:
+                self._runtime.on_warning(message)
+        return [] if wantlist else None
 
     def _template_lookup_term(self, value):
         rendered = self._template_lookup_arg(value)
@@ -5066,8 +5107,10 @@ class _Templater:
             if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
                 # Legacy Core compares the padded placeholder as text.
                 result = str(result)
-            if legacy_native_keyword or native_bare or (legacy_loop_control and expr is None
-                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
+            if legacy_native_keyword and expr is None:
+                result = _restore_legacy_native_newlines(result, text)
+            elif legacy_native_keyword or native_bare or (legacy_loop_control and expr is None
+                    and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
@@ -6091,6 +6134,8 @@ class Runtime:
         elif items is not None:
             result = {"changed": False, "skipped": True, "results": [],
                       "msg": "No items in the list"}
+            if _core_at_least(2, 21):
+                result["failed"] = False
         if result is None and items is None:
             result, ignore = self._task_gate(node, base_ctx)
             if result is None:
@@ -6119,6 +6164,7 @@ class Runtime:
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
+        unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
                 result = {"changed": False, "include": filename}
@@ -6149,10 +6195,12 @@ class Runtime:
                 legacy_failure = (result, ignored)
                 break
             # Older executors added loop metadata directly to the result before
-            # aggregating item status. Newer executors keep status separately.
-            if not _core_at_least(2, 21):
+            # aggregating item status and omitted failed on non-failing items.
+            # Unified results keep status separate and report failed explicitly.
+            if unified_results:
+                result.setdefault("failed", False)
+            else:
                 result.update(loop_vars)
-            result.setdefault("failed", False)
             stop = False
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
@@ -6161,13 +6209,13 @@ class Runtime:
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
-                    if not _core_at_least(2, 21):
+                    if not unified_results:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored)
                         break
                     result.update(failed=True, break_when_result=str(ex))
                     stop = True
                 else:
-                    if _core_at_least(2, 21):
+                    if unified_results:
                         result["break_when_result"] = stop
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
@@ -6187,25 +6235,32 @@ class Runtime:
                 aggregate, ignored = legacy_failure
                 aggregate_no_log = aggregate_no_log or include_no_log
                 selected.clear()
+                status = _status_of(aggregate)
             else:
                 failed = any(_result_failed(outcome) for _, outcome, _, _ in results)
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
-                aggregate = {"changed": False, "failed": failed,
+                aggregate = {"changed": False,
                              "results": [reported for _, _, reported, _ in results]}
+                reports_skipped = _core_at_least(2, 11)
+                if failed or unified_results:
+                    aggregate["failed"] = failed
                 if failed:
                     aggregate["msg"] = "One or more items failed"
-                elif skipped:
+                elif skipped and reports_skipped:
                     aggregate.update(skipped=True, msg="All items skipped")
                 else:
                     aggregate["msg"] = "All items completed"
-                ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+                # Core 2.10 counts an all-skipped loop even without a register flag.
+                status = "skipped" if skipped and not failed else _status_of(aggregate)
+                ignored = ignore_loop if unified_results else failed_items_ignored
+                if not skipped and reports_skipped and not unified_results:
+                    aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
-                    status = _status_of(outcome)
-                    if status != "ok":
-                        self.emit(node, status, reported, item=item, ignored=ignored, is_item=True,
+                    item_status = _status_of(outcome)
+                    if item_status != "ok":
+                        self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
-            status = _status_of(aggregate)
             if status != "ok":
                 self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
             if status == "failed":
@@ -6263,8 +6318,11 @@ class Runtime:
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
                     inherited = self._bound_apply_flag(inherited, ctx)
-                    if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
-                        inherited = _OmittedApplyBecome(inherited)
+                    if key == "become":
+                        parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
+                        if isinstance(inherited, _OmittedApplyBecome):
+                            inherited = inherited.fallback
+                        inherited = _OmittedApplyBecome(inherited, parent)
                     flags[key] = inherited
                 elif key == "become" and isinstance(value, str):
                     # Rendered apply values can contain template delimiters as data.
@@ -7385,10 +7443,13 @@ class Runtime:
                 task.get(key + "_on_omit", default), ctx)
             if isinstance(fallback, _OmittedApplyBecome):
                 fallback = fallback.fallback
-            if become and _legacy_templating():
+            if become and _legacy_templating() and not applied_omit:
                 value = bool(fallback)
             elif become:
-                # Core validates the restored keyword before applying inventory settings.
+                # An ordinary child renders the inherited keyword when its
+                # enclosing apply field omitted itself.
+                if applied_omit:
+                    fallback = self._execution_flag_value(fallback, ctx, keyword=key)
                 try:
                     value = fallback is not None and _boolean(fallback, strict=True)
                 except TypeError as ex:
@@ -7404,6 +7465,7 @@ class Runtime:
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
                     value = _fail_on_undef(self.template(inventory_become, self._check_mode_template_context(ctx)))
+                    return _boolean(value, strict=True), True
             # Delegated null and omitted flags both defer to target inventory.
             return value is not None and _boolean(value, strict=True), True
         if value is None:
@@ -7454,8 +7516,20 @@ class Runtime:
     @staticmethod
     def _bound_apply_flag(value, ctx):
         if isinstance(value, dict) and "__ansiroll_apply_flag__" in value:
-            return ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            bound = ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            return Runtime._resolve_omitted_apply_become(value, bound)
         return value
+
+    @staticmethod
+    def _resolve_omitted_apply_become(value, bound):
+        if not isinstance(bound, _OmittedApplyBecome) or "on_omit" not in value:
+            return bound
+        fallback = value["on_omit"]
+        if isinstance(fallback, dict) and "__ansiroll_apply_flag__" in fallback:
+            fallback = Runtime._resolve_omitted_apply_become(fallback, bound.parent)
+            if isinstance(fallback, _OmittedApplyBecome):
+                fallback = fallback.fallback
+        return _OmittedApplyBecome(fallback, bound.parent)
 
     def _resolve_task_no_log(self, task, ctx):
         try:

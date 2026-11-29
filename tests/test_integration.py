@@ -23,6 +23,7 @@ import zipfile
 from types import SimpleNamespace
 
 import pytest
+from tests import ansible_playbook_command
 
 pytest.importorskip("ansible")
 
@@ -6074,7 +6075,8 @@ def test_strategy_controller_only_play_uses_controller_python(tmp_path):
     assert "controller only" in proc.stdout
 
 
-def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="localhost,", timeout=None):
+def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="localhost,", timeout=None,
+                       command=("ansible-playbook",)):
     path = tmp_path / "play.yml"
     path.write_text(playbook)
     env = os.environ.copy()
@@ -6084,7 +6086,7 @@ def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="l
     env["ANSIBLE_NOCOLOR"] = "1"
     env.update(environment or {})
     return subprocess.run(
-        ["ansible-playbook", "-i", inventory, str(path), *args],
+        [*command, "-i", inventory, str(path), *args],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -6619,12 +6621,82 @@ def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch)
     assert observed == [True, True]
 
 
+@pytest.mark.parametrize(("dependency_become", "child_override", "inventory", "expected"), [
+    ("false", False, None, [False]),
+    ("false", True, None, [False]),
+    ("false", False, True, [True]),
+    ("'{{ dependency_mode }}'", False, None, [False]),
+    ("'{{ dependency_mode }}'", True, True, []),
+])
+@pytest.mark.parametrize("nested_apply", [None, "tasks", "role"])
+def test_omit_from_role_apply_restores_each_dependency_task_keyword(
+        tmp_path, monkeypatch, dependency_become, child_override, inventory, expected, nested_apply):
+    from ansible import context
+    from ansible.utils.context_objects import CLIArgs
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply keyword omission")
+    monkeypatch.setattr(context, "CLIARGS", CLIArgs(dict(context.CLIARGS, become=True)))
+    parent = tmp_path / "roles/parent"
+    owner = tmp_path / "roles/inner" if nested_apply == "role" else parent
+    (owner / "meta").mkdir(parents=True)
+    (owner / "meta/main.yml").write_text("dependencies:\n  - role: dependency\n    become: %s\n" % dependency_become)
+    (parent / "tasks").mkdir(parents=True)
+    if nested_apply == "role":
+        (parent / "tasks/main.yml").write_text("""- include_role:
+    name: inner
+    apply: {become: '{{ omit }}'}
+""")
+        (owner / "tasks").mkdir()
+    (owner / "tasks/main.yml").write_text("- debug: {msg: fixture}\n")
+    dependency = tmp_path / "roles/dependency/tasks"
+    dependency.mkdir(parents=True)
+    child = "- ping:\n" + ("  become: '{{ omit }}'\n" if child_override else "")
+    if nested_apply == "tasks":
+        (dependency / "child.yml").write_text(child)
+        child = """- include_tasks:
+    file: child.yml
+    apply: {become: '{{ omit }}'}
+"""
+    (dependency / "main.yml").write_text(child)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {dependency_mode: false}
+  tasks:
+    - include_role:
+        name: parent
+        apply: {become: '{{ omit }}'}
+""")
+    plans, _ = parse_playbook(str(playbook))
+    host_vars = {"inventory_hostname": "localhost"}
+    if inventory is not None:
+        host_vars["ansible_become"] = inventory
+    frames = []
+    runtime = Runtime({}, "", host_vars, on_result=frames.append)
+    observed = []
+
+    def run_module(action, args, become=False):
+        observed.append(become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(plans[0])
+    assert observed == expected
+    assert runtime.failed is (not expected)
+    if runtime.failed:
+        assert "invalid inherited become value" in frames[-1]["result"]["msg"]
+
+
 @pytest.mark.parametrize(("scope", "child_override", "expected"), [
     ("block", "", [False]),
     ("block", "  become: '{{ omit }}'\n", []),
     ("block-inventory", "  become: '{{ omit }}'\n", []),
     ("apply", "  become: '{{ omit }}'\n", [False]),
     ("apply-null", "  become: '{{ omit }}'\n", [False]),
+    ("apply-omit-in-block", "", [False]),
+    ("apply-omit-in-block", "  become: '{{ omit }}'\n", []),
     ("role-apply", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-native-omit", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-context", "  become: '{{ omit }}'\n", [False]),
@@ -6657,7 +6729,11 @@ def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypat
     else:
         (tmp_path / "child.yml").write_text(child)
         apply_value = "none" if scope == "apply-null" else "mode"
+        if scope == "apply-omit-in-block":
+            apply_value = "omit"
         tasks = "- include_tasks:\n    file: child.yml\n    apply: {become: '{{ %s }}'}\n" % apply_value
+        if scope == "apply-omit-in-block":
+            tasks = "- block:\n" + textwrap.indent(tasks, "    ") + "  become: '{{ mode }}'\n"
     playbook = tmp_path / "play.yml"
     playbook.write_text("- hosts: localhost\n  gather_facts: false\n  vars: {mode: false}\n  tasks:\n"
                         + textwrap.indent(tasks, "    "))
@@ -8823,7 +8899,8 @@ def test_expanded_nested_include_honors_inherited_run_once(tmp_path):
 
 
 @pytest.mark.parametrize("omit_once", [False, True])
-def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once):
+@pytest.mark.parametrize("keyword", ["check_mode", "become"])
+def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once, keyword):
     from ansiroll.loader import _core_version
 
     if _core_version() < (2, 19):
@@ -8836,25 +8913,28 @@ def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, 
   tasks:
     - include_tasks:
         file: recursive.yml
-        apply: {check_mode: APPLIED}
+        apply: {KEYWORD: APPLIED}
     - assert: {that: depth == 40}
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     (tmp_path / "recursive.yml").write_text("""- command: step
 - set_fact:
     depth: '{{ (depth | default(0) | int) + 1 }}'
     safe: '{{ not safe }}'
 - include_tasks:
     file: recursive.yml
-    apply: {check_mode: APPLIED}
+    apply: {KEYWORD: APPLIED}
   when: depth < 40
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     source, manifest = compile_playbook(str(playbook))
     assert not manifest["fallback_tasks"]
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
     modes = []
     monkeypatch.setattr(runtime, "_run_accelerated_action", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runtime, "run_module", lambda *args, **kwargs: modes.append(runtime.check_mode)
-                        or {"changed": False})
+    def run_module(action, args, become=False):
+        modes.append(runtime.check_mode if keyword == "check_mode" else become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert modes == [True, omit_once] + [True, False] * 19
@@ -8917,6 +8997,64 @@ def test_expanded_include_honors_explicit_and_templated_false_become(tmp_path, m
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert recorded == [("first", False), ("second", False)]
+
+
+@pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])
+@pytest.mark.parametrize("all_skipped", [True, False], ids=["all-skipped", "last-skipped"])
+def test_skipped_include_loop_register_and_recap(tmp_path, runner, all_skipped):
+    from ansiroll.loader import _core_version
+
+    (tmp_path / "child.yml").write_text("- debug: {msg: executed-child}\n")
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+"""
+    playbook = play + """\
+    - include_tasks: child.yml
+      loop: [1, 2]
+      when: CONDITION
+      register: selected
+""".replace("CONDITION", "false" if all_skipped else "item == 1")
+    if runner != "standalone":
+        # The second play reads the register from the controller's fact cache.
+        playbook += play
+    legacy = _core_version() < (2, 11)
+    aggregate_skipped = all_skipped and not legacy
+    playbook += """\
+    - assert:
+        that:
+          - (selected is skipped) == EXPECTED
+          - selected.msg == 'MESSAGE'
+          - selected.results | length == 2
+          - (selected.results[0] is skipped) == FIRST_SKIPPED
+          - selected.results[1] is skipped
+""".replace("FIRST_SKIPPED", "true" if all_skipped else "false").replace(
+        "EXPECTED", "true" if aggregate_skipped else "false").replace(
+        "MESSAGE", "All items skipped" if aggregate_skipped else "All items completed")
+    if all_skipped and legacy:
+        playbook += """\
+          - selected.skipped is undefined
+          - selected.failed is undefined
+"""
+    if runner == "standalone":
+        path = tmp_path / "play.yml"
+        path.write_text(playbook)
+        script = tmp_path / "compiled.py"
+        script.write_text(compile_playbook(str(path))[0])
+        proc = subprocess.run(
+            [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+        )
+    else:
+        strategy = "linear" if runner == "linear" else "ansiroll.core.ansiroll"
+        proc = _run_strategy_play(
+            tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy}, timeout=60,
+            command=ansible_playbook_command(),
+        )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ("executed-child" in proc.stdout) is not all_skipped
+    assert re.search(r"localhost\s+:.*\bskipped=%d\b" % int(all_skipped), proc.stdout)
 
 
 @pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])

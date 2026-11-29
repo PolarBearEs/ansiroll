@@ -2097,7 +2097,7 @@ def _include_apply_flags(task, keywords, *, role=False):
     fallbacks = {}
     for key in flags:
         inherited = task._get_parent_attribute(key, omit=True)
-        fallback = _execution_omit_fallback(inherited, keyword=key)
+        fallback = _execution_omit_fallback(inherited, keyword=key, task=task)
         if (key == "check_mode" and _is_execution_flag_template(inherited, key)
                 and not isinstance(inherited, _AppliedExecutionFlag)):
             fallback = {"__ansiroll_raw_apply_check_mode__": fallback}
@@ -2109,6 +2109,8 @@ def _bind_include_apply_flags(parent, options):
     for key in options.get("apply_flags", ()):
         value = _AppliedExecutionFlag(getattr(parent, key))
         value.keyword = key
+        if key == "become":
+            value.caller_fallback = options["apply_omit_fallback"][key]
         setattr(parent, key, value)
 
 
@@ -5188,11 +5190,9 @@ def _execution_keyword(task, keyword, *, node_key=None):
     key = node_key or keyword
     value = getattr(task, keyword, None)
     if isinstance(value, _AppliedExecutionFlag):
-        binding = {"__ansiroll_apply_flag__": value.keyword}
+        binding = _execution_omit_fallback(value, keyword=keyword, task=task)
         result = {key: binding}
         if keyword == "become":
-            # If apply was omitted, the binding can hold a raw parent
-            # template. A second omission restores that same raw value.
             result[key + "_on_omit"] = binding
         return result
     if keyword == "check_mode" and value is None and _core_version() >= (2, 14):
@@ -5228,20 +5228,36 @@ def _execution_keyword(task, keyword, *, node_key=None):
         if version < (2, 19) and inherited is not Sentinel:
             result[key + "_on_omit"] = bool(inherited)
         else:
-            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword)
+            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword, task=task)
     elif _is_templated(value) and _core_version() >= (2, 19):
         inherited = task._get_parent_attribute(keyword, omit=True)
         if inherited is not Sentinel:
-            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword)
+            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword, task=task)
     return result
 
 
-def _execution_omit_fallback(value, *, keyword=None):
+def _execution_omit_fallback(value, *, keyword=None, task=None):
     from ansible.module_utils.parsing.convert_bool import boolean
     from ansible.playbook.base import Sentinel
 
     if isinstance(value, _AppliedExecutionFlag):
-        return {"__ansiroll_apply_flag__": value.keyword}
+        binding = {"__ansiroll_apply_flag__": value.keyword}
+        if keyword == "become" and task is not None:
+            # Suppress only this apply field. Core can then discover a role
+            # dependency's own keyword or another enclosing apply field.
+            parent = task._parent
+            while parent is not None and getattr(parent, "_become", Sentinel) is not value:
+                parent = getattr(parent, "_parent", None)
+            if parent is not None:
+                parent.become = Sentinel
+                try:
+                    inherited = task._get_parent_attribute("become", omit=True)
+                    fallback = _execution_omit_fallback(inherited, keyword=keyword, task=task)
+                    if fallback != value.caller_fallback:
+                        binding["on_omit"] = fallback
+                finally:
+                    parent.become = value
+        return binding
     if value is Sentinel:
         if keyword == "check_mode":
             return {"__ansiroll_invocation_check_mode__": True}
