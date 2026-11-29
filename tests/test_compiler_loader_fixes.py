@@ -4861,3 +4861,76 @@ def test_deferred_vars_files_name_with_leading_template_fails_to_compile(tmp_pat
 """})
     with pytest.raises(ValueError, match="starts with a template"):
         compile_playbook(str(tmp_path / "pb.yml"))
+
+
+def test_repeated_builds_retain_intermediate_import_filter_path(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+    from ansiroll.loader import _core_version, parse_playbook
+
+    if _core_version() < (2, 14):
+        pytest.skip("requires legacy-qualified filters")
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+
+    _write(tmp_path, {
+        "site.yml": "- import_playbook: middle/import.yml\n",
+        "middle/import.yml": "- import_playbook: ../leaf/plays.yml\n",
+        "leaf/plays.yml": """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ 'fixture' | ansible.legacy.to_datetime }}"
+""",
+        "middle/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "intermediate filter"}
+""",
+    })
+
+    assert _ansible(tmp_path / "site.yml", returncode=0)[0] == ["intermediate filter"]
+    for _ in range(2):
+        plays, _ = parse_playbook(str(tmp_path / "site.yml"))
+        assert any(plugin["legacy_datetime_only"] and plugin["name"] == "dates"
+                   for plugin in plays[0]["jinja_plugins"] or [])
+
+
+@pytest.mark.parametrize("source", ["copy-file", "copy-content", "template-file", "user-mapping"])
+def test_datetime_filter_discovery_only_scans_templated_payloads(tmp_path, monkeypatch, source):
+    from ansible.plugins.loader import filter_loader
+    from ansiroll.loader import _core_version, parse_playbook
+
+    if _core_version() < (2, 14):
+        pytest.skip("requires legacy-qualified filters")
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+
+    payload = "{{ 'fixture' | ansible.legacy.to_datetime }}\n"
+    play = {"hosts": "localhost", "gather_facts": False}
+    dest = str(tmp_path / "out.txt")
+    if source == "copy-file":
+        task = {"copy": {"dest": dest, "src": "payload.txt"}}
+    elif source == "copy-content":
+        task = {"copy": {"dest": dest, "content": payload}}
+    elif source == "template-file":
+        task = {"template": {"dest": dest, "src": "payload.txt"}}
+    else:
+        play["vars"] = {"sample": {"type": "task", "special": "copy", "_baked": payload}}
+        task = {"debug": {"msg": "{{ sample._baked }}"}}
+    play["tasks"] = [task]
+    _write(tmp_path, {
+        "site.yml": json.dumps([play]),
+        "payload.txt": payload,
+        "configured/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured filter"}
+""",
+    })
+
+    plays, _ = parse_playbook(str(tmp_path / "site.yml"))
+    if source == "copy-file":
+        copy = next(node for node in _task_nodes(plays[0]["tasks"]) if node.get("special") == "copy")
+        assert list(copy["_baked"].values()) == [payload]
+    assert bool(plays[0]["jinja_plugins"]) is (source != "copy-file")

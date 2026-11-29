@@ -1393,6 +1393,716 @@ def test_parity_subprocess_imports_playbook_local_filter_helpers(tmp_path, monke
         assert output.is_file()
 
 
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("local_override", [False, True], ids=["builtin", "local"])
+def test_legacy_to_datetime_resolves_like_short_name(tmp_path, use_strategy, local_override):
+    qualified_supported = Version(__version__) >= Version("2.14")
+    if local_override and not qualified_supported:
+        pytest.skip("Core before 2.14 cannot resolve the ansible.legacy filter")
+    files = {}
+    if local_override:
+        files["filter_plugins/date_filters.py"] = """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "local date"}
+"""
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: '2024-2-9 1:2:3'
+  tasks:
+    - debug:
+        msg: "{{ stamp | to_datetime | string }}"
+    - debug:
+        msg: "{{ stamp | ansible.builtin.to_datetime | string }}"
+    - debug:
+        msg: "{{ stamp | ansible.legacy.to_datetime | string }}"
+""", files, use_strategy=use_strategy)
+    builtin_result = "2024-02-09 01:02:03"
+    short_result = "local date" if local_override else builtin_result
+    assert messages == [short_result, builtin_result] + ([short_result] if qualified_supported else [])
+    assert recap[3] == ("0" if qualified_supported else "1")
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("use_strategy", [False, True])
+def test_legacy_to_datetime_uses_first_local_definition_and_passes_context(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}"
+""", {
+        "filter_plugins/a_dates.py": """
+import jinja2
+
+@(getattr(jinja2, "pass_context", None) or jinja2.contextfilter)
+def local_date(context, value):
+    return "first date on " + context.resolve("inventory_hostname")
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": local_date}
+""",
+        "filter_plugins/z_dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "later date"}
+""",
+    }, use_strategy=use_strategy)
+    assert messages == ["first date on localhost"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
+@pytest.mark.parametrize("use_strategy", [False, True])
+@pytest.mark.parametrize("accept_markers", [False, True])
+def test_legacy_to_datetime_local_filter_propagates_markers(tmp_path, use_strategy, accept_markers):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    values: {stamp: "{{ missing_date }}", other: valid}
+  tasks:
+    - debug:
+        msg: "{{ missing_date | ansible.legacy.to_datetime | default('undefined argument') }}"
+    - debug:
+        msg: "{{ values | ansible.legacy.to_datetime | default('undefined member') }}"
+""", {"filter_plugins/dates.py": f"""
+def local_date(value):
+    if isinstance(value, dict):
+        value["stamp"]
+    return "fixture date"
+
+local_date.accept_args_markers = {accept_markers}
+local_date.accept_lazy_markers = {accept_markers}
+
+class FilterModule:
+    def filters(self):
+        return {{"to_datetime": local_date}}
+"""}, use_strategy=use_strategy)
+    assert messages == (["fixture date", "fixture date"] if accept_markers
+                        else ["undefined argument", "undefined member"])
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_datetime_filter_preserves_native_lazy_list_operations(tmp_path, use_strategy):
+    operations = ("remove", "contains", "index", "equal", "order", "add", "repeat", "read",
+                  "count", "count-read", "count-append", "count-add")
+    tasks = []
+    for value in ("['present', missing_date]", "dates"):
+        for mode in operations:
+            tasks.append({"debug": {"msg": (
+                "{{ %s | ansible.legacy.to_datetime(%r) | default('missing') }}" % (value, mode)
+            )}})
+        for mode in ("count-read", "count-append"):
+            tasks.append({"debug": {"msg": (
+                "{% set alias = " + value + " %}"
+                "{% set ignored = alias | ansible.legacy.to_datetime('" + mode + "') %}"
+                "{{ alias | ansible.legacy.to_datetime('count') }}:{{ alias | length }}"
+            )}})
+    for source in (
+            "{{ dates | ansible.legacy.to_datetime('repeat-count') }}",
+            "{{ dates | ansible.legacy.to_datetime('in-place-repeat-count') }}",
+            "{{ ['present'] | ansible.legacy.to_datetime('repr-count') }}",
+            "{{ ['present'] | ansible.legacy.to_datetime('str-count') }}",
+            "{% set first = dates[0] %}{{ dates | ansible.legacy.to_datetime('count') }}",
+    ):
+        tasks.append({"debug": {"msg": source}})
+    play = {"hosts": "localhost", "gather_facts": False,
+            "vars": {"dates": ["present", "{{ missing_date }}"]}, "tasks": tasks}
+    messages, _ = _assert_parity(tmp_path, json.dumps([play]), {"filter_plugins/dates.py": """
+def to_datetime(dates, mode):
+    if mode == "remove":
+        dates.remove("present")
+    elif mode == "contains":
+        "present" in dates
+    elif mode == "index":
+        dates.index("present")
+    elif mode == "equal":
+        dates == []
+    elif mode == "order":
+        dates < ["later"]
+    elif mode == "add":
+        combined = dates + ["other"]
+        assert combined[0] == "present"
+    elif mode == "repeat":
+        repeated = 2 * dates
+        assert len(repeated) == 4
+    elif mode == "read":
+        (dates + ["other"])[1]
+    elif mode == "repeat-count":
+        repeated = dates * 2
+        repeated[0]
+        return "repeat-count=%d" % repeated.count("present")
+    elif mode == "in-place-repeat-count":
+        dates *= 2
+        dates[0]
+        return "in-place-repeat-count=%d" % dates.count("present")
+    elif mode in ("repr-count", "str-count"):
+        formatted = repr(dates) if mode == "repr-count" else str(dates)
+        return "%s=%d:%s" % (mode, dates.count("present"), formatted)
+    elif mode.startswith("count"):
+        before = dates.count("present")
+        if mode == "count-read":
+            dates[0]
+        elif mode == "count-append":
+            dates.append("present")
+        elif mode == "count-add":
+            dates = dates + ["present"]
+        return "count=%d:%d" % (before, dates.count("present"))
+    return "kept"
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+"""}, use_strategy=use_strategy)
+    expected = ["missing"] * 5 + ["kept", "kept", "missing"]
+    expected += ["count=0:0"] + ["count=0:1"] * 3
+    assert messages == (expected + ["count=0:0:2"] * 2 + expected + ["count=1:1:2", "count=1:1:3"]
+                        + ["repeat-count=1", "in-place-repeat-count=1", "repr-count=0:['present']",
+                           "str-count=0:['present']", "count=1:1"])
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="requires Core markers")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_datetime_filter_keeps_observed_slots_through_jinja_list_changes(tmp_path, use_strategy):
+    modifier_sources = [
+        "dates.copy()",
+        "dates[:]",
+        "{% set ignored = dates.append('extra') %}dates",
+        "{% set ignored = dates.insert(0, 'extra') %}dates",
+        "{% set ignored = dates.extend(['extra']) %}dates",
+        "{% set ignored = dates.reverse() %}dates",
+        "{% set ignored = dates.pop(1) %}dates",
+    ]
+    tasks = []
+    for source in modifier_sources:
+        prefix, _, expression = source.rpartition("%}")
+        render = "{% set first = dates[0] %}" + (prefix + "%}" if prefix else "")
+        tasks.append({"debug": {"msg": render + "{{ " + expression + " | ansible.legacy.to_datetime }}"}})
+    tasks.extend([
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set ignored = dates.append('present') %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set copied = dates.copy() %}{% set ignored = dates.pop(0) %}"
+            "{{ copied | ansible.legacy.to_datetime }}:{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+        {"debug": {"msg": (
+            "{% set first = dates[0] %}{% set ignored = dates.extend(dates) %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+        {"debug": {"msg": (
+            "{% set ignored = dates.extend(dates) %}{% set first = dates[0] %}"
+            "{{ dates | ansible.legacy.to_datetime }}"
+        )}},
+    ])
+    play = {"hosts": "localhost", "gather_facts": False,
+            "vars": {"dates": ["present", "other", "{{ missing_date }}"]}, "tasks": tasks}
+    messages, _ = _assert_parity(tmp_path, json.dumps([play]), {"filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda dates: "count=%d" % dates.count("present")}
+"""}, use_strategy=use_strategy)
+    assert messages == ["count=1"] * len(modifier_sources) + ["count=2", "count=1:count=0", "count=2", "count=1"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_does_not_bundle_unused_configured_sources(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+    from ansiroll.loader import parse_playbook
+
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    filter_name: "{{ 'ansible.legacy.' ~ 'to_datetime' }}"
+  tasks:
+    - debug:
+        msg: "{{ ['fixture'] | map('string') | first }}"
+""", {
+        "configured/date_filters.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+
+    plays, _ = parse_playbook(str(path))
+    assert not plays[0]["jinja_plugins"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("composition", [None, "~", "+", "alias"], ids=["direct", "concat", "add", "alias"])
+def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, monkeypatch, composition):
+    from ansible.plugins.loader import filter_loader
+
+    value = "'2024-02-09 01:02:03'"
+    group_vars = {}
+    if composition is None:
+        expression = value + " | ansible.legacy.to_datetime"
+    elif composition == "alias":
+        expression = "[" + value + "] | map(filter_name) | first"
+        group_vars = {
+            "filter_namespace": "{{ 'ansible.' ~ 'legacy.' }}",
+            "filter_name": "{{ filter_namespace ~ 'to_datetime' }}",
+        }
+    else:
+        expression = "[" + value + "] | map('ansible.legacy.' " + composition + " 'to_datetime') | first"
+    group_vars["selected"] = "{{ " + expression + " }}"
+
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ selected }}"
+""", {
+        "group_vars/all.yml": json.dumps(group_vars),
+        "configured/date_filters.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    messages, _ = _ansiroll(playbook, tmp_path)
+    assert messages == ["configured fixture date"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_finds_expanded_role_filter_on_repeated_builds(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_role: {name: fixtures}
+""", {
+        "roles/fixtures/tasks/main.yml": """
+- debug:
+    msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+""",
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    })
+    expected = _ansible(path, tmp_path)
+    assert expected[0] == ["included fixture date"]
+    assert _ansiroll(path, tmp_path) == expected
+    assert _ansiroll(path, tmp_path) == expected
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("configured", ["builtin", "configured", "shared", "shared-lower-priority"])
+@pytest.mark.parametrize("role_enabled", [False, True], ids=["skipped", "activated"])
+def test_legacy_to_datetime_activates_expanded_role_filter_only_after_inclusion(
+        tmp_path, monkeypatch, role_enabled, configured, use_strategy):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    expression = "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+    play = {
+        "hosts": "localhost", "gather_facts": False, "tasks": [
+            {"debug": {"msg": expression}},
+            {"include_role": {"name": "fixtures"}, "when": role_enabled},
+            {"debug": {"msg": expression}},
+        ],
+    }
+    files = {
+        "roles/fixtures/tasks/main.yml": json.dumps([{"debug": {"msg": expression}}]),
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    }
+    initial_value = "2024-02-09 01:02:03"
+    if configured != "builtin":
+        search_paths = []
+        if configured in ("configured", "shared-lower-priority"):
+            search_paths.append(str(tmp_path / "configured"))
+            initial_value = "configured fixture date"
+            files["configured/dates.py"] = files["roles/fixtures/filter_plugins/dates.py"].replace(
+                "included fixture date", initial_value)
+        else:
+            initial_value = "included fixture date"
+        if configured.startswith("shared"):
+            search_paths.append(str(tmp_path / "roles/fixtures/filter_plugins"))
+        monkeypatch.setattr(filter_loader, "config", search_paths)
+        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", os.pathsep.join(search_paths))
+    path = _write(tmp_path, json.dumps([play]), files)
+    expected = _ansible(path, tmp_path)
+    assert expected[0][0] == initial_value
+    assert expected[0][1:] == (["included fixture date"] * 2 if role_enabled else [initial_value])
+    actual = (_ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if use_strategy
+              else _ansiroll(path, tmp_path))
+    assert actual == expected
+
+
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("role_enabled", [False, True], ids=["skipped", "activated"])
+def test_legacy_to_datetime_carries_activated_role_filters_to_later_plays(
+        tmp_path, monkeypatch, role_enabled):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    date = "2024-02-09 01:02:03"
+    expression = "{{ '" + date + "' | ansible.legacy.to_datetime | string }}"
+    plays = [
+        {"hosts": "localhost", "gather_facts": False, "tasks": [
+            {"include_role": {"name": "fixtures"}, "when": role_enabled},
+        ]},
+        {"hosts": "localhost", "gather_facts": False, "tasks": [
+            {"debug": {"msg": expression}},
+        ]},
+    ]
+    path = _write(tmp_path, json.dumps(plays), {
+        "roles/fixtures/tasks/main.yml": "[]",
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    })
+    expected = _ansible(path, tmp_path)
+    assert expected[0] == ["included fixture date" if role_enabled else date]
+    assert _ansiroll(path, tmp_path) == expected
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_discovers_role_filters_inside_include_variants(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  tasks:
+    - include_tasks: "{{ selected }}"
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+""", {
+        "config-dev.yml": "selected: with_role.yml",
+        "config-other.yml": "selected: plain.yml",
+        "with_role.yml": "- include_role: {name: fixtures}",
+        "plain.yml": "[]",
+        "roles/fixtures/tasks/main.yml": "[]",
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    })
+    assert messages == ["included fixture date"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_discovery_prefers_include_params_to_child_vars(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    directory = str(tmp_path / "configured")
+    monkeypatch.setattr(filter_loader, "config", [directory])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", directory)
+    task = {
+        "debug": {"msg": "{{ ['2024-02-09 01:02:03'] | map(filter_prefix ~ 'to_datetime') | first | string }}"},
+        "vars": {"filter_prefix": "ansible.builtin."},
+    }
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: nested.yml
+      vars:
+        filter_prefix: ansible.legacy.
+""", {
+        "nested.yml": json.dumps([task]),
+        "configured/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    expected = _ansible(path, tmp_path)
+    assert expected[0] == ["configured fixture date"]
+    assert _ansiroll(path, tmp_path) == expected
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("shadowed", [False, True], ids=["task-alias", "shadowed-play-alias"])
+def test_legacy_to_datetime_discovery_uses_task_variable_scope(tmp_path, monkeypatch, shadowed):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "config", [str(tmp_path / "configured")])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    alias = "{{ 'ansible.legacy.' ~ 'to_datetime' }}"
+    value = "2024-02-09 01:02:03"
+    task = {
+        "debug": {"msg": "{{ ['" + value + "'] | map(filter_name) | first | string }}"},
+        "vars": {"filter_name": "string" if shadowed else alias},
+    }
+    play = {"hosts": "localhost", "gather_facts": False, "tasks": [task]}
+    if shadowed:
+        play["vars"] = {"filter_name": alias}
+    path = _write(tmp_path, json.dumps([play]), {
+        "configured/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "configured fixture date"}
+""",
+    })
+    plays, _ = parse_playbook(str(path))
+    assert bool(plays[0]["jinja_plugins"]) is (not shadowed)
+    assert _ansiroll(path, tmp_path)[0] == [value if shadowed else "configured fixture date"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_materializes_return_values_before_the_next_filter(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "length={{ item | ansible.legacy.to_datetime | length }}"
+      loop: [iterator, keys, items, values, range]
+""", {
+        "filter_plugins/dates.py": """
+def date_filter(kind):
+    sample = {'a': 1, 'b': 2}
+    return {'iterator': iter([1, 2]), 'keys': sample.keys(), 'items': sample.items(),
+            'values': sample.values(), 'range': range(2)}[kind]
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": date_filter}
+""",
+    })
+    assert messages == ["length=2"] * 5
+
+
+def test_legacy_to_datetime_refuses_uncontained_filter_candidates(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    directory = tmp_path / "configured"
+    directory.mkdir()
+    source = directory / "fixture.py"
+    source.write_text("fixture")
+    original_realpath = os.path.realpath
+
+    def resolve(path, *args, **kwargs):
+        if path == str(source):
+            return str(tmp_path / "outside.py")
+        return original_realpath(path, *args, **kwargs)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("uncontained source path was opened")
+
+    monkeypatch.setattr(loader.os.path, "realpath", resolve)
+    monkeypatch.setattr(loader.os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="cannot bundle filter source"):
+        list(loader._read_jinja_plugins(str(directory), "filter", legacy_datetime_only=True))
+
+
+def test_configured_datetime_filter_identity_checks_precede_source_decoding(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    directory = tmp_path / "configured"
+    directory.mkdir()
+    (directory / "dates.py").write_text("fixture")
+    replaced = tmp_path / "replacement"
+    replaced.write_bytes(b"# coding: unregistered-fixture-encoding\n")
+    monkeypatch.setattr(loader, "_open_linked_role_source", lambda path: os.open(replaced, os.O_RDONLY))
+    with pytest.raises(ValueError, match="cannot bundle filter source") as error:
+        list(loader._read_jinja_plugins(str(directory), "filter", legacy_datetime_only=True))
+    assert "filter source changed" in str(error.value.__cause__)
+
+
+def test_configured_datetime_filter_cannot_disappear_after_stat(tmp_path, monkeypatch):
+    from ansiroll import loader
+
+    source = tmp_path / "dates.py"
+    source.write_text("fixture")
+
+    def open_missing(path):
+        assert path == str(source)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(loader, "_open_linked_role_source", open_missing)
+    with pytest.raises(ValueError, match="cannot bundle filter source") as error:
+        list(loader._read_jinja_plugins(str(tmp_path), "filter", legacy_datetime_only=True))
+    assert isinstance(error.value.__cause__, FileNotFoundError)
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("use_strategy", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+def test_legacy_to_datetime_finds_import_root_and_configured_filters(tmp_path, monkeypatch, use_strategy, configured):
+    def_directory = "configured" if configured else "filter_plugins"
+    path = _write(tmp_path, "- import_playbook: sub/plays.yml", {
+        "sub/plays.yml": """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}"
+""",
+        def_directory + "/date_filters.py": """
+from pathlib import Path
+
+source = Path(__file__).stem
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "custom fixture date from " + source}
+""",
+    })
+    if configured:
+        from ansible.plugins.loader import filter_loader
+        monkeypatch.setattr(filter_loader, "config", [str(tmp_path / def_directory)])
+        monkeypatch.setattr(filter_loader, "_paths", None)
+        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(tmp_path / def_directory))
+    wanted = _ansible(path, tmp_path)
+    seen = (_ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if use_strategy
+            else _ansiroll(path, tmp_path))
+    assert seen == wanted
+    assert seen[0] == ["custom fixture date from date_filters"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("source_kind", [
+    "annotations", "adjacent-encoding", "configured-encoding", "invalid-candidate",
+    "hidden-candidate", "dangling-candidate",
+])
+def test_bundled_datetime_filter_uses_python_source_semantics(tmp_path, monkeypatch, source_kind):
+    from ansible.plugins.loader import filter_loader
+
+    adjacent = source_kind in ("adjacent-encoding", "hidden-candidate")
+    directory = tmp_path / ("filter_plugins" if adjacent else "configured")
+    directory.mkdir()
+    if not adjacent:
+        monkeypatch.setattr(filter_loader, "config", [str(directory)])
+        monkeypatch.setattr(filter_loader, "_paths", None)
+        monkeypatch.setenv("ANSIBLE_FILTER_PLUGINS", str(directory))
+    if source_kind == "invalid-candidate":
+        (directory / "before.py").write_bytes(b"# coding: unregistered-fixture-encoding\n")
+    elif source_kind == "dangling-candidate":
+        (directory / "before.py").symlink_to("missing.py")
+    elif source_kind == "hidden-candidate":
+        (directory / ".before.py").write_text("""
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "hidden"}
+""")
+    if source_kind == "annotations":
+        source = '''from __future__ import annotations
+from dataclasses import dataclass
+from typing import ClassVar, get_type_hints
+
+@dataclass
+class Fixture:
+    label: ClassVar[str] = "annotated"
+    value: str
+
+def to_datetime(value):
+    assert get_type_hints(Fixture)["value"] is str
+    return Fixture(value).label
+'''
+        expected = "annotated"
+    else:
+        source = '''# coding: latin-1
+def to_datetime(value):
+    return "café"
+'''
+        expected = "café"
+    source += '''
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+'''
+    (directory / "dates.py").write_bytes(source.encode("latin-1"))
+    messages, _ = _assert_parity(tmp_path, '''
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+''')
+    assert messages == [expected]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "extra-var-alias"])
+def test_legacy_to_datetime_defers_compiler_specialization(tmp_path, indirect):
+    expression = "'2024-02-09 01:02:03' | ansible.legacy.to_datetime"
+    condition = ("candidate" if indirect else expression) + " == 'custom fixture date'"
+    extra = {"candidate": "{{ date_alias }}", "date_alias": "{{ " + expression + " }}"} if indirect else None
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    resolved: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+    mapped: "{{ ['2024-02-09 01:02:03'] | map('ansible.legacy.to_datetime') | first | string }}"
+  tasks:
+    - debug:
+        msg: "{{ resolved }} and {{ mapped }}"
+      when: CONDITION
+""".replace("CONDITION", json.dumps(condition)), {"filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "custom fixture date"}
+"""})
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(path), extra_vars=extra, tree_shake=True, freeze_playbook_vars=True)[0])
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, cwd=tmp_path, env=_env(), timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "custom fixture date and custom fixture date" in result.stdout
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_registers_before_play_check_mode(tmp_path):
+    output = tmp_path / "check-mode-target.txt"
+    playbook = _write(tmp_path, f"""
+- hosts: localhost
+  gather_facts: false
+  check_mode: "{{{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}}}"
+  tasks:
+    - copy:
+        content: sample
+        dest: {output}
+""", {"filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: True}
+"""})
+    run = _ansiroll(playbook, tmp_path, raw=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert not output.exists()
+
+
 def test_legacy_launcher_reports_unsupported_wrapper(tmp_path):
     from tests import _legacy_python_launcher
 

@@ -192,6 +192,45 @@ class FilterModule:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_standalone_resolves_inventory_alias_with_configured_datetime_filter(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+    from ansiroll import compile_playbook
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 14):
+        pytest.skip("requires legacy-qualified filters")
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("""inventory_hostname: "{{ selected_host | ansible.legacy.to_datetime }}"
+selected_host: "{{ lookup('env', 'ANSIROLL_TEST_DATE_HOST') }}"
+""")
+    configured = tmp_path / "configured"
+    configured.mkdir()
+    (configured / "dates.py").write_text("""from pathlib import Path
+
+suffix = Path(__file__).stem
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: value + "." + suffix}
+""")
+    monkeypatch.setattr(filter_loader, "config", [str(configured)])
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    monkeypatch.setenv("ANSIROLL_TEST_DATE_HOST", "compiled-fixture")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - assert: {that: "inventory_hostname == 'compiled-fixture.dates'"}
+    - assert: {that: "inventory_hostname_short == 'compiled-fixture'"}
+""")
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    env = dict(os.environ, ANSIROLL_HOST="launcher.example", ANSIROLL_TEST_DATE_HOST="runtime-fixture")
+    result = subprocess.run([sys.executable, str(compiled)], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("short_override", [None, "preferred"])
 def test_standalone_keeps_inventory_alias_consistent_in_vars_files(tmp_path, monkeypatch, short_override):
     from ansiroll import compile_playbook
@@ -251,6 +290,36 @@ def test_standalone_uses_resolved_inventory_alias_for_become_and_empty_fallback(
                     pretty=True) == 0
     assert seen == ([('named.example', 'named.example', 'named', ('named.example',), 'named')] * 2
                     + [('launcher.example', 'launcher.example', 'launcher', ('launcher.example',), 'launcher')] * 2)
+
+
+@pytest.mark.parametrize("core_version", ["2.14", "2.21"])
+@pytest.mark.parametrize(("inventory_hostname", "expected_host"), [
+    ("literal.example", "literal.example"),
+    ("{{ 'alias.example' }}", "alias.example"),
+])
+def test_standalone_resolves_startup_become_with_play_filter(monkeypatch, core_version, inventory_hostname,
+                                                           expected_host):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
+    seen = []
+
+    def run_nodes(rt, *args, **kwargs):
+        seen.append((rt.host, rt.become_password))
+
+    monkeypatch.setattr(runtime.Runtime, "run_nodes", run_nodes)
+    plugin_source = '''
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "fixture-token"}
+'''
+    host_vars = {
+        "inventory_hostname": inventory_hostname,
+        "ansible_become_pass": "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}",
+    }
+    plays = [{"jinja_plugins": [{"kind": "filter", "name": "fixture", "source": plugin_source}]}]
+    assert runtime.main(plays, {}, "", host_vars=host_vars, launcher_host="launcher.example", pretty=True) == 0
+    assert seen == [(expected_host, "fixture-token")]
 
 
 @pytest.mark.parametrize(("persisted", "extra", "expected"), [(False, {}, True), (True, {}, False), (True, {"dry": True}, True)])

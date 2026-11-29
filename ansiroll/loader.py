@@ -14,9 +14,11 @@ import pkgutil
 import re
 import stat
 import time
+from collections import ChainMap
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache, partial
+from importlib.util import decode_source
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -117,7 +119,7 @@ def load_adjacent_group_vars(playbook_path, vault_password_file=None):
     return _tag_untrusted(merged)
 
 
-def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbook_open=None):
+def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbook_open=None, filter_inputs=None):
     """Return (plays, actions) where actions is the set of module names to embed."""
     init_loader()
     from ansible.parsing.dataloader import DataLoader
@@ -125,6 +127,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     from ansible.utils.vars import combine_vars
     from ansible.vars.manager import VariableManager
     from ansible.playbook import Playbook
+    from ansible.plugins.loader import filter_loader
 
     loader = _make_rewriting_loader(DataLoader)
     secrets = _vault_secrets(vault_password_file)
@@ -136,15 +139,27 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         # Ansible can share its cached CLI extra vars across variable managers.
         vm._extra_vars = combine_vars(vm.extra_vars, extra_vars)
     loader.on_playbook_open = on_playbook_open
+    previous_filter_dirs = set(filter_loader._extra_dirs)
     pb = Playbook.load(path, variable_manager=vm, loader=loader)
 
     pb_dir = os.path.abspath(getattr(pb, "_basedir", None)
                              or os.path.dirname(os.path.abspath(path)))
+    play_defs = pb.get_plays()
+    known_filter_inputs = filter_inputs() if filter_inputs is not None and _core_version() >= (2, 14) else None
+    # Ansible's process-global loader can still contain directories from a
+    # previous compile call. Retain paths added or used by this playbook.
+    play_bases = [pb_dir, *loader.playbook_dirs]
+    for play in play_defs:
+        play_bases.append(getattr(play, "_included_path", None) or pb_dir)
+        play_bases.extend(role._role_path for role in (play.roles or ()) if role._role_path)
+    current_filter_dirs = {os.path.realpath(os.path.join(base, "filter_plugins")) for base in play_bases}
+    filter_dirs = [p for p in filter_loader._extra_dirs if p not in previous_filter_dirs or p in current_filter_dirs]
     plays = []
     actions = set()
     uuids = {}
     runtime_writes = set()
-    for play in pb.get_plays():
+    role_filter_dirs = set()
+    for play in play_defs:
         loader.restore_legacy_import_fields(play)
         # Like ansible-playbook (cli/playbook.py, executor/playbook_executor.py):
         # run each play with the loader's basedir set to the directory of the
@@ -152,7 +167,9 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         # independent of the compiler's working directory.
         basedir = os.path.abspath(getattr(play, "_included_path", None) or pb_dir)
         loader.set_basedir(basedir)
-        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes)
+        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes,
+                             filter_dirs=filter_dirs, filter_inputs=known_filter_inputs,
+                             role_filter_dirs=role_filter_dirs)
         compiled_play_vars = node.pop("_gather_compile_vars", None)
         hash_scope = node.pop("_gather_hash_scope", None)
         if compiled_play_vars is not None:
@@ -589,6 +606,7 @@ def _make_rewriting_loader(DataLoader):
         def __init__(self):
             super().__init__()
             self.on_playbook_open = None
+            self.playbook_dirs = set()
             self._deferred_import_fields = {}
 
         def _get_file_contents(self, file_name):
@@ -622,6 +640,8 @@ def _make_rewriting_loader(DataLoader):
             # Playbooks, task files, and vars files can have the same YAML shape.
             reader = sys._getframe(1).f_code
             playbook = reader is playbook_reader
+            if playbook:
+                self.playbook_dirs.add(self.get_basedir())
             role_tasks = reader is role_reader and sys._getframe(1).f_locals.get("subdir") in ("tasks", "handlers")
             data = super(RewritingDataLoader, self).load_from_file(*args, **kwargs)
             if not (playbook or role_tasks or reader in task_readers):
@@ -758,10 +778,15 @@ def _rewrite_includes(data, *, playbook=False, defer_import_fields=None):
 
 
 def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
-                  all_vars=None, runtime_writes=None, gather_facts=None):
+                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None, filter_inputs=None,
+                  role_filter_dirs=None):
     from ansible import constants as C
+    from ansible.plugins.loader import filter_loader
     from .runtime import _selector_template_sources
 
+    if filter_dirs is None:
+        filter_dirs = tuple(filter_loader._extra_dirs)
+    filter_config = tuple(filter_loader.config or ())
     if basedir is None:
         try:
             basedir = play._loader.get_basedir()
@@ -873,6 +898,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         _INCLUDE_IDS[0] = 0
         initial_writes = includes.runtime_writes.copy()
         includes.variant_writes.clear()
+        includes.expanded_role_filter_dirs.clear()
         includes.resolved_template = False
         play_actions = set()
         tasks = []
@@ -898,7 +924,6 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     result = {
         "name": play.name or "",
         "hosts": hosts,
-        "jinja_plugins": _collect_jinja_plugins(play, basedir),
         "gather_facts": bool(gather),
         "smart_gathering": gather_facts is None and C.DEFAULT_GATHERING == "smart",
         "gather_when": _conditions(getattr(play, "_included_conditional", None)),
@@ -948,6 +973,23 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         if gather_facts is None and scoped_options:
             result["_gather_setup_scoped"] = scoped_options
             result["_gather_setup_compile_vars"] = play_vars
+    collect_datetime_alias = False
+    if core_version >= (2, 14):
+        play_fields = {key: value for key, value in result.items() if key not in ("tasks", "handlers")}
+        authored_fields = {key: value for key, value in (play.get_ds() or {}).items()
+                           if key not in ("pre_tasks", "tasks", "post_tasks", "handlers")}
+        collect_datetime_alias = _references_legacy_datetime(
+            play_fields, authored_fields, play_vars, all_vars, manager.extra_vars, filter_inputs,
+            task_nodes=tasks + handlers, extra_vars=manager.extra_vars,
+            variable_layers=(all_vars, play_vars, filter_inputs),
+        )
+    if role_filter_dirs is None:
+        role_filter_dirs = includes.expanded_role_filter_dirs
+    else:
+        role_filter_dirs.update(includes.expanded_role_filter_dirs)
+    result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs, filter_config,
+                                                    datetime_alias=collect_datetime_alias,
+                                                    expanded_role_filter_dirs=role_filter_dirs)
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
     lookup_sources = {
@@ -1719,31 +1761,195 @@ def _conditions(value):
     return lowered
 
 
-def _collect_jinja_plugins(play, basedir):
-    """Bake playbook- and role-adjacent Jinja plugin sources (filter_plugins/,
-    test_plugins/, lookup_plugins/) so the compiled runtime can load them."""
+def _references_legacy_datetime(*sources, task_nodes=(), extra_vars=None, variable_layers=()):
+    """Limit extra filter discovery to the alias named in build-time inputs."""
+    from jinja2 import Environment, TemplateSyntaxError, nodes
+
+    from .runtime import _LEGACY_DATETIME_FILTER
+
+    def scope(*layers):
+        return ChainMap(*(layer for layer in (extra_vars, *layers) if isinstance(layer, dict)))
+
+    def task_sources(tasks, enclosing=(), params=()):
+        children = ("block", "rescue", "always", "tasks", "handlers")
+        for node in tasks:
+            node_vars = node.get("vars")
+            handler_vars = node.get("handler_block_vars")
+            include_params = node.get("include_params")
+            variables = scope(include_params, *params, node.get("role_params"), node_vars,
+                              handler_vars, *enclosing, node.get("role_vars"),
+                              *variable_layers, node.get("role_defaults"))
+            for key, value in node.items():
+                if key not in children and not (key == "_baked" and node.get("special") == "copy"):
+                    yield value, variables
+            child_params = node_vars if node.get("type") == "include" and include_params is None else include_params
+            for key in children:
+                yield from task_sources(node.get(key) or (), (node.get("apply_vars"), node_vars, *enclosing),
+                                        (child_params, *params))
+
+    def static_name(node, variables, active=()):
+        if isinstance(node, nodes.Const):
+            return node.value if type(node.value) is str else None
+        if isinstance(node, nodes.Name):
+            if node.name in active:
+                return None
+            value = variables.get(node.name)
+            if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}:
+                return value["__ansiroll_unsafe__"]
+            if not isinstance(value, str) or not _is_templated(value):
+                return value if isinstance(value, str) else None
+            body = parser.parse(value).body
+            if len(body) != 1 or not isinstance(body[0], nodes.Output):
+                return None
+            parts = body[0].nodes
+            active = (*active, node.name)
+        elif isinstance(node, nodes.TemplateData):
+            return node.data
+        elif isinstance(node, nodes.Concat):
+            parts = node.nodes
+        elif isinstance(node, nodes.Add):
+            parts = (node.left, node.right)
+        else:
+            return None
+        strings = [static_name(part, variables, active) for part in parts]
+        return "".join(strings) if all(part is not None for part in strings) else None
+
+    def mapped_alias(tree, variables):
+        for expression in tree.find_all(nodes.Filter):
+            name = expression.name
+            for arg in expression.args:
+                if name is None or name.rsplit(".", 1)[-1] != "map":
+                    break
+                name = static_name(arg, variables)
+                if name == _LEGACY_DATETIME_FILTER:
+                    return True
+        return False
+
+    parser = None
+    play_scope = scope(*variable_layers)
+    pending = [(value, play_scope) for value in sources]
+    pending.extend(task_sources(task_nodes))
+    seen = set()
+    while pending:
+        value, variables = pending.pop()
+        visit = (id(value), id(variables))
+        if isinstance(value, str):
+            if _LEGACY_DATETIME_FILTER in value:
+                return True
+            if "map" in value:
+                if parser is None:
+                    parser = Environment()
+                source = value if _is_templated(value) else "{{ " + value + " }}"
+                try:
+                    if mapped_alias(parser.parse(source), variables):
+                        return True
+                except (TemplateSyntaxError, RecursionError):
+                    pass
+        elif isinstance(value, (dict, list, tuple)) and visit not in seen:
+            seen.add(visit)
+            pending.extend((item, variables) for item in value)
+            if isinstance(value, dict):
+                pending.extend((item, variables) for item in value.values())
+    return False
+
+
+def _configured_filter_dirs(loader, config):
+    # Ask Core for the configured search order independently of role paths.
+    # A detached loader avoids mutating the live plugin loader or its caches.
+    configured = object.__new__(type(loader))
+    configured.__dict__.update(vars(loader), config=config, _extra_dirs=[], _paths=None)
+    return [os.path.realpath(entry.path) for entry in configured._get_paths_with_context() if not entry.internal]
+
+
+def _collect_jinja_plugins(play, basedir, filter_dirs, filter_config, *, datetime_alias=False,
+                           expanded_role_filter_dirs=()):
+    """Bake Jinja plugins, including the legacy datetime alias's search path."""
     bases = [basedir]
     for role in (getattr(play, "roles", None) or []):
         path = getattr(role, "_role_path", None)
         if path:
             bases.append(path)
     plugins = []
+    baked_filter_dirs = set()
     for base in dict.fromkeys(bases):
-        for kind, sub in (("filter", "filter_plugins"), ("test", "test_plugins"),
-                          ("lookup", "lookup_plugins")):
-            d = os.path.join(base, sub)
-            if not os.path.isdir(d):
-                continue
-            for fn in sorted(os.listdir(d)):
-                if not fn.endswith(".py") or fn.startswith("__"):
-                    continue
-                try:
-                    with open(os.path.join(d, fn), "r", encoding="utf-8") as fh:
-                        plugins.append({"kind": kind, "name": fn[:-3],
-                                        "source": fh.read()})
-                except OSError:
-                    continue
+        for kind in ("filter", "test", "lookup"):
+            directory = os.path.join(base, kind + "_plugins")
+            if kind == "filter":
+                baked_filter_dirs.add(os.path.realpath(directory))
+            plugins.extend(_read_jinja_plugins(directory, kind))
+
+    if datetime_alias:
+        from ansible.plugins.loader import filter_loader
+
+        dynamic = [path for path in filter_loader._extra_dirs
+                   if path in expanded_role_filter_dirs and path not in filter_dirs]
+        configured = _configured_filter_dirs(filter_loader, filter_config)
+        ordered = {path: rank for rank, path in enumerate(dict.fromkeys(
+            os.path.realpath(p) for p in (*filter_dirs, *configured, *dynamic)
+        ))}
+        for plugin in plugins:
+            directory = plugin.pop("_directory")
+            if plugin["kind"] == "filter":
+                plugin["legacy_datetime_priority"] = ordered.get(directory, len(ordered))
+        for directory, priority in ordered.items():
+            if directory not in baked_filter_dirs:
+                for plugin in _read_jinja_plugins(directory, "filter", legacy_datetime_only=True):
+                    plugin.pop("_directory")
+                    plugin.update(legacy_datetime_only=True, legacy_datetime_priority=priority)
+                    if directory in dynamic:
+                        plugin["legacy_datetime_role_dir"] = directory
+                    if directory in configured and directory not in filter_dirs:
+                        plugin["legacy_datetime_configured"] = True
+                    plugins.append(plugin)
+    else:
+        for plugin in plugins:
+            plugin.pop("_directory")
     return plugins or None
+
+
+def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
+    if not os.path.isdir(directory):
+        return
+    real_dir = os.path.realpath(directory)
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".py") or name.startswith((".", "__")):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if legacy_datetime_only:
+                resolved = os.path.realpath(path)
+                if not _visible_below(resolved, real_dir):
+                    raise OSError("resolved source is outside its visible filter directory")
+                try:
+                    expected = os.stat(resolved, follow_symlinks=False)
+                except FileNotFoundError:
+                    # Core skips a dangling candidate at discovery time.
+                    continue
+                if not stat.S_ISREG(expected.st_mode):
+                    continue
+                fd = _open_linked_role_source(resolved)
+                try:
+                    opened = os.fstat(fd)
+                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(expected, opened):
+                        raise OSError("filter source changed during lookup")
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        raw_source = fh.read()
+                finally:
+                    os.close(fd)
+            else:
+                with open(path, "rb") as fh:
+                    raw_source = fh.read()
+        except OSError as ex:
+            if legacy_datetime_only:
+                raise ValueError("cannot bundle filter source %r for legacy to_datetime" % path) from ex
+            continue
+        try:
+            source = decode_source(raw_source)
+        except (UnicodeError, SyntaxError, LookupError):
+            # Invalid Python source can be skipped. Failed identity checks
+            # above must still stop configured candidate discovery.
+            continue
+        yield {"kind": kind, "name": name[:-3], "source": source, "_directory": real_dir}
 
 
 def _assign_runtime_ids(tasks, handlers):
@@ -2044,6 +2250,7 @@ class _IncludeVariables:
         self.controller_execution = controller_execution
         self.source_walk_cache = {}
         self.variant_writes = set()
+        self.expanded_role_filter_dirs = set()
         self.resolved_template = False
         # Replay of a known vars file can only redefine keys found in its candidates.
         self.vars_file_writes = set()
@@ -2457,6 +2664,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
                 continue
         if expanded is not None and expanded.get("type") == "include":
             actions.update(variant_actions)
+            includes.expanded_role_filter_dirs.update(branch.expanded_role_filter_dirs)
             writes.update(branch.runtime_writes | branch.variant_writes)
             body = {"type": "block", "block": expanded["tasks"], "include_variant": _include_variant_label(key),
                     "include_id": expanded.get("include_id"), "tasks_ref": expanded.get("tasks_ref"),
@@ -3215,6 +3423,7 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
     include_id = None
     tasks = []
     handlers = []
+    role_filter_dirs = []
     if ref is None:
         try:
             roots = [os.path.realpath(basedir)]
@@ -3242,6 +3451,13 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
             _bind_include_apply_flags(parent, apply_options)
         except Exception:
             return None
+        if _core_version() >= (2, 14):
+            from ansible.plugins.loader import filter_loader
+
+            role_paths = {os.path.realpath(os.path.join(loaded._role_path, "filter_plugins"))
+                          for loaded in (role, *role.get_all_dependencies()) if loaded._role_path}
+            role_filter_dirs = [path for path in filter_loader._extra_dirs if path in role_paths]
+            includes.expanded_role_filter_dirs.update(role_filter_dirs)
         includes.record_writes(blocks + handler_blocks)
         nested_includes = _register_included(blocks + handler_blocks)
         if parent is not task and render_apply and parent.vars:
@@ -3285,6 +3501,8 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
     role_defaults, role_vars = _role_vars(task)
     node = _include_node(task, "include_role", name, basedir,
                          role_defaults, role_vars, tasks, include_id, ref, handlers)
+    if role_filter_dirs:
+        node["legacy_datetime_role_dirs"] = role_filter_dirs
     if "become" in apply_options.get("apply_flags", ()):
         search_path = _raw_search_path(task, basedir)
         loader_basedir = task._loader.get_basedir()

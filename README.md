@@ -102,6 +102,12 @@ of runtime-selected `vars_files` are omitted from the standalone artifact. For
 runtime-selected data, use a play variable and supply its value at launch
 through `ANSIROLL_EXTRA_VARS` or the JSON file named by `ANSIROLL_VARS_FILE`.
 
+When a build-time playbook or variable names `ansible.legacy.to_datetime`, the
+compiler includes filter candidates from the imported playbook directories and
+configured filter search paths. Extra sources must resolve inside their filter
+directory. An alias supplied only at launch cannot add a configured filter
+source to the compiled artifact.
+
 Use the Ansiroll strategy plugin for `include_vars` tasks. A standalone artifact
 has no strategy controller, so any `include_vars` task it reaches fails at runtime.
 

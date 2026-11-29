@@ -233,6 +233,315 @@ def test_missing_jinja_plugin_errors_match_ansible(t, expression, expected):
     assert expected in getattr(out, "_undefined_hint", "")
 
 
+def test_configured_role_datetime_filter_is_not_reloaded_on_activation(monkeypatch):
+    from ansiroll.runtime import Runtime
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    loaded = []
+
+    def load(plugin, method):
+        loaded.append(plugin["name"])
+        return {"to_datetime": lambda value: "fixture"}
+
+    monkeypatch.setattr(runtime.templater, "_load_jinja_plugin", load)
+    runtime.templater.register_plugins([{
+        "name": "fixture", "kind": "filter", "legacy_datetime_only": True,
+        "legacy_datetime_configured": True, "legacy_datetime_role_dir": "fixture-role",
+    }])
+    source = "{{ 'example' | ansible.legacy.to_datetime }}"
+    assert runtime.template(source, runtime.ctx()) == "fixture"
+    runtime.templater.activate_datetime_roles(("fixture-role",))
+    assert runtime.template(source, runtime.ctx()) == "fixture"
+    assert loaded == ["fixture"]
+
+
+@pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
+def test_legacy_to_datetime_inspects_local_markers_on_modern_core(monkeypatch, core_version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
+    templater = _Templater()
+    templater.register_plugins([{"kind": "filter", "name": "date_filters", "source": """
+class DateFilter:
+    @property
+    def accept_args_markers(self):
+        raise ValueError("fixture plugin load failure")
+
+    def __call__(self, value):
+        return "local date"
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": DateFilter()}
+"""}, {"kind": "filter", "name": "later_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "later local date"}
+"""}])
+
+    ctx = {"stamp": "2024-2-9 1:2:3"}
+    out = templater.render_string("{{ stamp | ansible.legacy.to_datetime }}", ctx)
+    if core_version in ("2.14", "2.18"):
+        assert out == "local date"
+    else:
+        assert "filter plugin 'ansible.legacy.to_datetime' failed to load: fixture plugin load failure" in out._undefined_hint
+    assert templater.render_string("{{ stamp | ansible.builtin.to_datetime | string }}", ctx) == "2024-02-09 01:02:03"
+
+
+@pytest.mark.parametrize("accept_markers", [False, True])
+@pytest.mark.parametrize(("argument", "mode"), [
+    ("{'stamp': missing_date}", "dict"),
+    ("{'nested': [missing_date]}", "nested"),
+    ("(missing_date,)", "tuple"),
+    ("[missing_date]", "iterate"),
+    ("[missing_date]", "sort"),
+    ("dates", "sort"),
+    ("['present', missing_date]", "remove"),
+    ("dates", "remove"),
+    ("['present', missing_date]", "contains"),
+    ("dates", "contains"),
+    ("[missing_date]", "add"),
+    ("dates", "add"),
+    ("[missing_date]", "radd"),
+    ("dates", "radd"),
+    ("[missing_date]", "read_add"),
+    ("dates", "read_add"),
+    ("['present', missing_date]", "repeat"),
+    ("dates", "repeat"),
+    ("['present', missing_date]", "read_repeat"),
+    ("dates", "read_repeat"),
+    ("[missing_date]", "mixed_add"),
+    ("{'stamp': missing_date}", "ignore"),
+])
+def test_legacy_datetime_filter_observes_inline_container_members(monkeypatch, accept_markers, argument, mode):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = runtime.Runtime({}, "", {}).templater
+    templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
+def read_date(value, mode, alternate):
+    if mode == "dict":
+        value.get("stamp")
+    elif mode == "nested":
+        value["nested"][0]
+    elif mode == "tuple":
+        value[0]
+    elif mode == "iterate":
+        return map(lambda member: "fixture", value)
+    elif mode == "sort":
+        value.sort(key=lambda member: 0)
+    elif mode == "remove":
+        value.remove("present")
+    elif mode == "contains":
+        "present" in value
+    elif mode == "add":
+        value + ["other"]
+    elif mode == "radd":
+        ["other"] + value
+    elif mode == "read_add":
+        (value + ["other"])[-2]
+    elif mode == "repeat":
+        2 * value
+        value * 2
+    elif mode == "read_repeat":
+        (value * 2)[-1]
+    elif mode == "mixed_add":
+        value + alternate
+        alternate + value
+    return "kept"
+
+read_date.accept_lazy_markers = %r
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": read_date}
+""" % accept_markers}])
+    source = "{{ %s | ansible.legacy.to_datetime(%r, dates) | default('missing') }}" % (argument, mode)
+    context = {"dates": ["present", "{{ missing_date }}"]}
+    if mode in ("ignore", "add", "radd", "repeat", "mixed_add") or accept_markers:
+        assert templater.render_string(source, context) == (["fixture"] if mode == "iterate" else "kept")
+    else:
+        assert templater.render_string(source, context) == "missing"
+
+
+def test_legacy_datetime_filter_cache_is_limited_to_condition(monkeypatch):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = runtime.Runtime({}, "", {}).templater
+    templater.register_plugins([{"kind": "filter", "name": "fixture_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda values: values.count("present")}
+"""}])
+    for _ in range(3):
+        assert templater.evaluate("dates | ansible.legacy.to_datetime == 0", {"dates": ["present"]})
+        assert templater._datetime_filter_lists is None
+
+
+def test_legacy_datetime_filter_reuses_jinja_list_observations(monkeypatch):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = runtime.Runtime({}, "", {}).templater
+    templater.register_plugins([{"kind": "filter", "name": "fixture_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda values: "%d:%s" % (values.count("present"), values[0])}
+"""}])
+    calls = []
+
+    def observed():
+        calls.append(None)
+        return "present"
+
+    templater.env.globals["observed"] = observed
+    result = templater.render_string(
+        "{% set first = dates[0] %}{{ dates | ansible.legacy.to_datetime }}:{{ dates[0] }}",
+        {"dates": ["{{ observed() }}", "{{ undefined }}"]},
+    )
+    assert result == "1:present:present"
+    assert len(calls) == 1
+
+
+def test_bundled_datetime_modules_follow_templater_lifetime(monkeypatch):
+    import gc
+    import sys
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    plugin = {
+        "kind": "filter", "name": "lifecycle_fixture", "legacy_datetime_only": True,
+        "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: __name__}
+""",
+    }
+    templaters = [_Templater() for _ in range(3)]
+    for templater in templaters:
+        templater.register_plugins([plugin])
+    del templater
+    names = [templater.render_string("{{ 'fixture' | ansible.legacy.to_datetime }}", {})
+             for templater in templaters]
+    assert len(set(names)) == len(names)
+    assert all(name in sys.modules for name in names)
+    templaters.clear()
+    gc.collect()
+    assert all(name not in sys.modules for name in names)
+
+
+@pytest.mark.parametrize("entry_point", ["standalone", "agent", "startup-error"])
+def test_runtime_unregisters_jinja_plugins_that_keep_the_environment(monkeypatch, entry_point):
+    import sys
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    plugin = {
+        "kind": "filter", "name": "lifecycle_fixture", "legacy_datetime_only": True,
+        "source": """
+from jinja2 import pass_environment
+
+environment = None
+
+@pass_environment
+def to_datetime(env, value):
+    global environment
+    environment = env
+    return __name__
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": to_datetime}
+""",
+    }
+    plays = [{"jinja_plugins": [plugin]}]
+    names = []
+
+    def observe(templater):
+        name = templater.render_string("{{ 'fixture' | ansible.legacy.to_datetime }}", {})
+        assert sys.modules[name].environment._ansiroll_templater is templater
+        names.append(name)
+
+    def run_nodes(rt, *args, **kwargs):
+        if not names:
+            observe(rt.templater)
+
+    monkeypatch.setattr(runtime.Runtime, "run_nodes", run_nodes)
+    if entry_point == "standalone":
+        assert runtime.main(plays, {}, "", pretty=True) == 0
+    elif entry_point == "startup-error":
+        def fail_alias(templater, *args):
+            observe(templater)
+            raise RuntimeError("fixture inventory alias failure")
+
+        monkeypatch.setattr(runtime, "_standalone_inventory_alias", fail_alias)
+        with pytest.raises(RuntimeError, match="fixture inventory alias failure"):
+            runtime.main(plays, {}, "", host_vars={"inventory_hostname": "{{ fixture }}"},
+                         launcher_host="localhost", pretty=True)
+    else:
+        for name, value in {"PLAYS": plays, "MODULES": {}, "ANSIBALLZ_CODE": ""}.items():
+            monkeypatch.setattr(runtime, name, value, raising=False)
+        monkeypatch.setattr(runtime.os, "dup", lambda fd: 99)
+        monkeypatch.setattr(runtime.os, "dup2", lambda source, dest: None)
+        monkeypatch.setattr(runtime, "_chan_send", lambda fd, frame: None)
+        monkeypatch.setattr(sys, "stdout", sys.stdout)
+        monkeypatch.delenv("ANSIROLL_ACCELERATED_MODULES", raising=False)
+        monkeypatch.delenv("ANSIROLL_FAST_FACTS", raising=False)
+        runtime.agent_main()
+
+    assert len(names) == 1
+    try:
+        assert names[0] not in sys.modules
+    finally:
+        sys.modules.pop(names[0], None)
+
+
+@pytest.mark.parametrize("method", ["extend", "__iadd__", "__imul__"])
+@pytest.mark.parametrize("location", ["template", "filter"])
+@pytest.mark.parametrize("observed_before", [False, True])
+def test_datetime_filter_list_keeps_duplicated_slots_independent(monkeypatch, method, location, observed_before):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    rt = runtime.Runtime({}, "", {})
+    rt.templater._datetime_filter_lists = {}
+    source = runtime._LazyTplList(["present", "{{ undefined }}"], rt, {})
+    dates = source if location == "template" else source._datetime_view()
+    if observed_before:
+        assert dates[0] == "present"
+    original_iter = runtime._LazyTplList.__iter__
+
+    def bounded_iter(value):
+        assert value is not dates, "self-extension iterated over the list being extended"
+        return original_iter(value)
+
+    monkeypatch.setattr(runtime._LazyTplList, "__iter__", bounded_iter)
+    result = getattr(dates, method)(2 if method == "__imul__" else dates)
+    assert result is (None if method == "extend" else dates)
+    assert len(dates) == 4
+    if location == "template":
+        assert list.copy(dates) == ["present", "{{ undefined }}"] * 2
+        view = dates._datetime_view()
+    else:
+        view = dates
+    assert dates[0] == "present"
+    assert view.count("present") == (2 if observed_before else 1)
+    assert dates[2] == "present"
+    assert view.count("present") == 2
+
+
+@pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
+@pytest.mark.parametrize(("result", "expected"), [
+    ("iter([1, 2])", [1, 2]),
+    ("range(1, 3)", [1, 2]),
+    ("{'day': 1}.keys()", ["day"]),
+    ("{'day': 1}.values()", [1]),
+    ("{'day': 1}.items()", [("day", 1)]),
+])
+def test_legacy_datetime_filter_materializes_results(monkeypatch, core_version, result, expected):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
+    templater = _Templater()
+    templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda _: %s}
+""" % result}])
+    assert templater.render_string("{{ 0 | ansible.legacy.to_datetime }}", {}) == expected
+    assert templater.render_string("{{ 0 | ansible.legacy.to_datetime | length }}", {}) == len(expected)
+
+
 def test_lookup_templates_nested_constant_terms(t):
     assert render(t, "{{ lookup('list', ['{{ 1 }}']) }}") == [1]
     assert render(t, "{{ lookup('dict', {'key': '{{ 1 }}'}) }}") == {

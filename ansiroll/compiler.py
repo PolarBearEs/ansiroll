@@ -20,6 +20,7 @@ import io
 import json
 import os
 import zipfile
+from functools import lru_cache
 
 from .embed import ModuleEmbedder
 from .loader import (
@@ -115,8 +116,13 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                      tree_shake=False, freeze_playbook_vars=False,
                      freeze_vars=None, on_playbook_open=None):
     """Parse, embed modules, and return (source_text, manifest_dict)."""
+    @lru_cache(maxsize=1)
+    def group_data():
+        return load_adjacent_group_vars(playbook_path, vault_password_file=vault_password_file)
+
     plays, actions = parse_playbook(playbook_path, vault_password_file=vault_password_file,
-                                   extra_vars=extra_vars, on_playbook_open=on_playbook_open)
+                                   extra_vars=extra_vars, on_playbook_open=on_playbook_open,
+                                   filter_inputs=group_data)
     for play in plays:
         for entry in play.get("deferred_vars_files") or ():
             if entry.get("unmodeled") and not entry.get("has_compile_selection"):
@@ -124,8 +130,7 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                     "ansiroll: vars_files name %r starts with a template that is only known at run time, so its "
                     "files cannot be bundled; make it resolvable at compile time (e.g. with -e)"
                     % entry["unmodeled"][0])
-    group_vars = load_adjacent_group_vars(playbook_path,
-                                          vault_password_file=vault_password_file)
+    group_vars = group_data()
     alias = group_vars.get("inventory_hostname")
     if plays and _is_templated(alias):
         lookups = {"env": set(), "config": set()}
@@ -463,7 +468,8 @@ def _condition_value(condition, variables, templater):
     def is_runtime_input(name):
         return name not in variables
 
-    if any(_depends_on_vars(variables[name], variables, is_runtime_input)
+    if any(_runtime_dependent(variables[name], variables, templater.env)
+           or _depends_on_vars(variables[name], variables, is_runtime_input)
            for name in referenced & variables.keys()):
         return None
     if not referenced.issubset(variables):
@@ -566,10 +572,12 @@ def _runtime_dependent(value, variables, env, _seen=None):
 
 def _uses_nondeterministic_filter(parsed):
     from jinja2 import nodes
+    from .runtime import _LEGACY_DATETIME_FILTER
+
     for node in parsed.find_all(nodes.Filter):
-        name = node.name.rsplit(".", 1)[-1]
+        name = node.name
         args = iter(node.args)
-        while name == "map":
+        while name.rsplit(".", 1)[-1] == "map":
             # map(attribute=...) does not call a filter. For positional map,
             # each mapped filter consumes its name before forwarding arguments.
             arg = next(args, None)
@@ -579,8 +587,9 @@ def _uses_nondeterministic_filter(parsed):
                 break
             if not isinstance(arg, nodes.Const) or not isinstance(arg.value, str):
                 return True
-            name = arg.value.rsplit(".", 1)[-1]
-        if name in _NONDETERMINISTIC_FILTERS:
+            name = arg.value
+        # The local override is registered only when the play starts.
+        if name == _LEGACY_DATETIME_FILTER or name.rsplit(".", 1)[-1] in _NONDETERMINISTIC_FILTERS:
             return True
     return False
 
