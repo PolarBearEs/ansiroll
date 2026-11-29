@@ -3835,6 +3835,22 @@ def test_include_loop_resolves_no_log_from_early_item_register(monkeypatch, stat
     assert all(frame["no_log"] and diagnostic not in repr(frame["result"]) for frame in frames)
 
 
+def test_include_loop_censors_invalid_index_from_pre_loop_register(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    diagnostic = "synthetic-bad-index"
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        loop=["fixture"], index_var="{{ index_name }}", register="selected",
+        no_log="{{ selected is defined and selected is failed }}", tasks=[],
+    )
+    rt, frames = run([include], host_vars={"index_name": diagnostic})
+    assert rt.failed and diagnostic in rt.vars["selected"]["msg"]
+    failed, = by_name(frames, "include")
+    assert failed["no_log"] and diagnostic not in repr(failed["result"])
+
+
 @pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
 @pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
 def test_include_loop_break_when_censors_private_neighbor_without_label(monkeypatch, capsys, version, no_log):

@@ -6326,6 +6326,8 @@ class Runtime:
         apply_flags = {}
         apply_vars = {}
         private_neighbors = overlay.get(_INCLUDE_PRIVATE_NEIGHBORS, False)
+        register = node.get("register")
+        unified_results = _core_at_least(2, 21)
         items, result, ignore = self._resolve_task_loop(node, base_ctx)
         metadata_flags = None
         loop_var = None
@@ -6355,7 +6357,12 @@ class Runtime:
                         result = {"changed": False, "failed": True, "msg": str(error)}
         if result is not None:
             if include_no_log is None:
-                include_no_log, _ = self._resolve_task_no_log(node, base_ctx)
+                no_log_ctx = base_ctx
+                if (unified_results and node.get("loop") is not None and register and result.get("failed")
+                        and node.get("no_log") not in (None, False, True)):
+                    # Core installs the current loop failure before censoring it.
+                    no_log_ctx = {**base_ctx, register: _registered_result(node, result)}
+                include_no_log, _ = self._resolve_task_no_log(node, no_log_ctx)
             status = _status_of(result)
             callback_result = None
             if private_neighbors and status == "failed" and "msg" in result:
@@ -6372,7 +6379,6 @@ class Runtime:
             return
         tally_ok = node.get("tally_include_ok", True)
         looped = items is not None
-        register = node.get("register")
         # Explicit per-item updates were backported after the initial 2.16
         # and 2.17 releases. An earlier include action returns before writing
         # its register, so later iterations only see the prior task's value.
@@ -6392,7 +6398,6 @@ class Runtime:
         failed_items_ignored = True
         legacy_failure = None
         legacy_diagnostic = None
-        unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
                 result = include_result(filename)
