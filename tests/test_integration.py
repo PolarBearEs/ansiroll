@@ -5928,6 +5928,34 @@ def test_strategy_rejects_replaced_normalized_role_source_before_reading(tmp_pat
     assert "normalized source changed during lookup" in result["error"]
 
 
+def test_strategy_uses_descriptor_metadata_for_hardlinked_template(tmp_path, monkeypatch):
+    resolved = tmp_path / "normalized.j2"
+    resolved.write_bytes(b"template fixture")
+    resolved.chmod(0o640)
+    raw = tmp_path / "lookup.j2"
+    os.link(resolved, raw)
+    dataloader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(raw),
+        path_dwim=lambda path: str(resolved),
+    )
+    task = SimpleNamespace(_loader=dataloader, action="template", get_search_path=lambda: [str(tmp_path)])
+    original_stat = os.stat
+
+    def raw_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == str(raw):
+            resolved.chmod(0o644)
+        return info
+
+    monkeypatch.setattr(os, "stat", raw_stat)
+    result = _load_strategy_module().StrategyModule._read_controller_source(raw.name, role_task=task)
+
+    assert base64.b64decode(result["data"]) == b"template fixture"
+    assert result["meta"]["fullpath"] == str(raw)
+    assert result["meta"]["mode"] == 0o644
+
+
 def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
     from ansible.parsing.dataloader import DataLoader
     from ansible.parsing.vault import VaultLib, VaultSecret

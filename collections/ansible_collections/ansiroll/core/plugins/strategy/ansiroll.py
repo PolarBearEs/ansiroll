@@ -870,7 +870,7 @@ class StrategyModule(StrategyBase):
                     if normalized_info is not None and not os.path.samestat(normalized_info, st):
                         raise OSError("normalized source changed during lookup")
                     data = fh.read()
-                if is_template and raw_info is not None:
+                if is_template and raw_info is not None and not os.path.samestat(raw_info, st):
                     st = raw_info
                 if archive_decrypt:
                     data, _ = _decrypt_controller_file(loader, fullpath, data)

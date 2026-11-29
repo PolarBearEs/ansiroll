@@ -4072,10 +4072,21 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     if not os.path.isabs(src):
         return False
     tree_dir = os.path.dirname(_JINJA_RE.split(src, 1)[0])
-    root = os.path.realpath(basedir)
-    if not os.path.isdir(tree_dir) or not _visible_below(tree_dir, basedir) or not _visible_below(
-            os.path.realpath(tree_dir), root):
+    if not os.path.isdir(tree_dir) or not _visible_below(tree_dir, basedir):
         return False
+    tree_root = os.path.realpath(tree_dir)
+    root = os.path.realpath(basedir)
+    if not _visible_below(tree_root, root):
+        return False
+    tree_info = None
+    if _ROLE_DIRECTORY_SEARCH_FLAG is None and tree_dir == tree_root:
+        # os.walk already reads the fixed tree directory. Open ordinary
+        # candidates from there when opening its searchable ancestors for
+        # reading is unavailable. Verify the anchor and payload identities.
+        try:
+            tree_info = os.stat(tree_dir, follow_symlinks=False)
+        except OSError:
+            return False
     pattern = re.compile(".*".join(re.escape(part) for part in _JINJA_RE.split(src)) + r"\Z", re.S)
     baked = {}
     meta = {}
@@ -4097,7 +4108,14 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
             if not _visible_below(resolved, root):
                 continue
             try:
-                with _checked_role_source(resolved, opener=_open_linked_role_source) as (fh, st):
+                opener = _open_linked_role_source
+                selected = None
+                if tree_info is not None and path == resolved and _visible_below(resolved, tree_dir):
+                    selected = os.stat(path, follow_symlinks=False)
+                    opener = partial(opener, anchor=tree_dir, anchor_info=tree_info)
+                with _checked_role_source(resolved, opener=opener) as (fh, st):
+                    if selected is not None and not os.path.samestat(selected, st):
+                        raise OSError("source changed during lookup")
                     remaining = _ABSOLUTE_TREE_LIMIT - size
                     if st.st_size > remaining:
                         return False
@@ -5533,12 +5551,23 @@ def _linked_role_source_prefix(pattern):
     return prefix, False
 
 
-def _open_linked_role_source(resolved_path):
+def _open_linked_role_source(resolved_path, *, anchor=os.sep, anchor_info=None):
     """Open a validated real path without following replacement symlinks."""
-    *directories, filename = resolved_path.split(os.sep)[1:]
+    prefix = anchor.rstrip(os.sep) + os.sep
+    if not resolved_path.startswith(prefix):
+        raise OSError("source is not below its lookup directory")
+    *directories, filename = resolved_path[len(prefix):].split(os.sep)
+    if ".." in directories or filename in ("", ".", ".."):
+        raise OSError("source is not below its lookup directory")
     directory_flags = (_ROLE_DIRECTORY_SEARCH_FLAG or os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(os.sep, directory_flags)
+    parent = os.open(anchor, directory_flags)
     try:
+        if anchor_info is not None:
+            current_anchor = os.stat(anchor, follow_symlinks=False)
+            if (not os.path.samestat(anchor_info, os.fstat(parent))
+                    or not os.path.samestat(anchor_info, current_anchor)
+                    or os.path.realpath(anchor) != anchor):
+                raise OSError("source directory changed during lookup")
         for directory in directories:
             child = os.open(directory, directory_flags, dir_fd=parent)
             os.close(parent)

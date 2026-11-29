@@ -967,6 +967,42 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
     assert "_baked_meta" not in node
 
 
+@pytest.mark.parametrize("changed", [None, "directory", "source"])
+def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, monkeypatch, changed):
+    import errno
+
+    from ansiroll import loader
+
+    anchor = tmp_path / "search-only" / "templates"
+    anchor.mkdir(parents=True)
+    source = anchor / "app.j2"
+    source.write_text("ordinary fixture")
+    checks = {"directory": anchor.stat(), "source": source.stat()}
+    original_open, original_fstat = os.open, os.fstat
+
+    def open_search_only(path, flags, *args, **kwargs):
+        if path == "search-only" and flags & os.O_DIRECTORY:
+            raise PermissionError(errno.EACCES, "directory is only searchable", path)
+        return original_open(path, flags, *args, **kwargs)
+
+    def fstat_descriptor(fd):
+        info = original_fstat(fd)
+        if changed is not None and os.path.samestat(info, checks[changed]):
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino + 1, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(loader, "_ROLE_DIRECTORY_SEARCH_FLAG", None)
+    monkeypatch.setattr(os, "open", open_search_only)
+    monkeypatch.setattr(os, "fstat", fstat_descriptor)
+    node = {"action": "template"}
+    assert loader._bake_absolute_tree(node, str(anchor / "{{ selection }}.j2"), str(tmp_path), True)
+    baked = node["_baked"][str(source)]
+    if changed is None:
+        assert baked == "ordinary fixture"
+    else:
+        assert changed + " changed during lookup" in baked["__ansiroll_source_error__"]
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires a POSIX FIFO")
 def test_compile_dynamic_role_source_prefix_keeps_blocker_from_earlier_root(tmp_path):
     _write(tmp_path, {"pb.yml": """
