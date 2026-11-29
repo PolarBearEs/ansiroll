@@ -10592,7 +10592,7 @@ def test_strategy_discards_unpublished_legacy_fact_routes(monkeypatch, action, l
     item = {"ansible_facts": {"marker": "value"}}
     result = SimpleNamespace(_result={"results": [item] if looped else None}, _host=host, _task=task,
                              is_failed=lambda: False, is_unreachable=lambda: False, is_skipped=lambda: False)
-    strategy._fact_routes = {("origin", "loop"): ["recipient"]} if looped else {}
+    strategy._fact_routes = {("origin", "loop"): [("recipient", "recipient")]} if looped else {}
     strategy._legacy_fact_items = {}
     monkeypatch.setattr(module, "_UnifiedTaskResult", None)
     monkeypatch.setattr(module._LinearStrategy, "_process_pending_results", lambda *_: [result])
