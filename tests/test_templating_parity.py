@@ -5719,6 +5719,21 @@ def test_debug_var_omits_nested_registered_values(tmp_path, use_strategy):
     assert json.loads(messages[-1]) == [{"keep": ["nested"]}, "last"]
 
 
+def test_debug_verbosity_skip_register_preserves_success_status(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: hidden at verbosity zero, verbosity: 1}
+      register: saved
+      loop: [fixture]
+    - debug: {msg: registered skip}
+      when: saved.results[0].skipped and not saved.results[0].failed
+""")
+    assert messages == ["registered skip"]
+    assert recap[4] == "1"
+
+
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
     from ansible.release import __version__
     from packaging.version import Version

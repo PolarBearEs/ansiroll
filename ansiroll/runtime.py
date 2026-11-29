@@ -8083,7 +8083,7 @@ class Runtime:
                     raise
             # Standalone artifacts run at verbosity zero.
             if self.on_result is None and _debug_verbosity(args) > 0:
-                return {"changed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
+                return {"changed": False, "failed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.
