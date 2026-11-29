@@ -5526,7 +5526,7 @@ class Runtime:
     def _debug_json_default(self):
         config = self.vars.get("__ansiroll_controller_config") or {}
         # Legacy non-native debug renders a scalar datetime as text with a space.
-        if config.get("DEFAULT_JINJA2_NATIVE") is True and _legacy_templating():
+        if _core_at_least(2, 19) or (_legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True):
             return _date_json_default
         return str
 
@@ -10056,6 +10056,35 @@ def _restore_wire_scalars(value, scalars, *, native_text=_legacy_native_text):
                 for path, scalar in scalars))
 
 
+def _debug_datetime_scalars(result):
+    """Record timestamps at the same positions as the public JSON result."""
+    scalars = []
+    ancestors = set()
+
+    def visit(value, path):
+        if isinstance(value, _dt.datetime):
+            scalars.append((path, _encode_delegated_key(value)))
+        elif isinstance(value, (dict, list, tuple)) and id(value) not in ancestors:
+            ancestors.add(id(value))
+            try:
+                if isinstance(value, dict):
+                    # The JSON decoder keeps the last member when a text key
+                    # and a non-text key have the same wire spelling.
+                    members = {key if isinstance(key, str) else json.dumps(key): member
+                               for key, member in value.items()
+                               if isinstance(key, (str, int, float, type(None)))}
+                    entries = members.items()
+                else:
+                    entries = enumerate(value)
+                for key, member in entries:
+                    visit(member, (*path, key))
+            finally:
+                ancestors.remove(id(value))
+
+    visit(result, ())
+    return scalars
+
+
 def _restore_rescue_scalars(packed):
     return _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
 
@@ -10342,6 +10371,10 @@ def agent_main():
     rt._invocation_check_mode = bool(g.get("_INJECTED_INVOCATION_CHECK_MODE", check_mode))
     def send_result(frame):
         frame, json_default = rt._result_for_json(frame)
+        if json_default is _date_json_default and not frame.get("no_log"):
+            scalars = _debug_datetime_scalars(frame["result"])
+            if scalars:
+                frame = dict(frame, debug_datetimes=scalars)
         _chan_send(resp_fd, {"t": "result", "frame": frame}, json_default=json_default)
 
     rt.on_result = send_result

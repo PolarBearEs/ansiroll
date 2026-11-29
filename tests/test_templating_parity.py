@@ -25,6 +25,7 @@ from packaging.version import Version
 
 from ansiroll.compiler import compile_playbook  # noqa: E402
 from ansiroll.loader import parse_playbook  # noqa: E402
+from ansiroll.runtime import RESULT_MARKER  # noqa: E402
 
 MODERN_TEMPLATING = Version(__version__) >= Version("2.19")
 LEGACY_SETUP = Version(__version__) < Version("2.12")
@@ -96,6 +97,94 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False, *, summar
         actual = _ansiroll(path, tmp_path, summary=summary)
     assert actual == expected
     return expected
+
+
+@pytest.mark.parametrize("mode", ["standalone", "raw", "strategy"])
+@pytest.mark.parametrize("native", [False, True])
+def test_debug_datetime_json_matches_core(tmp_path, monkeypatch, mode, native):
+    if MODERN_TEMPLATING and not native:
+        pytest.skip("Core 2.19+ always uses native templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    monkeypatch.setenv("ANSIBLE_CALLBACK_RESULT_FORMAT", "json")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: "{{ now().replace(year=2024, month=2, day=29, hour=1, minute=2, second=3, microsecond=456000) }}"
+  tasks:
+    - debug:
+        var: stamp
+    - debug:
+        msg:
+          - "{{ stamp }}"
+          - "text={{ stamp }}"
+""")
+    spaced = "2024-02-29 01:02:03.456000"
+    raw_stamp = spaced.replace(" ", "T") if native else spaced
+    expected = [raw_stamp, [raw_stamp, "text=" + spaced]]
+    linear = _debug_datetime_run(path, "linear")
+    assert _debug_datetime_json(linear) == expected
+    actual = _debug_datetime_run(path, mode)
+    if mode == "raw":
+        frames = [json.loads(line.split(" ", 1)[1]) for line in actual.splitlines()
+                  if line.startswith(RESULT_MARKER + " ")]
+        actual = [frames[0]["result"]["stamp"], frames[1]["result"]["msg"]]
+    else:
+        actual = _debug_datetime_json(actual)
+    assert actual == expected
+
+
+def _debug_datetime_json(output):
+    return [json.loads(payload)[key]
+            for payload, key in zip(re.findall(r"=> (\{.*?\n\})", output, re.S), ("stamp", "msg"))]
+
+
+def _debug_datetime_run(path, mode):
+    env = _env()
+    if mode in ("standalone", "raw"):
+        script = path.with_name("compiled.py")
+        script.write_text(compile_playbook(str(path))[0])
+        cmd = [sys.executable, str(script)]
+        if mode == "raw":
+            env["ANSIROLL_RAW"] = "1"
+    else:
+        env["ANSIBLE_STRATEGY"] = "ansiroll.core.ansiroll" if mode == "strategy" else "linear"
+        cmd = ansible_playbook_command() + ["-i", "localhost,", "-c", "local",
+                                           "-e", "ansible_python_interpreter=" + sys.executable, str(path)]
+    proc = subprocess.run(cmd, cwd=str(path.parent), env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.13"), reason="YAML callback output requires Core 2.13")
+def test_strategy_debug_datetime_preserves_yaml_timestamp(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    monkeypatch.setenv("ANSIBLE_CALLBACK_RESULT_FORMAT", "yaml")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: "{{ now().replace(year=2024, month=2, day=29, hour=1, minute=2, second=3, microsecond=0) }}"
+  tasks:
+    - debug:
+        msg: "{{ stamp }}"
+    - debug:
+        msg:
+          - {nested: "{{ stamp }}", text: "time={{ stamp }}"}
+    - debug:
+        msg: "{{ stamp.replace(year=2099, day=28) }}"
+      no_log: true
+""")
+    for mode in ("linear", "strategy"):
+        output = _debug_datetime_run(path, mode)
+        assert re.search(r"^\s*msg: 2024-02-29 01:02:03$", output, re.M)
+        assert re.search(r"^[ \t]*(?:-[ \t]+)?nested: 2024-02-29 01:02:03$", output, re.M)
+        assert "time=2024-02-29 01:02:03" in output
+        assert "2099-02-28" not in output
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])

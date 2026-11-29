@@ -421,6 +421,16 @@ def test_legacy_inline_output_keeps_template_local_context(monkeypatch):
     assert templater.render_string(source, {}) == "['local']"
 
 
+def test_debug_datetimes_follow_result_wire_keys():
+    from ansiroll import runtime
+
+    stamp = datetime.datetime(2024, 2, 29, 1, 2, 3, tzinfo=datetime.timezone.utc)
+    result = {"values": [{1: stamp, "1": "last", 2: stamp}], "text": stamp.isoformat()}
+    wire = json.loads(json.dumps(result, default=runtime._date_json_default))
+    restored = runtime._restore_wire_scalars(wire, runtime._debug_datetime_scalars(result))
+    assert restored == {"values": [{"1": "last", "2": stamp}], "text": stamp.isoformat()}
+
+
 def test_legacy_inline_native_date_keys_can_be_sent_as_module_args(monkeypatch):
     from ansiroll import runtime
 
