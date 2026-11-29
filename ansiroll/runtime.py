@@ -5272,7 +5272,10 @@ class _Templater:
             # whitespace rules when ordinary inline defaults change.
             key = (env, False)
             if key not in self._keyword_environments:
-                self._keyword_environments[key] = env.overlay(keep_trailing_newline=True, trim_blocks=False)
+                loop_env = env.overlay()
+                loop_env.keep_trailing_newline = True
+                loop_env.trim_blocks = False
+                self._keyword_environments[key] = loop_env
             env = self._keyword_environments[key]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
