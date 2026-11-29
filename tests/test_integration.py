@@ -1834,6 +1834,39 @@ def test_compile_tracks_controller_sources_with_inline_comment_flags(tmp_path):
     assert literal["_baked"] == {"literal.txt": "literal flag controller source"}
 
 
+def test_compile_unarchive_respects_comment_only_decrypt_flag(tmp_path, monkeypatch):
+    from ansible.parsing.dataloader import DataLoader
+
+    original = DataLoader._decrypt_if_vault_data
+    encrypted = b"$ANSIBLE_VAULT;1.1;AES256\n0000\n"
+    decrypted = b"inert archive output"
+    calls = []
+
+    def fake_decrypt(loader, data, *args, **kwargs):
+        if data == encrypted:
+            calls.append(data)
+            return decrypted, False
+        return original(loader, data, *args, **kwargs)
+
+    monkeypatch.setattr(DataLoader, "_decrypt_if_vault_data", fake_decrypt)
+    (tmp_path / "archive.tar").write_bytes(encrypted)
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - unarchive: {src: archive.tar, dest: unused, decrypt: '{# disabled #}'}
+    - unarchive: {src: archive.tar, dest: unused, decrypt: 'true{# enabled #}'}
+""")
+    plans, _ = parse_playbook(str(play))
+    disabled, enabled = (node for node in _walk_play_nodes(plans)
+                         if node.get("action", "").rsplit(".", 1)[-1] == "unarchive")
+    assert disabled["_baked"]["archive.tar"] == encrypted.decode("ascii")
+    assert not disabled.get("_vault_plaintext")
+    assert enabled["_baked"]["archive.tar"] == decrypted.decode("ascii")
+    assert enabled["_vault_plaintext"]
+    assert calls == [encrypted]
+
+
 def test_compile_classifies_trusted_inline_comment_accelerator_args_as_dynamic(tmp_path, monkeypatch):
     from ansiroll.loader import _core_version
 
