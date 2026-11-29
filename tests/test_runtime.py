@@ -2169,7 +2169,7 @@ def test_setup_propagates_file_errors_when_an_identity_result_is_used(monkeypatc
     if legacy:
         context[_LEGACY_SETUP_TEMPLATE] = set()
     lookup = "lookup('file', 'missing.txt', errors='%s')" % mode
-    if legacy and mode == "strict":
+    if legacy and confirmed_failure:
         with pytest.raises(_SetupLookupError, match="missing.txt"):
             runtime.template("{% set unused = " + lookup + " %}kept", context)
         return
@@ -2181,9 +2181,9 @@ def test_setup_propagates_file_errors_when_an_identity_result_is_used(monkeypatc
             _fail_on_undef(runtime.template("{{ " + expression + " }}", context))
 
 
-@pytest.mark.parametrize("kind", ["options_error", "error", "incomplete"])
+@pytest.mark.parametrize("kind", ["options_error", "error", "incomplete", "missing", "uncaptured"])
 def test_modern_setup_config_honors_recorded_error_modes(monkeypatch, capsys, kind):
-    from ansiroll.runtime import _SetupLookupError, _lookup_values
+    from ansiroll.runtime import _CapturedTemplateError, _fail_on_undef, _lookup_values
 
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.20.11")
     context = {"__ansiroll_setup_controller_lookups": {
@@ -2192,15 +2192,27 @@ def test_modern_setup_config_honors_recorded_error_modes(monkeypatch, capsys, ki
     options = {"plugin_type": "shell", "plugin_name": "sh"}
     if kind == "incomplete":
         options.pop("plugin_name")
-    assert _lookup_values("config", ["fixture"], dict(options, errors="ignore"), context) is None
+    if kind in ("missing", "uncaptured"):
+        context["__ansiroll_setup_controller_lookups"]["plugin_config"]["shell"]["sh"] = (
+            {"fixture": None} if kind == "missing" else {})
+    if kind != "uncaptured":
+        assert _lookup_values("config", ["fixture"], dict(options, errors="ignore"), context) is None
     assert not capsys.readouterr().err
-    assert _lookup_values("config", ["fixture"], dict(options, errors="warn"), context) is None
-    assert "lookup plugin 'config' failed" in capsys.readouterr().err
-    with pytest.raises(_SetupLookupError):
-        _lookup_values("config", ["fixture"], options, context)
-    with pytest.raises(_SetupLookupError, match="uncaptured"):
-        _lookup_values("config", ["uncaptured"], {"plugin_type": "shell", "plugin_name": "sh", "errors": "ignore"},
-                       context)
+    if kind != "uncaptured":
+        assert _lookup_values("config", ["fixture"], dict(options, errors="warn"), context) is None
+        assert "lookup plugin 'config' failed" in capsys.readouterr().err
+    runtime = Runtime({}, "", {})
+    call = "query('config', 'fixture', %s)" % ", ".join(
+        "%s=%r" % (key, val) for key, val in options.items())
+    for operation in ("", " is none", " | default([])"):
+        expression = call + operation
+        assert runtime.template("{% set unused = " + expression + " %}kept", context) == "kept"
+        with pytest.raises(_CapturedTemplateError):
+            _fail_on_undef(runtime.template("{{ " + expression + " }}", context))
+
+    uncaptured = "query('config', 'uncaptured', plugin_type='shell', plugin_name='sh', errors='ignore')"
+    with pytest.raises(_CapturedTemplateError, match="uncaptured"):
+        _fail_on_undef(runtime.template("{{ " + uncaptured + " }}", context))
 
 
 def test_modern_baked_lookup_receives_allow_unsafe(monkeypatch):

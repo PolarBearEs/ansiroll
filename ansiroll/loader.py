@@ -621,6 +621,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
         key_scope["__ansiroll_controller_config"].update(
             _controller_config_values(("DEFAULT_UNDEFINED_VAR_BEHAVIOR", "DEFAULT_NULL_REPRESENTATION",
                                        "DEFAULT_JINJA2_NATIVE")))
+    legacy_setup_vars = variables.keys() | (alternate_values or {}).keys() if legacy_setup else None
     pending = [(source, (), None, ())]
     scope = {}
     names = set()
@@ -657,6 +658,12 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
             if (lookups is not None and isinstance(method, nodes.Name) and method.name in ("lookup", "query", "q")
                     and call.args and isinstance(call.args[0], nodes.Const) and isinstance(call.args[0].value, str)):
                 alias = call.args[0].value
+                if legacy_setup and alias in ("vars", "ansible.builtin.vars", "ansible.legacy.vars"):
+                    # The vars lookup templates literal term strings before
+                    # resolving the resulting variable names.
+                    pending.extend((inner, (), None, ()) for arg in call.args[1:]
+                                   if isinstance(arg, nodes.Const) for inner, _, _ in
+                                   _selector_template_sources(arg.value, legacy_setup=True))
                 plugin = _setup_builtin_lookup(alias)
                 if plugin in lookups:
                     if plugin == "config" and _core_version() >= (2, 12):
@@ -689,7 +696,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                                 arg, analysis[0], key_scope, alternate_values, legacy_setup=legacy_setup))
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,
                                                 resolve_aliases=resolve_aliases, analysis=analysis,
-                                                retain_mutable=retain_mutable):
+                                                retain_mutable=retain_mutable, legacy_setup_vars=legacy_setup_vars):
             if name == "omit" or (name, path) in seen:
                 continue
             if paths is not None:

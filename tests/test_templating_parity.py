@@ -915,6 +915,25 @@ def test_implicit_setup_honors_modern_scoped_config_error_modes(tmp_path, plugin
     assert recap[3] == "0"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core defers scoped lookup errors")
+@pytest.mark.parametrize("consume", [False, True], ids=["discarded", "consumed"])
+def test_implicit_setup_defers_modern_scoped_config_failures(tmp_path, consume):
+    lookup = "query('config', 'remote_tmp', plugin_type='shell')"
+    if consume:
+        expression = "{{ ['ansible_distribution'] if " + lookup + " is none else [] }}"
+    else:
+        expression = "{% set unused = " + lookup + " %}{{ ['ansible_distribution'] }}"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.setup:
+      filter: FILTER_EXPRESSION
+  tasks: []
+""".replace("FILTER_EXPRESSION", json.dumps(expression)))
+    assert recap[3] == ("1" if consume else "0")
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
 def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     _, recap = _assert_parity(tmp_path, """
@@ -1129,7 +1148,7 @@ def test_legacy_setup_deduplicates_file_warnings_across_lookup_aliases(tmp_path)
 @pytest.mark.parametrize(("lookup", "term", "errors", "branch"), [
     pytest.param("lookup", '"missing-fact-path.txt"', None, "true", id="default-strict"),
     pytest.param("query", '"missing-fact-path.txt"', "strict", "true", id="explicit-strict"),
-    pytest.param("q", "path_name | lower", None, "true", id="uncaptured-strict"),
+    pytest.param("q", "path_name | lower", None, "true", id="uncaptured-strict-success"),
     pytest.param("q", "path_name | lower", "ignore", "true", id="uncaptured-ignore"),
     pytest.param("lookup", "path_name | lower", "warn", "true", id="uncaptured-warn"),
     pytest.param("q", '"missing-fact-path.txt"', "ignore", "true", id="ignore"),
@@ -1141,20 +1160,23 @@ def test_implicit_setup_discarded_file_lookup(tmp_path, lookup, term, errors, br
     if errors is not None:
         args += ', errors=' + json.dumps(errors)
     source = f"{{% if {branch} %}}{{% set unused = {lookup}({args}) %}}{{% endif %}}empty-fact-path"
+    computed_term = term == "path_name | lower"
+    filename = "available-fact-path.txt" if computed_term else "missing-fact-path.txt"
     messages, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: true
   gather_subset: ['!all', '!min', local]
   vars:
-    path_name: missing-fact-path.txt
+    path_name: FILENAME
   module_defaults:
     SETUP_ACTION:
       fact_path: FACT_PATH_EXPRESSION
   tasks:
     - debug: {msg: gathered}
 """.replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup").replace(
-        "FACT_PATH_EXPRESSION", json.dumps(source)))
-    failed = not MODERN_TEMPLATING and branch == "true" and errors in (None, "strict")
+        "FACT_PATH_EXPRESSION", json.dumps(source)).replace("FILENAME", filename),
+        {"files/available-fact-path.txt": "unused fixture\n"})
+    failed = not MODERN_TEMPLATING and not computed_term and branch == "true" and errors in (None, "strict")
     assert recap[3] == ("1" if failed else "0")
     assert messages == ([] if failed else ["gathered"])
 
@@ -1236,6 +1258,40 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
   tasks: []
 """.replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
     assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+@pytest.mark.parametrize(("member", "captured"), [
+    ("query('vars', 'vars')[0].label", {"selected.txt"}),
+    ("q('vars', 'vars')[0][selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
+    ("lookup('vars', 'vars').label", {"selected.txt"}),
+])
+def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, member, captured):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    selected_key: nested
+    label: "{{ lookup('file', 'selected.txt') | length }}"
+    nested:
+      text: "{{ lookup('file', 'nested.txt') | length }}"
+    alternate:
+      text: "{{ lookup('file', 'other.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    expression = "{{ 'kept' if " + member + " | int == 13 else missing | mandatory }}"
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("selected.txt", "nested.txt", "other.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == captured
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")

@@ -623,7 +623,8 @@ def _is_literal_vars_lookup(call):
 
 
 def _selector_input_paths(expression, remaining=(), variables=None, computed=None, unknown_lookup=None,
-                          *, resolve_aliases=False, analysis=None, retain_mutable=False):
+                          *, resolve_aliases=False, analysis=None, retain_mutable=False,
+                          legacy_setup_vars=None):
     """Yield variable names and literal member paths read by a selector."""
     nodes = jinja2.nodes
     bindings, unreachable, _, closure_reads, closure_nodes = (
@@ -637,6 +638,18 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             external_scalars = None if retain_mutable or id(node) in closure_nodes else scope
             scope = {**scope, **_selector_local_values(local, bindings, external_scalars)}
         return _selector_vars_key(node, scope, aliases, template_variables=template_variables)
+
+    computed_member = object()
+
+    def magic_vars_lookup(node):
+        return (legacy_setup_vars is not None and isinstance(node, nodes.Call)
+                and _is_literal_vars_lookup(node) and len(node.args) == 2 and node.args[1].value == "vars")
+
+    def magic_vars_receiver(node):
+        if magic_vars_lookup(node):
+            return node.node.name == "lookup"
+        return (isinstance(node, nodes.Getitem) and magic_vars_lookup(node.node)
+                and isinstance(node.arg, nodes.Const) and node.arg.value in (0, -1))
 
     pending = [(expression, ())]
     if remaining and len(expression.body) == 1 and isinstance(expression.body[0], nodes.Output):
@@ -725,6 +738,11 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
                 if vars_access and computed is not None:
                     computed.add("vars")
                 pending.append((root.arg, ()))
+                if magic_vars_receiver(root.node):
+                    key = resolve_key(root.arg, () if resolve_aliases else None)
+                    path.append(computed_member if retain_mutable or not isinstance(key, str) else key)
+                    root = root.node
+                    continue
                 if retain_mutable and not vars_access:
                     # An override can select a different member. Scan every
                     # member of this receiver for the aliases it may need.
@@ -753,6 +771,20 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
                 yield path[0], path[1:]
             else:
                 yield root.name, path
+        elif magic_vars_lookup(root):
+            for argument in (*root.args[1:], *(kw.value for kw in root.kwargs)):
+                pending.append((argument, ()))
+            path = tuple(reversed(path)) + suffix
+            if path and path[0] in (0, -1):
+                path = path[1:]
+            elif root.node.name != "lookup":
+                continue
+            if path and path[0] is computed_member:
+                if unknown_lookup is not None:
+                    unknown_lookup.add("vars")
+                yield from ((name, path[1:]) for name in legacy_setup_vars)
+            elif path and isinstance(path[0], str):
+                yield path[0], path[1:]
         elif path and (isinstance(root, (nodes.CondExpr, nodes.And, nodes.Or))
                        or isinstance(root, nodes.Filter) and root.name in ("default", "d")):
             pending.append((root, tuple(reversed(path)) + suffix))
@@ -1093,6 +1125,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
     if fail_on_undefined and _is_undef(value):
         value._fail_with_undefined_error()
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
+        return value
+    if isinstance(value, _PlayVarView) and value._resolve_setup_vars:
         return value
     if preserve_included_vars and isinstance(value, _IncludedVars):
         return value
@@ -2202,6 +2236,7 @@ def _setup_lookup_error(ctx, name, kwargs, message, *, option_error=False):
             return None
         if mode == "ignore":
             return None
+        return _SetupLookupMarker(message)
     elif not option_error and _recover_legacy_lookup_error(ctx, name, kwargs, ValueError(message)):
         return None
     raise _SetupLookupError(message)
@@ -2285,8 +2320,11 @@ def _lookup_values(name, args, kwargs, ctx=None):
                                            option_error=True)
             plugin_options = setup_lookups.get("plugin_config", {}).get(plugin_type, {}).get(plugin_name, {})
             if any(str(term) not in plugin_options for term in args):
-                raise _SetupLookupError("setup requires an uncaptured controller config option for %s plugin %r"
-                                        % (plugin_type, plugin_name))
+                message = "setup requires an uncaptured controller config option for %s plugin %r" % (
+                    plugin_type, plugin_name)
+                if _core_at_least(2, 19):
+                    return _SetupLookupMarker(message)
+                raise _SetupLookupError(message)
             controller_config = {term: pair for term, pair in plugin_options.items() if pair is not None}
         if _LEGACY_SETUP_TEMPLATE in ctx or (plugin_config and setup_lookups is not None):
             mode = kwargs.get("on_missing", "error")
@@ -2341,7 +2379,10 @@ def _lookup_values(name, args, kwargs, ctx=None):
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
-            mode = _setup_lookup_error_mode(kwargs.get("errors"))
+            error_mode = kwargs.get("errors")
+            if _LEGACY_SETUP_TEMPLATE in ctx and _is_undef(error_mode):
+                raise _SetupLookupUndefined(error_mode._undefined_message)
+            mode = _setup_lookup_error_mode(error_mode)
             for term in map(str, args):
                 if term in failures:
                     message = "lookup plugin %r failed for controller file %r: %s" % (
@@ -2351,15 +2392,13 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     elif mode != "ignore":
                         if _legacy_templating():
                             raise _SetupFileLookupError(message)
-                        return _SetupFileLookupMarker(message)
+                        return _SetupLookupMarker(message)
                     return None
                 if term not in files:
                     message = "setup requires an uncaptured controller file %r" % term
-                    if _legacy_templating() and mode == "strict":
-                        raise _SetupLookupError(message)
-                    # The requested error mode cannot establish what happened
-                    # on the controller when this term was never captured.
-                    return _SetupFileLookupMarker(message)
+                    # A missing snapshot cannot establish whether the
+                    # controller read would fail. Report it if used.
+                    return _SetupLookupMarker(message)
                 value = files[term]
                 if lstrip:
                     value = value.lstrip()
@@ -3121,7 +3160,12 @@ class _PlayVarView(dict):
         return self._read_variable(key, dict.__getitem__(self, key))
 
     def _read_variable(self, key, value):
-        if key == "vars" or (_LEGACY_SETUP_TEMPLATE in self.scope and not self._resolve_setup_vars):
+        if key == "vars":
+            return value
+        if self._resolve_setup_vars:
+            resolved = self.scope.templater.resolve_variable(key, self.scope[key], self.scope, strict=self.scope.strict)
+            return _mark_unsafe(resolved, preserve_views=True, fail_on_undefined=True)
+        if _LEGACY_SETUP_TEMPLATE in self.scope:
             return value
         source = self._templates.get(key, value)
         if isinstance(source, _PlayVarTemplate) and _legacy_templating():
@@ -3142,9 +3186,13 @@ class _PlayVarView(dict):
         return self[key] if key in self else default
 
     def items(self):
+        if self._resolve_setup_vars:
+            return [(key, self[key]) for key in self]
         return dict.items(self)
 
     def values(self):
+        if self._resolve_setup_vars:
+            return [self[key] for key in self]
         return dict.values(self)
 
     def copy(self):
@@ -3994,20 +4042,20 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
-class _SetupFileLookupMarker(jinja2.StrictUndefined):
-    """A setup file lookup failure that can be discarded without using it."""
+class _SetupLookupMarker(jinja2.StrictUndefined):
+    """A setup lookup failure that can be discarded without using it."""
 
     def __init__(self, message):
         super().__init__(hint=message, exc=_CapturedTemplateError)
 
 
-def _preserve_setup_file_marker(fn):
+def _preserve_setup_lookup_marker(fn):
     @wraps(fn)
     def checked(*args, **kwargs):
         # Predicates such as "is none" could otherwise turn an error into
         # a boolean without ever accessing the marker.
         for value in (*args, *kwargs.values()):
-            if isinstance(value, _SetupFileLookupMarker):
+            if isinstance(value, _SetupLookupMarker):
                 return value
         return fn(*args, **kwargs)
 
@@ -4029,7 +4077,7 @@ def _raise_captured_template_error(value):
 
 def _preserve_captured_errors(function):
     def checked(value, *args, **kwargs):
-        if isinstance(value, _SetupFileLookupMarker):
+        if isinstance(value, _SetupLookupMarker):
             return value
         _raise_captured_template_error(value)
         return function(value, *args, **kwargs)
@@ -4823,7 +4871,7 @@ class _Templater:
             self.env.filters["pprint"] = _wrap_filter(
                 lambda value: pprint_filter(_fail_on_undef(_mark_unsafe(_concretize(value)))))
         tests = _PluginDict("test", self._plugin_errors["test"])
-        tests.update((name, _preserve_setup_file_marker(fn)) for name, fn in self.env.tests.items())
+        tests.update((name, _preserve_setup_lookup_marker(fn)) for name, fn in self.env.tests.items())
         self.env.tests = tests
         for name in ("d", "default"):
             self.env.filters[name] = _preserve_captured_errors(self.env.filters[name])
@@ -4835,7 +4883,7 @@ class _Templater:
         if _core_at_least(2, 14):
             self.env.filters["ansible.legacy.comment"] = self.env.filters["ansible.builtin.comment"]
         for tname, tfunc in _ANSIBLE_TESTS.items():
-            self.env.tests.setdefault(tname, _preserve_setup_file_marker(tfunc))
+            self.env.tests.setdefault(tname, _preserve_setup_lookup_marker(tfunc))
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
         # Bind the render context so context-dependent lookups ('vars') work.
         self.env.globals.setdefault("lookup", self._g_lookup)
@@ -5075,7 +5123,7 @@ class _Templater:
                 if kind == "filter":
                     wrapped = _wrap_filter(wrapped)
                 if not accept_args_markers:
-                    wrapped = _preserve_setup_file_marker(wrapped)
+                    wrapped = _preserve_setup_lookup_marker(wrapped)
                 target[pname] = wrapped
                 if "." not in pname:
                     self._baked_plugin_names[kind].add(pname)
@@ -5102,7 +5150,7 @@ class _Templater:
                 if setup_alias is not None:
                     if _core_at_least(2, 19):
                         if _setup_lookup_error_mode(kwargs.get("errors")) == "strict":
-                            return _SetupFileLookupMarker("lookup plugin %r failed: %s" % (setup_alias, e))
+                            return _SetupLookupMarker("lookup plugin %r failed: %s" % (setup_alias, e))
                         return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
                     if not isinstance(e, _FileLookupOptionError):
                         strict_error = _SetupFileLookupError
@@ -5640,7 +5688,7 @@ class _Templater:
                         tests.update(env.tests)
                         for name, fn in _ANSIBLE_TESTS.items():
                             if "." not in name:
-                                builtin = tests.setdefault("ansible.builtin." + name, _preserve_setup_file_marker(fn))
+                                builtin = tests.setdefault("ansible.builtin." + name, _preserve_setup_lookup_marker(fn))
                                 if _core_at_least(2, 14):
                                     tests["ansible.legacy." + name] = dict.get(tests, name, builtin)
                         if _core_at_least(2, 14):
@@ -7232,8 +7280,13 @@ class Runtime:
                         and not (call.dyn_args or call.dyn_kwargs)):
                     continue
                 return None
-            for name, path in _selector_input_paths(expression, remaining, ctx, resolve_aliases=True,
-                                                    analysis=analysis):
+            unknown_setup_vars = set() if legacy_setup and setup_lookups else None
+            for name, path in _selector_input_paths(
+                expression, remaining, ctx, unknown_lookup=unknown_setup_vars, resolve_aliases=True,
+                analysis=analysis, legacy_setup_vars=ctx if unknown_setup_vars is not None else None,
+            ):
+                if unknown_setup_vars:
+                    return None
                 if paths is not None:
                     paths.add((name, path))
                 if (name, path) in seen:
