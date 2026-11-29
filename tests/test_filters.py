@@ -251,6 +251,10 @@ class DateFilter:
 class FilterModule:
     def filters(self):
         return {"to_datetime": DateFilter()}
+"""}, {"kind": "filter", "name": "later_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "later local date"}
 """}])
 
     ctx = {"stamp": "2024-2-9 1:2:3"}

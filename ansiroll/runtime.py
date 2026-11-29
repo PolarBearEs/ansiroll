@@ -2204,11 +2204,23 @@ def _observe_container_value(value, rt, render_ctx):
     return templater._observe_untrusted(value)
 
 
+class _DatetimeFilterMarker(Exception):
+    """Preserve the marker encountered while a filter reads a lazy member."""
+
+
+def _datetime_filter_member(runtime, value):
+    if (_is_undef(value)
+            and not getattr(getattr(runtime, "templater", None), "_allow_datetime_lazy_markers", True)):
+        raise _DatetimeFilterMarker(value)
+    return value
+
+
 def _read_lazy_member(container, value):
     if container._lookup_member:
         if isinstance(value, _DelegatedTemplateValue):
             value = value.resolve()
-        return container._rt.templater._observe_untrusted(value)
+        templater = container._rt.templater
+        return _datetime_filter_member(container._rt, templater._observe_untrusted(value))
     ctx = container._render_ctx()
     binding = getattr(container, "_task_binding", None)
     if binding is not None:
@@ -2226,7 +2238,7 @@ def _read_lazy_member(container, value):
         templater = getattr(container._rt, "templater", None)
         if templater is not None:
             return _keyword_omit_value(resolved, templater._current_ctx)
-    return resolved
+    return _datetime_filter_member(container._rt, resolved)
 
 
 class _LazyTplDict(dict):
@@ -2421,7 +2433,8 @@ def _read_snapshot_member(container, value):
             return member
 
         value = value.resolve(read)
-    return container._rt.templater._observe_untrusted(value)
+    templater = container._rt.templater
+    return _datetime_filter_member(container._rt, templater._observe_untrusted(value))
 
 
 def _raw_inventory_member(container, value):
@@ -4247,34 +4260,38 @@ class _KeywordContext(_AnsirollContext):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
 
 
+_LEGACY_DATETIME_FILTER = "ansible.legacy.to_datetime"
+
+
 class _PluginDict(dict):
-    """Filter and test lookup with aliases and plugin load errors."""
+    """Report plugins that exist but failed to load."""
 
     def __init__(self, kind, errors):
         super().__init__()
         self._kind = kind
-        self._errors = errors  # name -> load error text
-        self._aliases = {}
+        self._errors = errors
+        self.resolve_legacy_datetime = None
 
-    def add_alias(self, name, target, prefer_local_error=False):
-        fallback = self.get(target, jinja2.runtime.missing) if prefer_local_error else jinja2.runtime.missing
-        self._aliases[name] = (target, fallback)
-
-    def _resolve_name(self, name):
-        target, fallback = self._aliases.get(name, (name, jinja2.runtime.missing))
-        if target in self._errors and dict.get(self, target, jinja2.runtime.missing) is fallback:
+    def _check(self, name):
+        resolve = self.resolve_legacy_datetime
+        if resolve is not None and name == _LEGACY_DATETIME_FILTER:
+            self.resolve_legacy_datetime = None
+            resolve()
+        if not dict.__contains__(self, name) and name in self._errors:
             raise jinja2.TemplateError("%s plugin '%s' failed to load: %s"
-                                       % (self._kind, name, self._errors[target]))
-        return target
+                                       % (self._kind, name, self._errors[name]))
 
     def __contains__(self, name):
-        return dict.__contains__(self, self._resolve_name(name))
+        self._check(name)
+        return dict.__contains__(self, name)
 
     def get(self, name, default=None):
-        return dict.get(self, self._resolve_name(name), default)
+        self._check(name)
+        return dict.get(self, name, default)
 
     def __getitem__(self, name):
-        return dict.__getitem__(self, self._resolve_name(name))
+        self._check(name)
+        return dict.__getitem__(self, name)
 
 
 _LEGACY_STRING_FILTERS = ("string", "to_json", "to_nice_json", "to_yaml", "to_nice_yaml", "ppretty", "json")
@@ -4372,6 +4389,9 @@ class _Templater:
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
+        self._local_datetime_filter = False
+        self._datetime_plugin_candidates = []
+        self._allow_datetime_lazy_markers = True
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
@@ -4407,10 +4427,8 @@ class _Templater:
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
             self.env.filters.setdefault(fname, _wrap_filter(func))
-        # Core 2.14+ resolves this legacy name through the local-first lookup.
-        # Core 2.19+ reports a failed local registration before builtin fallback.
         if _core_at_least(2, 14):
-            filters.add_alias("ansible.legacy.to_datetime", "to_datetime", prefer_local_error=_core_at_least(2, 19))
+            filters[_LEGACY_DATETIME_FILTER] = filters["to_datetime"]
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4536,29 +4554,88 @@ class _Templater:
         _raise_captured_template_error(value)
         return value
 
+    def _register_legacy_datetime_filter(self, fn):
+        if self._local_datetime_filter or not _core_at_least(2, 14):
+            return
+        self._local_datetime_filter = True
+        modern = _core_at_least(2, 19)
+        try:
+            accept_args = not modern or bool(getattr(fn, "accept_args_markers", False))
+            accept_lazy = not modern or bool(getattr(fn, "accept_lazy_markers", False))
+        except Exception as ex:
+            self.env.filters.pop(_LEGACY_DATETIME_FILTER, None)
+            self._plugin_errors["filter"][_LEGACY_DATETIME_FILTER] = str(ex)
+            return
+
+        invoke = _wrap_custom_plugin(fn, self)
+
+        @wraps(fn)
+        def call(*args, **kwargs):
+            if not accept_args:
+                for value in (*args, *kwargs.values()):
+                    if _is_undef(value):
+                        return value
+            previous = self._allow_datetime_lazy_markers
+            self._allow_datetime_lazy_markers = accept_lazy
+            try:
+                result = invoke(*args, **kwargs)
+                return list(result) if modern and isinstance(result, Generator) else result
+            except _DatetimeFilterMarker as ex:
+                return ex.args[0]
+            except Exception as ex:
+                return _captured_jinja_error(ex)
+            finally:
+                self._allow_datetime_lazy_markers = previous
+
+        self.env.filters[_LEGACY_DATETIME_FILTER] = call
+
+    @staticmethod
+    def _load_jinja_plugin(plugin, method):
+        kind, name = plugin.get("kind"), plugin.get("name")
+        try:
+            ns = {"__name__": "ansiroll_%s_%s" % (kind, name)}
+            path = "<%s_plugins/%s.py>" % (kind, name)
+            exec(compile(plugin.get("source"), path, "exec"), ns)
+            module_cls = ns.get("FilterModule" if kind == "filter" else "TestModule")
+            return getattr(module_cls(), method)() if module_cls is not None else {}
+        except Exception:
+            return {}  # a whole-file failure cannot be attributed to a name
+
+    def _resolve_legacy_datetime_filter(self):
+        candidates = sorted(self._datetime_plugin_candidates, key=operator.itemgetter(0))
+        self._datetime_plugin_candidates.clear()
+        for _, fn, plugin in candidates:
+            if plugin is not None:
+                fn = self._load_jinja_plugin(plugin, "filters").get("to_datetime")
+            if fn is not None:
+                self._register_legacy_datetime_filter(fn)
+                break
+
     def register_plugins(self, plugins):
         """Load baked role/playbook-adjacent Jinja plugin sources."""
         for p in (plugins or []):
-            kind, name, source = p.get("kind"), p.get("name"), p.get("source")
+            kind = p.get("kind")
             if kind == "lookup":
-                self._lookup_sources.setdefault(name, source)
+                self._lookup_sources.setdefault(p.get("name"), p.get("source"))
+                continue
+            priority = p.get("legacy_datetime_priority", 0)
+            if p.get("legacy_datetime_only"):
+                # Additional search paths serve only this alias. Defer their
+                # execution until a template asks for the filter.
+                if not self._local_datetime_filter:
+                    self._datetime_plugin_candidates.append((priority, None, p))
                 continue
             attr, target = (("filters", self.env.filters) if kind == "filter"
                             else ("tests", self.env.tests))
-            try:
-                ns = {"__name__": "ansiroll_%s_%s" % (kind, name)}
-                exec(compile(source, "<%s_plugins/%s.py>" % (kind, name), "exec"), ns)
-                module_cls = ns.get("FilterModule" if kind == "filter" else "TestModule")
-                if module_cls is None:
-                    continue
-                provided = getattr(module_cls(), attr)()
-            except Exception:
-                continue  # a whole-file failure cannot be attributed to a name
-            for pname, fn in provided.items():
-                # For legacy-qualified datetime resolution, Core 2.14–2.18
-                # accepts a local callable without inspecting marker support.
-                plain_datetime_filter = (kind == "filter" and pname == "to_datetime"
-                                         and _core_at_least(2, 14) and not _core_at_least(2, 19))
+            for pname, fn in self._load_jinja_plugin(p, attr).items():
+                plain_datetime_filter = False
+                if kind == "filter":
+                    if pname == _LEGACY_DATETIME_FILTER:
+                        continue
+                    if pname == "to_datetime" and _core_at_least(2, 14):
+                        if not self._local_datetime_filter:
+                            self._datetime_plugin_candidates.append((priority, fn, None))
+                        plain_datetime_filter = not _core_at_least(2, 19)
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
@@ -4569,6 +4646,8 @@ class _Templater:
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
                 target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+        if self._datetime_plugin_candidates:
+            self.env.filters.resolve_legacy_datetime = self._resolve_legacy_datetime_filter
 
     def _plugin_lookup(self, name, args, kwargs):
         """Run a baked lookup plugin; errors come back captured."""
@@ -5799,11 +5878,6 @@ class Runtime:
         invocation_check_mode = self.check_mode
         self._playbook_dir = play.get("playbook_dir")
         self._pin_magic_vars(self.vars)
-        play_check_mode = play.get("check_mode")
-        if play_check_mode is not None:
-            if isinstance(play_check_mode, str):
-                play_check_mode = self.template(play_check_mode, self.ctx())
-            self.check_mode = _boolean(play_check_mode)
         if play.get("jinja_plugins"):
             plugins = []
             for plugin in play["jinja_plugins"]:
@@ -5811,6 +5885,11 @@ class Runtime:
                 plugin["source"] = self._asset_text(plugin.get("source"))
                 plugins.append(plugin)
             self.templater.register_plugins(plugins)
+        play_check_mode = play.get("check_mode")
+        if play_check_mode is not None:
+            if isinstance(play_check_mode, str):
+                play_check_mode = self.template(play_check_mode, self.ctx())
+            self.check_mode = _boolean(play_check_mode)
         self.handlers = []
         self._handler_blocks = []
         self._handler_names.clear()

@@ -124,6 +124,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     from ansible.utils.vars import combine_vars
     from ansible.vars.manager import VariableManager
     from ansible.playbook import Playbook
+    from ansible.plugins.loader import filter_loader
 
     loader = _make_rewriting_loader(DataLoader)
     secrets = _vault_secrets(vault_password_file)
@@ -135,15 +136,25 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         # Ansible can share its cached CLI extra vars across variable managers.
         vm._extra_vars = combine_vars(vm.extra_vars, extra_vars)
     loader.on_playbook_open = on_playbook_open
+    previous_filter_dirs = set(filter_loader._extra_dirs)
     pb = Playbook.load(path, variable_manager=vm, loader=loader)
 
     pb_dir = os.path.abspath(getattr(pb, "_basedir", None)
                              or os.path.dirname(os.path.abspath(path)))
+    play_defs = pb.get_plays()
+    # Ansible's process-global loader can still contain directories from a
+    # previous compile call. Retain paths added or used by this playbook.
+    play_bases = [pb_dir]
+    for play in play_defs:
+        play_bases.append(getattr(play, "_included_path", None) or pb_dir)
+        play_bases.extend(role._role_path for role in (play.roles or ()) if role._role_path)
+    current_filter_dirs = {os.path.join(os.path.realpath(base), "filter_plugins") for base in play_bases}
+    filter_dirs = [p for p in filter_loader._extra_dirs if p not in previous_filter_dirs or p in current_filter_dirs]
     plays = []
     actions = set()
     uuids = {}
     runtime_writes = set()
-    for play in pb.get_plays():
+    for play in play_defs:
         loader.restore_legacy_import_fields(play)
         # Like ansible-playbook (cli/playbook.py, executor/playbook_executor.py):
         # run each play with the loader's basedir set to the directory of the
@@ -151,7 +162,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
         # independent of the compiler's working directory.
         basedir = os.path.abspath(getattr(play, "_included_path", None) or pb_dir)
         loader.set_basedir(basedir)
-        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes)
+        node = _convert_play(play, actions, basedir, runtime_writes=runtime_writes, filter_dirs=filter_dirs)
         compiled_play_vars = node.pop("_gather_compile_vars", None)
         hash_scope = node.pop("_gather_hash_scope", None)
         if compiled_play_vars is not None:
@@ -757,7 +768,7 @@ def _rewrite_includes(data, *, playbook=False, defer_import_fields=None):
 
 
 def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
-                  all_vars=None, runtime_writes=None, gather_facts=None):
+                  all_vars=None, runtime_writes=None, gather_facts=None, filter_dirs=None):
     from ansible import constants as C
     from .runtime import _selector_template_sources
 
@@ -897,7 +908,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     result = {
         "name": play.name or "",
         "hosts": hosts,
-        "jinja_plugins": _collect_jinja_plugins(play, basedir),
+        "jinja_plugins": _collect_jinja_plugins(play, basedir, filter_dirs),
         "gather_facts": bool(gather),
         "smart_gathering": gather_facts is None and C.DEFAULT_GATHERING == "smart",
         "gather_when": _conditions(getattr(play, "_included_conditional", None)),
@@ -1711,31 +1722,72 @@ def _conditions(value):
     return lowered
 
 
-def _collect_jinja_plugins(play, basedir):
-    """Bake playbook- and role-adjacent Jinja plugin sources (filter_plugins/,
-    test_plugins/, lookup_plugins/) so the compiled runtime can load them."""
+def _collect_jinja_plugins(play, basedir, filter_dirs=None):
+    """Bake Jinja plugins, including the legacy datetime alias's search path."""
     bases = [basedir]
     for role in (getattr(play, "roles", None) or []):
         path = getattr(role, "_role_path", None)
         if path:
             bases.append(path)
     plugins = []
+    baked_filter_dirs = set()
     for base in dict.fromkeys(bases):
-        for kind, sub in (("filter", "filter_plugins"), ("test", "test_plugins"),
-                          ("lookup", "lookup_plugins")):
-            d = os.path.join(base, sub)
-            if not os.path.isdir(d):
-                continue
-            for fn in sorted(os.listdir(d)):
-                if not fn.endswith(".py") or fn.startswith("__"):
-                    continue
-                try:
-                    with open(os.path.join(d, fn), "r", encoding="utf-8") as fh:
-                        plugins.append({"kind": kind, "name": fn[:-3],
-                                        "source": fh.read()})
-                except OSError:
-                    continue
+        for kind in ("filter", "test", "lookup"):
+            directory = os.path.join(base, kind + "_plugins")
+            if kind == "filter":
+                baked_filter_dirs.add(os.path.realpath(directory))
+            plugins.extend(_read_jinja_plugins(directory, kind))
+
+    if _core_version() >= (2, 14):
+        from ansible.plugins.loader import filter_loader
+
+        if filter_dirs is None:
+            filter_dirs = filter_loader._extra_dirs
+        configured = [entry.path for entry in filter_loader._get_paths_with_context() if not entry.internal
+                      and entry.path not in filter_loader._extra_dirs]
+        ordered = {path: rank for rank, path in enumerate(dict.fromkeys(
+            os.path.realpath(p) for p in (*filter_dirs, *configured)
+        ))}
+        for plugin in plugins:
+            directory = plugin.pop("_directory")
+            if plugin["kind"] == "filter":
+                plugin["legacy_datetime_priority"] = ordered.get(directory, len(ordered))
+        for directory, priority in ordered.items():
+            if directory not in baked_filter_dirs:
+                for plugin in _read_jinja_plugins(directory, "filter", legacy_datetime_only=True):
+                    plugin.pop("_directory")
+                    plugin.update(legacy_datetime_only=True, legacy_datetime_priority=priority)
+                    plugins.append(plugin)
+    else:
+        for plugin in plugins:
+            plugin.pop("_directory")
     return plugins or None
+
+
+def _read_jinja_plugins(directory, kind, *, legacy_datetime_only=False):
+    if not os.path.isdir(directory):
+        return
+    real_dir = os.path.realpath(directory)
+    for name in sorted(os.listdir(directory)):
+        if not name.endswith(".py") or name.startswith("__"):
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if legacy_datetime_only:
+                # Configured paths can contain entries other than source files.
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+                with os.fdopen(fd, encoding="utf-8") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        continue
+                    source = fh.read()
+            else:
+                with open(path, encoding="utf-8") as fh:
+                    source = fh.read()
+        except (OSError, UnicodeError) as ex:
+            if legacy_datetime_only:
+                raise ValueError("cannot bundle filter source %r for legacy to_datetime" % path) from ex
+            continue
+        yield {"kind": kind, "name": name[:-3], "source": source, "_directory": real_dir}
 
 
 def _assign_runtime_ids(tasks, handlers):

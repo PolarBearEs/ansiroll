@@ -555,10 +555,12 @@ def _runtime_dependent(value, variables, env, _seen=None):
 
 def _uses_nondeterministic_filter(parsed):
     from jinja2 import nodes
+    from .runtime import _LEGACY_DATETIME_FILTER
+
     for node in parsed.find_all(nodes.Filter):
-        name = node.name.rsplit(".", 1)[-1]
+        name = node.name
         args = iter(node.args)
-        while name == "map":
+        while name.rsplit(".", 1)[-1] == "map":
             # map(attribute=...) does not call a filter. For positional map,
             # each mapped filter consumes its name before forwarding arguments.
             arg = next(args, None)
@@ -568,8 +570,9 @@ def _uses_nondeterministic_filter(parsed):
                 break
             if not isinstance(arg, nodes.Const) or not isinstance(arg.value, str):
                 return True
-            name = arg.value.rsplit(".", 1)[-1]
-        if name in _NONDETERMINISTIC_FILTERS:
+            name = arg.value
+        # The local override is registered only when the play starts.
+        if name == _LEGACY_DATETIME_FILTER or name.rsplit(".", 1)[-1] in _NONDETERMINISTIC_FILTERS:
             return True
     return False
 
