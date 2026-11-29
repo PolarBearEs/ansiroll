@@ -1548,6 +1548,28 @@ def test_standalone_file_lookup_preserves_line_endings(tmp_path, newline):
     assert messages == [stripped, stripped, contents]
 
 
+def test_standalone_file_lookup_reads_utf8_in_ascii_locale(tmp_path):
+    contents = "café\r\n"
+    (tmp_path / "fixture.txt").write_bytes(contents.encode("utf-8"))
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/fixture.txt', rstrip=false) }}"
+""")
+    expected = _ansible(playbook, tmp_path)
+    assert expected[0] == [contents]
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0], encoding="utf-8")
+    env = dict(_env(), LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                            capture_output=True, encoding="utf-8", timeout=30)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr) == expected
+
+
 def test_untrusted_data_is_not_templated_again(tmp_path):
     msgs, _ = _assert_parity(tmp_path, r"""
 - hosts: localhost
