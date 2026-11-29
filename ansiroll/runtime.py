@@ -6410,13 +6410,22 @@ class Runtime:
                                   self._ignore_before_validation(node), failed_no_log)
                 break
             ctx = {**base_ctx, **loop_vars}
+            # Core 2.21 installs the register projection once. Later item
+            # bindings can shadow it when the register is a loop variable.
+            project_register = register and (not unified_results or i == 0 or register not in loop_vars)
             blocked, ignored = self._task_gate(node, ctx)
             item_flags, item_vars = {}, {}
             register_flags = {} if register_include_args else None
             if blocked is None:
                 item_no_log, item_flags, item_vars, blocked = self._prepare_include(node, ctx, register_flags)
             else:
-                item_no_log, _ = self._resolve_task_no_log(node, ctx)
+                no_log_ctx = ctx
+                if unified_results and project_register and node.get("no_log") not in (None, False, True):
+                    blocked.setdefault("failed", False)
+                    projection = self._include_item_register(
+                        node, blocked, result_vars, None, shared_items=shared_register_items)
+                    no_log_ctx = {**ctx, register: projection}
+                item_no_log, _ = self._resolve_task_no_log(node, no_log_ctx)
             include_args = None
             if blocked is None:
                 try:
@@ -6443,9 +6452,6 @@ class Runtime:
                 result.update(loop_vars)
             label = loop_vars[loop_var] if unified_results or loop_var == loop_node.get("index_var") else item
             valid_label = True
-            # Core 2.21 installs the register projection once. Later item
-            # bindings can shadow it during label and break_when evaluation.
-            project_register = register and (not unified_results or i == 0 or register not in loop_vars)
             projected_default_label = unified_results and project_register and register == loop_var
             if label_source or projected_default_label:
                 label_ctx = self._loop_control_template_context(ctx)

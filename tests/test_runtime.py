@@ -3818,6 +3818,23 @@ def test_include_default_register_label_redacts_mocked_diagnostic(monkeypatch, n
     assert by_name(frames, "check child scope")[0]["status"] == "ok"
 
 
+@pytest.mark.parametrize("status", ["failed", "skipped"])
+def test_include_loop_resolves_no_log_from_early_item_register(monkeypatch, status):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    diagnostic = "synthetic item diagnostic"
+    monkeypatch.setattr(Runtime, "_task_gate", lambda *_: ({status: True, "msg": diagnostic}, True))
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="selected", loop=["fixture"], ignore_errors=True, tasks=[],
+        no_log="{{ selected is defined and selected is " + status + " }}",
+    )
+    rt, frames = run([include])
+    assert rt.vars["selected"]["results"][0]["msg"] == diagnostic
+    assert all(frame["no_log"] and diagnostic not in repr(frame["result"]) for frame in frames)
+
+
 @pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
 @pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
 def test_include_loop_break_when_censors_private_neighbor_without_label(monkeypatch, capsys, version, no_log):
