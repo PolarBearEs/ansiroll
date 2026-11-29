@@ -7684,9 +7684,9 @@ class Runtime:
                 transfer_mode = (self._invocation_check_mode if keep_transfer_mode and not _core_at_least(2, 17)
                                  else inherited_transfer_check_mode)
                 content_diff_mode = inherited_content_diff_mode
-                if (task.get("special") == "template" and diff_omitted
+                if (task.get("special") in ("copy", "template") and diff_omitted
                         and _core_at_least(2, 14) and not _core_at_least(2, 17)):
-                    # These Core releases use PlayContext.diff for template
+                    # These Core releases use PlayContext.diff for copy action
                     # content and the restored task flag for module calls.
                     content_diff_mode = inherited_diff_mode
                 modes = check_mode, diff_mode, become, transfer_mode, become_omitted, content_diff_mode
@@ -7699,8 +7699,12 @@ class Runtime:
         try:
             (self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode,
              become_omitted, self._copy_content_diff_mode) = modes
-            self._task_diff_modes[id(task)] = self.diff_mode or (
-                task.get("loop") is None and bool(self._copy_content_diff_mode))
+            callback_diff_mode = self.diff_mode or bool(self._copy_content_diff_mode)
+            if task.get("loop") is not None and self._copy_content_diff_mode is not None:
+                # Core restores the authored task after each loop item and
+                # checks its unrendered diff keyword before sending the callback.
+                callback_diff_mode = bool(task.get("diff"))
+            self._task_diff_modes[id(task)] = callback_diff_mode
             become_user = task.get("become_user")
             if become and become_omitted and not (self.delegate_fn and task.get("delegate_to")):
                 become_user = ctx.get("ansible_become_user", become_user)

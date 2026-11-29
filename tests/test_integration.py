@@ -6509,7 +6509,14 @@ def test_strategy_delegated_template_rejects_nonregular_sources(tmp_path, monkey
     pytest.param(False, True, id="disable-content-diff-from-invocation"),
     pytest.param(False, False, id="preserve-module-metadata-diff"),
 ])
-def test_strategy_delegated_template_diff_omit_uses_native_effective_flag(tmp_path, cli_diff, content_changed):
+@pytest.mark.parametrize(("action", "looped", "no_log"), [
+    pytest.param("template", False, False, id="delegated-template"),
+    pytest.param("copy", False, False, id="copy"),
+    pytest.param("template", True, False, id="delegated-template-loop"),
+    pytest.param("template", True, True, id="hidden-delegated-template-loop"),
+])
+def test_strategy_file_action_diff_omit_uses_native_effective_flag(
+        tmp_path, cli_diff, content_changed, action, looped, no_log):
     from ansiroll.loader import _core_version
 
     original = "original synthetic input"
@@ -6521,31 +6528,41 @@ def test_strategy_delegated_template_diff_omit_uses_native_effective_flag(tmp_pa
     block_diff = not cli_diff
     expects_diff = not content_changed or (cli_diff if _core_version() < (2, 17) else block_diff)
     if not expects_diff:
-        condition = "saved.diff | default([]) | length == 0"
+        condition = "RESULT.diff | default([]) | length == 0"
+    elif content_changed and no_log:
+        condition = """RESULT.diff[0].before == '' and "no_log: true" in RESULT.diff[0].after"""
     elif content_changed:
-        condition = f"saved.diff[0].before | trim == '{original}' and saved.diff[0].after | trim == '{rendered}'"
+        condition = f"RESULT.diff[0].before | trim == '{original}' and RESULT.diff[0].after | trim == '{rendered}'"
     else:
-        condition = "saved.diff.before.mode == '0600' and saved.diff.after.mode == '0640'"
+        condition = "RESULT.diff.before.mode == '0600' and RESULT.diff.after.mode == '0640'"
+    condition = condition.replace("RESULT", "saved.results[0]" if looped else "saved")
+    controls = ""
+    if action == "template":
+        controls += "          delegate_to: localhost\n"
+    if looped:
+        controls += "          loop: [once]\n"
+    if no_log:
+        controls += "          no_log: true\n"
     mode = "" if content_changed else "            mode: '0640'\n"
     playbook = """- hosts: localhost
   gather_facts: false
   connection: local
   tasks:
     - block:
-        - template:
+        - ACTION:
             src: source.j2
             dest: "{{ playbook_dir }}/destination.txt"
 MODE          check_mode: true
           diff: '{{ omit }}'
-          delegate_to: localhost
-          register: saved
+CONTROLS          register: saved
       diff: BLOCK_DIFF
     - assert:
         quiet: true
         that:
           - saved is changed
           - CONDITION
-""".replace("BLOCK_DIFF", json.dumps(block_diff)).replace("CONDITION", json.dumps(condition)).replace("MODE", mode)
+""".replace("BLOCK_DIFF", json.dumps(block_diff)).replace("CONDITION", json.dumps(condition)).replace(
+        "MODE", mode).replace("ACTION", action).replace("CONTROLS", controls)
     args = ["-e", json.dumps({"ansible_python_interpreter": sys.executable})]
     if cli_diff:
         args.append("--diff")
@@ -6555,8 +6572,8 @@ MODE          check_mode: true
         })
         output = result.stdout + result.stderr
         assert result.returncode == 0, (strategy, output)
-        if not expects_diff:
-            assert original not in output and rendered not in output, (strategy, output)
+        visible = expects_diff and content_changed and not no_log
+        assert (original in output, rendered in output) == (visible, visible), (strategy, output)
         assert destination.read_text() == original + "\n"
         assert stat.S_IMODE(destination.stat().st_mode) == 0o600
 
