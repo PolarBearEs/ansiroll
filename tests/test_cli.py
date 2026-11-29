@@ -318,7 +318,8 @@ raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1], '-m', sys.a
         assert os.strerror(path_error) in result.stderr
 
 
-def test_file_compile_summary_preserves_stderr_encoder_state(tmp_path):
+@pytest.mark.parametrize("destination", ["file", "pipe"])
+def test_file_compile_summary_preserves_stderr_encoder_state(tmp_path, destination):
     output = tmp_path / "compiled.py"
     diagnostics = tmp_path / "compile.log"
     script = """
@@ -333,11 +334,13 @@ cli.compile_playbook = compile_playbook
 raise SystemExit(cli.main(['compile', 'play.yml', '-o', sys.argv[1]], _standalone=True))
 """
     with diagnostics.open("wb") as log:
-        result = subprocess.run([sys.executable, "-c", script, str(output)], stderr=log,
+        result = subprocess.run([sys.executable, "-c", script, str(output)],
+                                stderr=log if destination == "file" else subprocess.PIPE,
                                 env=dict(os.environ, PYTHONIOENCODING="utf-8-sig"), timeout=10)
 
     assert result.returncode == 0
-    first, second = diagnostics.read_text(encoding="utf-8-sig").splitlines()
+    data = diagnostics.read_bytes() if destination == "file" else result.stderr
+    first, second = data.decode("utf-8-sig").splitlines()
     assert first == "[WARNING]: fixture warning"
     assert second.startswith("ansiroll: compiled play.yml")
 

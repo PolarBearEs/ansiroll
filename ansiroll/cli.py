@@ -594,18 +594,19 @@ def _write_optional_compile_diagnostic(message):
         fd = _python_stream_fd(stderr)
         if fd is not None and _fd_is_read_only(fd):
             return
-        if (os.name == "posix" and fd == 2 and stderr is sys.__stderr__
-                and not stat.S_ISREG(os.fstat(fd).st_mode)):
-            # Avoid a buffered retry at shutdown on a broken pipe. Regular
-            # logs must retain the stream's encoder state across writes.
-            remaining = memoryview(message.encode(stderr.encoding, stderr.errors))
-            while remaining:
-                written = os.write(fd, remaining)
-                if not written:
-                    break
-                remaining = remaining[written:]
-        else:
+        try:
             stderr.write(message)
+        except OSError:
+            if os.name == "posix" and fd == 2 and stderr is sys.__stderr__:
+                # Drain a failed buffered write so shutdown cannot retry it
+                # and replace the CLI status. Restore the caller's descriptor.
+                with ExitStack() as cleanup, open(os.devnull, "wb", buffering=0) as sink:
+                    saved = os.dup(fd)
+                    cleanup.callback(os.close, saved)
+                    inheritable = os.get_inheritable(fd)
+                    os.dup2(sink.fileno(), fd, inheritable=False)
+                    cleanup.callback(os.dup2, saved, fd, inheritable=inheritable)
+                    stderr.flush()
     except (OSError, ValueError):
         pass
 
