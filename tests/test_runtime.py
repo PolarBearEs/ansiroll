@@ -2200,6 +2200,48 @@ def test_delegated_template_keeps_ordinary_result_text_on_json_path():
     assert metadata["protected"]["unsafe_paths"] == [("files", 0, "path")]
 
 
+def test_delegated_template_scans_shared_registered_result_once(monkeypatch):
+    from ansiroll import runtime
+
+    rt = Runtime({}, "", {})
+    result = runtime._registered_result({"action": "find"}, {"files": [{"path": "fixture-only"}]})
+    scan = runtime._needs_template_literal_marker
+    checks = []
+
+    def record(value):
+        if value == "fixture-only":
+            checks.append(value)
+        return scan(value)
+
+    monkeypatch.setattr(runtime, "_needs_template_literal_marker", record)
+    metadata = {}
+    sent = runtime._delegate_vars({"result": result, "hostvars": {"host": {"result": result}}},
+                                  rt.templater, template_metadata=metadata)
+    assert sent["result"] == sent["hostvars"]["host"]["result"]
+    assert metadata == {}
+    assert len(checks) == 1
+
+
+def test_delegated_template_rescans_shared_members_after_evaluating_alias():
+    from ansiroll import runtime
+
+    rt = Runtime({}, "", {})
+    shared = ["before"]
+
+    def mutate():
+        shared.append(runtime._UnsafeText("{{ 6 * 7 }}"))
+        return "updated"
+
+    rt.templater.env.globals["mutate"] = mutate
+    metadata = {}
+    sent = runtime._delegate_vars({"first": shared, "alias": runtime._TaskVarTemplate("{{ mutate() }}"),
+                                   "later": shared}, rt.templater, template_metadata=metadata)
+    assert sent["first"] == ["before"]
+    assert sent["alias"] == "updated"
+    assert sent["later"] == ["before", "{{ 6 * 7 }}"]
+    assert metadata["later"]["unsafe_paths"] == [(1,)]
+
+
 def test_delegation_resolves_selected_action_variables():
     from ansiroll.runtime import _delegate_vars
 

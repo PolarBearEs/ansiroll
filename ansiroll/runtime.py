@@ -10438,24 +10438,66 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_wire_types(value, scalar_types=(), *, template_literals=False):
+def _contains_wire_types(value, scalar_types):
     pending = [value]
     seen = set()
     while pending:
         member = pending.pop()
-        if isinstance(member, scalar_types) or (template_literals and _needs_template_literal_marker(member)):
+        if isinstance(member, scalar_types):
             return True
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
-                if scalar_types:
-                    pending.extend(dict.keys(member))
+                pending.extend(dict.keys(member))
                 pending.extend(dict.values(member))
             elif isinstance(member, list):
                 pending.extend(list.__iter__(member))
             else:
                 pending.extend(member)
     return False
+
+
+def _template_wire_markers(value, check_literals, plain_containers):
+    """Inspect raw members and reuse clean containers during one serialization."""
+    pending = [value]
+    seen = {}
+    vault = literal = False
+    reusable = check_literals
+    while pending:
+        member = pending.pop()
+        kind = type(member)
+        if kind in (str, int, float, bool, type(None)):
+            continue
+        if isinstance(member, (dict, list, tuple)):
+            identity = id(member)
+            if identity in seen or identity in plain_containers:
+                continue
+            seen[identity] = member
+            reusable &= kind in (dict, list, tuple, _RegisteredResult)
+            if isinstance(member, dict):
+                for key in dict.keys(member):
+                    if type(key) is not str:
+                        vault |= isinstance(key, _UnavailableControllerVault)
+                        reusable &= type(key) in _NO_TEMPLATE
+                pending.extend(dict.values(member))
+            elif isinstance(member, list):
+                pending.extend(list.__iter__(member))
+            else:
+                pending.extend(member)
+        elif isinstance(member, _UnavailableControllerVault):
+            vault = True
+        elif check_literals and _needs_template_literal_marker(member):
+            literal = True
+        else:
+            reusable &= kind in _NO_TEMPLATE
+        if vault and (literal or not check_literals):
+            break
+    if reusable and not (vault or literal):
+        plain_containers.update(seen)
+    else:
+        # Encoding or resolving non-plain values can evaluate user templates.
+        plain_containers.clear()
+    return vault, literal
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
@@ -10758,6 +10800,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
+    plain_containers = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -10789,23 +10832,24 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             eager_snapshot = False
             if templater is not None and (resolve_keys is None or key in resolve_keys):
                 if isinstance(value, _PlayVarTemplate):
+                    plain_containers.clear()
                     value = scope[key]
                     eager_snapshot = resolve_keys is None
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
+                    plain_containers.clear()
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
-            # Direct task bindings, including loop items, can already be
-            # resolved. JSON alone would discard their literal markers.
-            literal_data = (template_metadata is not None and not eager_snapshot
-                            and _contains_wire_types(value, template_literals=True))
+            unavailable_vault = literal_data = False
+            if template_metadata is not None:
+                unavailable_vault, literal_data = _template_wire_markers(
+                    value, not eager_snapshot, plain_containers)
             if eager_snapshot and not unavailable_vault:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if metadata is not None:
+                plain_containers.clear()
                 packed = _pack_delegated_value(value, preserve_scalars=True)
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
@@ -10814,6 +10858,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                     unavailable_vault or literal_data or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
+                plain_containers.clear()
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
