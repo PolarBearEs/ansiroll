@@ -74,6 +74,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_LEGACY_NATIVE_KEYWORD = object()
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 _INLINE_TEMPLATE_OPTIONS = {"trim_blocks": True}
@@ -88,8 +89,9 @@ def _with_inline_newlines(source, result):
 class _OmittedApplyBecome:
     """Keep the inherited default while deferring inventory lookup to the task."""
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, parent=None):
         self.fallback = fallback
+        self.parent = parent
 
 
 def _rendered_number(value, source, ctx):
@@ -3639,6 +3641,12 @@ def _finalize_legacy_native_text(value, source):
             if _core_at_least(2, 14, 1):
                 parsed = value[0] + parsed + value[0]
             value = type(value)(parsed)
+    return _restore_legacy_native_newlines(value, source)
+
+
+def _restore_legacy_native_newlines(value, source):
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
     missing = (len(source) - len(source.rstrip("\n"))) - (len(value) - len(value.rstrip("\n")))
     if missing > 0:
         padded = value + "\n" * missing
@@ -3706,6 +3714,29 @@ def _native_output_value(value, plain_strings=False, seen=None):
     # Lazy containers can create temporary wrappers while materializing members.
     seen[id(original)] = (original, result)
     return result
+
+
+def _concat_legacy_keyword_segments(nodes):
+    parts = list(nodes)
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    return _finalize_legacy_native_text(value, "")
+
+
+def _concat_legacy_jinja_capture(nodes):
+    import ast
+
+    parts = list(nodes)
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    if isinstance(value, str):
+        try:
+            return ast.literal_eval(ast.parse(value, mode="eval"))
+        except (ValueError, SyntaxError, MemoryError):
+            pass
+    return value
 
 
 def _finalize_text_segment(context, value):
@@ -4322,10 +4353,11 @@ def _finalize_file_value(value, *, preserve_omit=False):
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
-        self.writeline("concat = environment.concat")
+        self.writeline("concat = environment._ansiroll_keyword_capture")
 
     def _output_child_to_const(self, node, frame, finalize):
-        if not isinstance(node, jinja2.nodes.TemplateData):
+        if not isinstance(node, jinja2.nodes.TemplateData) and not (
+                frame.buffer is not None and self.environment._ansiroll_legacy_text_capture):
             raise jinja2.nodes.Impossible()
         return super()._output_child_to_const(node, frame, finalize)
 
@@ -5068,12 +5100,13 @@ class _Templater:
 
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
-        check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
-        inline = file_newline is None and check_mode_template is None
+        keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        native_keyword = keyword_template is True
+        legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
+        inline = file_newline is None and keyword_template is None
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
-        native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
         if lazy_names:
@@ -5081,24 +5114,42 @@ class _Templater:
         else:
             env = self._strict_env if strict else self.env
         native_file = file_newline is not None and not _legacy_templating()
-        if check_mode_template is not None:
-            key = (env, native_keyword)
+        if native_keyword or legacy_native_keyword:
+            config = ctx.get("__ansiroll_controller_config") or {}
+            string_filters = (frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+                              if legacy_native_keyword else None)
+            text_capture = legacy_native_keyword and not config.get("ansiroll_native_capture", True)
+            key = (env, native_keyword, string_filters, text_capture)
             if key not in self._keyword_environments:
                 keyword_env = env.overlay()
+                keyword_env._ansiroll_legacy_text_capture = text_capture
                 if native_keyword:
                     keyword_env.context_class = _KeywordContext
                     keyword_env.getattr = partial(self._keyword_member, env.getattr)
                     keyword_env.getitem = partial(self._keyword_member, env.getitem)
-                    keyword_env.concat = _concat_keyword_segments
-                    keyword_env.finalize = _concretize
-                    keyword_env.code_generator_class = (
-                        _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
                 else:
-                    # Legacy keyword and include-apply vars retain their own
-                    # rendering behavior when inline defaults change.
-                    keyword_env.keep_trailing_newline = True
-                    keyword_env.trim_blocks = False
+                    keyword_env.filters = _LegacyNativeFilters(env.filters, string_filters)
+                keyword_env.keep_trailing_newline = False
+                keyword_env.trim_blocks = True
+                keyword_env.concat = _concat_keyword_segments if native_keyword else _concat_legacy_keyword_segments
+                # The generated buffers use Jinja's concatenator through Core
+                # 2.12. The outer keyword still uses Ansible's final conversion.
+                keyword_env._ansiroll_keyword_capture = keyword_env.concat
+                if text_capture:
+                    keyword_env._ansiroll_keyword_capture = "".join
+                elif legacy_native_keyword and not _core_at_least(2, 13):
+                    keyword_env._ansiroll_keyword_capture = _concat_legacy_jinja_capture
+                keyword_env.finalize = _concretize
+                keyword_env.code_generator_class = (
+                    _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
                 self._keyword_environments[key] = keyword_env
+            env = self._keyword_environments[key]
+        elif keyword_template is not None:
+            # Keep legacy text keywords and include-apply vars on their own
+            # whitespace rules when ordinary inline defaults change.
+            key = (env, False)
+            if key not in self._keyword_environments:
+                self._keyword_environments[key] = env.overlay(keep_trailing_newline=True, trim_blocks=False)
             env = self._keyword_environments[key]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
@@ -5123,7 +5174,7 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not legacy_header and (check_mode_template is None or text == stripped)
+        if (not legacy_header and (keyword_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(text, lex=env.lex, verify=file_newline is not None,
                                              preserve_outer=inline)
@@ -5137,14 +5188,14 @@ class _Templater:
                     finalize = pass_context(_finalize_padded_legacy_segment)
                 self._padded_inline_environments[env] = env.overlay(finalize=finalize)
             env = self._padded_inline_environments[env]
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, check_mode_template)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, keyword_template)
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
         if expr is not None:
             try:
-                legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
+                legacy_bare = (file_newline is None and (keyword_template is None or legacy_loop_control)
                                and _legacy_templating())
                 if legacy_bare and text != stripped:
                     tokens = list(env.lex(text))
@@ -5196,8 +5247,8 @@ class _Templater:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
-                elif native_keyword:
-                    result = _concat_keyword_segments(tmpl.generate(ctx))
+                elif native_keyword or legacy_native_keyword:
+                    result = env.concat(tmpl.generate(ctx))
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
@@ -5212,8 +5263,13 @@ class _Templater:
             result = _concretize(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
-            if native_bare or (legacy_loop_control and expr is None
-                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
+            if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
+                # Legacy Core compares the padded placeholder as text.
+                result = str(result)
+            if legacy_native_keyword and expr is None:
+                result = _restore_legacy_native_newlines(result, text)
+            elif legacy_native_keyword or native_bare or (legacy_loop_control and expr is None
+                    and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
@@ -6446,18 +6502,28 @@ class Runtime:
         if failure is not None or not (authored_flags or authored_vars):
             return no_log, {}, {}, failure
         try:
+            apply_ctx = self._check_mode_template_context(ctx)
+            role_become = "become" in authored_flags and node.get("action") == "include_role"
+            if role_become and node.get("search_path"):
+                apply_ctx["ansible_search_path"] = node["search_path"]
             flags = {
-                key: self._execution_flag_value(value, ctx, check_mode=key == "check_mode")
+                key: self._execution_flag_value(value, apply_ctx if role_become and key == "become" else ctx, keyword=key)
                 for key, value in authored_flags.items()
             }
             for key, value in flags.items():
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
                     inherited = self._bound_apply_flag(inherited, ctx)
-                    if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
-                        inherited = _OmittedApplyBecome(inherited)
+                    if key == "become":
+                        parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
+                        if isinstance(inherited, _OmittedApplyBecome):
+                            inherited = inherited.fallback
+                        inherited = _OmittedApplyBecome(inherited, parent)
                     flags[key] = inherited
-            applied_vars = _setup_omit(self.template(authored_vars, self._check_mode_template_context(ctx)))
+                elif key == "become" and isinstance(value, str):
+                    # Rendered apply values can contain template delimiters as data.
+                    flags[key] = _UnsafeText(value)
+            applied_vars = _setup_omit(self.template(authored_vars, apply_ctx))
         except Exception as ex:
             return no_log or "no_log" in authored_flags, {}, {}, {
                 "failed": True, "changed": False, "msg": str(ex),
@@ -7583,11 +7649,12 @@ class Runtime:
     def _execution_flag(self, task, key, ctx, default):
         authored = task.get(key)
         check_mode = key == "check_mode"
+        become = key == "become_override"
         omit_token = ctx.get("omit")
         applied = self._bound_apply_flag(authored, ctx)
         applied_omit = isinstance(applied, _OmittedApplyBecome)
-        value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, check_mode=check_mode)
-        legacy_omit = (check_mode and _legacy_templating() and isinstance(omit_token, str)
+        value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, keyword=key)
+        legacy_omit = ((check_mode or become) and _legacy_templating() and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
         omitted = isinstance(value, _Omit) or value is _KEYWORD_OMIT or legacy_omit
         if omitted:
@@ -7595,24 +7662,46 @@ class Runtime:
                 task.get(key + "_on_omit", default), ctx)
             if isinstance(fallback, _OmittedApplyBecome):
                 fallback = fallback.fallback
-            if check_mode and fallback == "invocation":
+            if become and _legacy_templating() and not applied_omit:
+                value = bool(fallback)
+            elif become:
+                # An ordinary child renders the inherited keyword when its
+                # enclosing apply field omitted itself.
+                if applied_omit:
+                    fallback = self._execution_flag_value(fallback, ctx, keyword=key)
+                try:
+                    value = fallback is not None and _boolean(fallback, strict=True)
+                except TypeError as ex:
+                    raise ValueError("invalid inherited become value") from ex
+            elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
-            if check_mode and fallback == "invalid":
+            elif check_mode and fallback == "invalid":
                 raise ValueError("invalid inherited check_mode value")
-            value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
-            if key == "become_override" and not (self.delegate_fn and task.get("delegate_to")):
+            else:
+                value = self._execution_flag_value(fallback, ctx, keyword=key, on_omit=True)
+        applied_become = isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
+        if become and (omitted or applied_become or (value is None and key in task)):
+            # Validate the resolved keyword before checking inventory for the
+            # execution host. Delegation resolves that host on the controller.
+            effective = value is not None and _boolean(value, strict=True)
+            if not (self.delegate_fn and task.get("delegate_to")):
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
-                    value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
-                    return _boolean(value, strict=True), omitted
+                    if omitted:
+                        inventory_ctx = self._check_mode_template_context(ctx)
+                        value = _fail_on_undef(self.template(inventory_become, inventory_ctx))
+                    else:
+                        value = self._execution_flag_value(inventory_become, ctx, keyword=key)
+                    return _boolean(value, strict=True), True
+            return effective, True
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
         return _boolean(value, strict=True), omitted
 
-    def _execution_flag_value(self, value, ctx, *, check_mode=False, on_omit=False):
+    def _execution_flag_value(self, value, ctx, *, keyword, on_omit=False):
         value = self._bound_apply_flag(value, ctx)
-        if check_mode:
+        if keyword == "check_mode":
             if isinstance(value, dict):
                 if value == {"__ansiroll_invocation_check_mode__": True}:
                     return self._invocation_check_mode
@@ -7622,14 +7711,31 @@ class Runtime:
                     if on_omit:
                         raise ValueError("invalid inherited check_mode value")
                     value = value["__ansiroll_raw_apply_check_mode__"]
-            if isinstance(value, str):
-                ctx = self._check_mode_template_context(ctx)
-        return _fail_on_undef(self.template(value, ctx))
+        become = keyword in ("become", "become_override")
+        legacy_become = (become and isinstance(value, str) and _legacy_templating()
+                         and not isinstance(value, _NO_TEMPLATE + (_LegacyNativeText,)))
+        if legacy_become:
+            bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", value)
+            if bare is not None:
+                raw = dict.get(ctx, bare.group(1), ...)
+                if raw is None:
+                    return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
+                if isinstance(raw, Number):
+                    return raw
+        if (keyword == "check_mode" or become) and isinstance(value, str):
+            ctx = self._check_mode_template_context(ctx, become=become)
+        rendered = _fail_on_undef(self.template(value, ctx))
+        return "" if legacy_become and rendered is None and _legacy_non_native(ctx) else rendered
 
     @staticmethod
-    def _check_mode_template_context(ctx):
+    def _check_mode_template_context(ctx, *, become=False):
         native_keyword = _core_at_least(2, 19)
-        ctx = {**ctx, _CHECK_MODE_TEMPLATE: native_keyword}
+        mode = native_keyword
+        if become and not native_keyword:
+            config = ctx.get("__ansiroll_controller_config") or {}
+            if config.get("DEFAULT_JINJA2_NATIVE") is True:
+                mode = _LEGACY_NATIVE_KEYWORD
+        ctx = {**ctx, _CHECK_MODE_TEMPLATE: mode}
         if native_keyword and ctx.get("omit") is _OMIT:
             ctx["omit"] = _KEYWORD_OMIT
         return ctx
@@ -7637,8 +7743,20 @@ class Runtime:
     @staticmethod
     def _bound_apply_flag(value, ctx):
         if isinstance(value, dict) and "__ansiroll_apply_flag__" in value:
-            return ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            bound = ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            return Runtime._resolve_omitted_apply_become(value, bound)
         return value
+
+    @staticmethod
+    def _resolve_omitted_apply_become(value, bound):
+        if not isinstance(bound, _OmittedApplyBecome) or "on_omit" not in value:
+            return bound
+        fallback = value["on_omit"]
+        if isinstance(fallback, dict) and "__ansiroll_apply_flag__" in fallback:
+            fallback = Runtime._resolve_omitted_apply_become(fallback, bound.parent)
+            if isinstance(fallback, _OmittedApplyBecome):
+                fallback = fallback.fallback
+        return _OmittedApplyBecome(fallback, bound.parent)
 
     def _resolve_task_no_log(self, task, ctx):
         try:

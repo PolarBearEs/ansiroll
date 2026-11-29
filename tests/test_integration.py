@@ -6848,8 +6848,6 @@ def test_standalone_become_omit_preserves_enclosing_mode(tmp_path, monkeypatch, 
     from ansible.utils.context_objects import CLIArgs
     from ansiroll.loader import _core_version
 
-    if _core_version() < (2, 19):
-        pytest.skip("requires native task keyword omission")
     cli_args = dict(context.CLIARGS)
     cli_args.pop("become", None)
     if cli_become is not None:
@@ -6890,7 +6888,8 @@ def test_standalone_become_omit_preserves_enclosing_mode(tmp_path, monkeypatch, 
         runtime.run_play(plan)
         assert not runtime.failed
         if expected is None:
-            assert [become for become, _ in observed] == [default_become, default_become if parent is None else parent]
+            inherited = default_become if parent is None or _core_version() < (2, 14) else parent
+            assert [become for become, _ in observed] == [default_become, inherited]
         else:
             expected_user = "fixture-account" if expected else "root"
             assert observed == [(expected, expected_user)] * 2
@@ -6904,8 +6903,9 @@ def test_standalone_become_omit_preserves_enclosing_mode(tmp_path, monkeypatch, 
     (True, "{# inventory #}false", False),
 ])
 @pytest.mark.parametrize("action", ["ping", "template"])
+@pytest.mark.parametrize("authored", ["'{{ omit }}'", "null"])
 def test_omitted_become_uses_delegated_host_inventory(
-        tmp_path, monkeypatch, origin_become, target_become, expected, action):
+        tmp_path, monkeypatch, origin_become, target_become, expected, action, authored):
     from ansible import context
     from ansible.utils.context_objects import CLIArgs
     from ansiroll.loader import _core_version
@@ -6921,9 +6921,9 @@ def test_omitted_become_uses_delegated_host_inventory(
   gather_facts: false
   tasks:
     - ACTION:
-      become: '{{ omit }}'
+      become: AUTHORED
       delegate_to: localhost
-""".replace("ACTION", action))
+""".replace("ACTION", action).replace("AUTHORED", authored))
     plays, _ = parse_playbook(str(playbook))
     runtime = Runtime({}, "", {"inventory_hostname": "origin", "ansible_become": origin_become})
     controller_runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
@@ -7000,6 +7000,382 @@ def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch)
     runtime.run_play(plays[0])
     assert not runtime.failed
     assert observed == [True, True]
+
+
+@pytest.mark.parametrize(("dependency_become", "child_override", "inventory", "expected"), [
+    ("false", False, None, [False]),
+    ("false", True, None, [False]),
+    ("false", False, True, [True]),
+    ("'{{ dependency_mode }}'", False, None, [False]),
+    ("'{{ dependency_mode }}'", True, True, []),
+    ("'{{ omit }}false'", False, None, [False]),
+    ("'{# disabled #}'", False, None, [False]),
+    ("'{# disabled #}'", True, True, []),
+])
+@pytest.mark.parametrize("nested_apply", [None, "tasks", "role"])
+def test_omit_from_role_apply_restores_each_dependency_task_keyword(
+        tmp_path, monkeypatch, dependency_become, child_override, inventory, expected, nested_apply):
+    from ansible import context
+    from ansible.utils.context_objects import CLIArgs
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply keyword omission")
+    monkeypatch.setattr(context, "CLIARGS", CLIArgs(dict(context.CLIARGS, become=True)))
+    parent = tmp_path / "roles/parent"
+    owner = tmp_path / "roles/inner" if nested_apply == "role" else parent
+    (owner / "meta").mkdir(parents=True)
+    (owner / "meta/main.yml").write_text("dependencies:\n  - role: dependency\n    become: %s\n" % dependency_become)
+    (parent / "tasks").mkdir(parents=True)
+    if nested_apply == "role":
+        (parent / "tasks/main.yml").write_text("""- include_role:
+    name: inner
+    apply: {become: '{{ omit }}'}
+""")
+        (owner / "tasks").mkdir()
+    (owner / "tasks/main.yml").write_text("- debug: {msg: fixture}\n")
+    dependency = tmp_path / "roles/dependency/tasks"
+    dependency.mkdir(parents=True)
+    child = "- ping:\n" + ("  become: '{{ omit }}'\n" if child_override else "")
+    if nested_apply == "tasks":
+        (dependency / "child.yml").write_text(child)
+        child = """- include_tasks:
+    file: child.yml
+    apply: {become: '{{ omit }}'}
+"""
+    (dependency / "main.yml").write_text(child)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {dependency_mode: false}
+  tasks:
+    - include_role:
+        name: parent
+        apply: {become: '{{ omit }}'}
+""")
+    plans, _ = parse_playbook(str(playbook))
+    host_vars = {"inventory_hostname": "localhost"}
+    if inventory is not None:
+        host_vars["ansible_become"] = inventory
+    frames = []
+    runtime = Runtime({}, "", host_vars, on_result=frames.append)
+    observed = []
+
+    def run_module(action, args, become=False):
+        observed.append(become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(plans[0])
+    assert observed == expected
+    assert runtime.failed is (not expected)
+    if runtime.failed:
+        assert "invalid inherited become value" in frames[-1]["result"]["msg"]
+
+
+@pytest.mark.parametrize(("scope", "child_override", "expected"), [
+    ("block", "", [False]),
+    ("block", "  become: '{{ omit }}'\n", []),
+    ("block-inventory", "  become: '{{ omit }}'\n", []),
+    ("apply", "  become: '{{ omit }}'\n", [False]),
+    ("apply-null", "  become: '{{ omit }}'\n", [False]),
+    ("apply-omit-in-block", "", [False]),
+    ("apply-omit-in-block", "  become: '{{ omit }}'\n", []),
+    ("role-apply", "  become: '{{ omit }}'\n", [False]),
+    ("role-apply-native-omit", "  become: '{{ omit }}'\n", [False]),
+    ("role-apply-context", "  become: '{{ omit }}'\n", [False]),
+    ("role-apply-search-path", "", [False]),
+    ("role-apply-null-comment", "", [False]),
+    ("role-apply-null-expression", "", [False]),
+])
+def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypatch, scope, child_override, expected):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native task keyword omission")
+    child = "- ping:\n" + child_override
+    if scope in ("block", "block-inventory"):
+        tasks = "- block:\n" + textwrap.indent(child, "    ") + "  become: '{{ mode }}'\n"
+    elif scope.startswith("role-apply"):
+        role_tasks = tmp_path / "roles" / "child" / "tasks"
+        role_tasks.mkdir(parents=True)
+        (role_tasks / "main.yml").write_text(child)
+        apply_value = {
+            "role-apply-native-omit": "{{ omit }}false",
+            "role-apply-null-comment": "{# disable become #}",
+            "role-apply-null-expression": "{{ none }}",
+        }.get(scope, "{{ mode }}")
+        tasks = "- include_role:\n    name: child\n    apply: {become: '%s'}\n" % apply_value
+        if scope == "role-apply-context":
+            caller = tmp_path / "roles" / "caller"
+            (caller / "files").mkdir(parents=True)
+            (caller / "files" / "caller.txt").write_text("false\n")
+            (caller / "tasks").mkdir()
+            (caller / "tasks" / "main.yml").write_text("""- include_role:
+    name: child
+    apply:
+      become: "{{ lookup('file', ansible_role_name ~ '.txt') | bool }}"
+""")
+            tasks = "- include_role: {name: caller}\n"
+        if scope == "role-apply-search-path":
+            caller = tmp_path / "roles/caller/tasks"
+            caller.mkdir(parents=True)
+            (caller / "main.yml").write_text("""- include_role:
+    name: child
+    apply:
+      become: "{{ ansible_search_path[-1] != playbook_dir }}"
+""")
+            tasks = "- include_role: {name: caller}\n"
+    else:
+        (tmp_path / "child.yml").write_text(child)
+        apply_value = "none" if scope == "apply-null" else "mode"
+        if scope == "apply-omit-in-block":
+            apply_value = "omit"
+        tasks = "- include_tasks:\n    file: child.yml\n    apply: {become: '{{ %s }}'}\n" % apply_value
+        if scope == "apply-omit-in-block":
+            tasks = "- block:\n" + textwrap.indent(tasks, "    ") + "  become: '{{ mode }}'\n"
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n  vars: {mode: false}\n  tasks:\n"
+                        + textwrap.indent(tasks, "    "))
+    source, _ = compile_playbook(str(playbook))
+    if scope == "role-apply-context":
+        launch_dir = tmp_path / "launch"
+        launch_dir.mkdir()
+        monkeypatch.chdir(launch_dir)
+    frames = []
+    host_vars = {"inventory_hostname": "localhost"}
+    if scope in ("block-inventory", "role-apply-native-omit"):
+        host_vars["ansible_become"] = False
+    if scope == "role-apply-search-path":
+        host_vars["ansible_search_path"] = [str(tmp_path / "inventory-shadow")]
+    runtime = Runtime({}, "", host_vars, on_result=frames.append)
+    observed = []
+
+    def run_module(action, args, become=False):
+        observed.append(become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    assert observed == expected
+    assert runtime.failed is (not expected)
+    if runtime.failed:
+        assert "invalid inherited become value" in frames[-1]["result"]["msg"]
+
+
+@pytest.mark.parametrize("scope", ["play", "block"])
+@pytest.mark.parametrize("inventory_become", [None, True])
+def test_standalone_become_null_overrides_enclosing_mode(tmp_path, monkeypatch, scope, inventory_become):
+    from ansible import context
+    from ansible.utils.context_objects import CLIArgs
+
+    monkeypatch.setattr(context, "CLIARGS", CLIArgs(dict(context.CLIARGS, become=True)))
+    tasks = "- ping:\n- ping:\n  become: null\n- ping:\n"
+    if scope == "block":
+        tasks = "- block:\n" + textwrap.indent(tasks, "    ") + "  become: null\n"
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n  tasks:\n"
+                        + textwrap.indent(tasks, "    "))
+    source, _ = compile_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost", "ansible_become": inventory_become})
+    observed = []
+    monkeypatch.setattr(runtime, "run_module", lambda action, args, become=False:
+                        observed.append(become) or {"changed": False})
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    assert not runtime.failed
+    expected = bool(inventory_become)
+    assert observed == ([True, expected, True] if scope == "play" else [expected] * 3)
+
+
+@pytest.mark.parametrize("include", ["tasks", "looped-tasks", "looped-role"])
+@pytest.mark.parametrize(("apply", "inventory_become"), [
+    ("null", None), ("null", True), ("'{{ none }}'", None), ("'{# comment #}'", None), ("'{# comment #}false'", None),
+    ("'{% if true %}{{ omit }}{% endif %}'", None), ("'{{ mode }}'", None), ("'{{ none }}'", True),
+])
+def test_standalone_become_preserves_nullable_include_apply(tmp_path, monkeypatch, include, apply, inventory_become):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include-time omission and null rendering")
+    if include == "looped-role":
+        child = tmp_path / "roles" / "child" / "tasks" / "main.yml"
+        child.parent.mkdir(parents=True)
+        invocation = "- include_role:\n    name: child\n"
+    else:
+        child = tmp_path / "child.yml"
+        invocation = "- include_tasks:\n    file: child.yml\n"
+    omit = "omit" in apply
+    raw_apply = include == "looped-tasks"
+    child.write_text("- ping:\n  check_mode: null\n- ping:\n  become: '{{ omit }}'\n")
+    invocation += "    apply:\n      become: " + apply + "\n"
+    if include.startswith("looped"):
+        invocation += "  loop: [sample]\n"
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("- hosts: localhost\n  gather_facts: false\n"
+                        "  become: true\n  vars: {mode: !unsafe '{# literal #}false'}\n  tasks:\n"
+                        + textwrap.indent(invocation + "- ping:\n", "    "))
+    source, _ = compile_playbook(str(playbook))
+    host_vars = {"inventory_hostname": "localhost", "ansible_become": inventory_become}
+    runtime = Runtime({}, "", host_vars, check_mode=True)
+    observed = []
+    monkeypatch.setattr(runtime, "run_module", lambda action, args, become=False:
+                        observed.append((become, runtime.check_mode)) or {"changed": False})
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    if (raw_apply and omit) or apply == "'{{ mode }}'":
+        assert runtime.failed
+        assert observed == []
+    elif raw_apply and apply != "null":
+        # A looped task include retains its original apply map. Core can
+        # render the inherited template, but rejects it after a child omits.
+        assert runtime.failed
+        assert observed == [(bool(inventory_become), False)]
+    else:
+        assert not runtime.failed
+        restored_become = omit if inventory_become is None else inventory_become
+        assert observed == [(omit or bool(inventory_become), False), (restored_become, True), (True, True)]
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(("apply", "accepted"), [
+    ("'{{ null_mode }}'", (False, True)),
+    ("'{{ none }}'", (True,)),
+    ("'{# comment #}'", (True,)),
+    ("'{# comment #}{{ none }}'", (True,)),
+    ("'{% if true %}{{ none }}{% endif %}'", (True,)),
+    ('"{{ none }}\\n{# comment #}"', (True,)),
+    ("'{# comment #}{{ none | string }}'", ()),
+])
+def test_standalone_legacy_become_apply_null_rendering(tmp_path, monkeypatch, native, apply, accepted):
+    from ansiroll.loader import _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("requires legacy templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.delenv("ANSIBLE_NULL_REPRESENTATION", raising=False)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  become: true
+  vars: {null_mode: null}
+  tasks:
+    - include_tasks:
+        file: child.yml
+        apply:
+          become: APPLY
+""".replace("APPLY", apply))
+    (tmp_path / "child.yml").write_text("- ping:\n")
+    source, _ = compile_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    observed = []
+    monkeypatch.setattr(runtime, "run_module", lambda action, args, become=False:
+                        observed.append(become) or {"changed": False})
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    assert runtime.failed is (native not in accepted)
+    assert observed == ([False] if native in accepted else [])
+
+
+@pytest.mark.parametrize("parent", ["'{{ mode }}'", "'false'"])
+def test_standalone_legacy_become_omit_restores_parent_truthiness(tmp_path, monkeypatch, parent):
+    from ansiroll.loader import _core_version
+
+    if not (2, 14) <= _core_version() < (2, 19):
+        pytest.skip("requires legacy omitted keyword inheritance")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {mode: false}
+  tasks:
+    - block:
+        - ping:
+          become: '{{ omit }}'
+      become: PARENT
+""".replace("PARENT", parent))
+    source, _ = compile_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    observed = []
+    monkeypatch.setattr(runtime, "run_module", lambda action, args, become=False:
+                        observed.append(become) or {"changed": False})
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    assert not runtime.failed
+    assert observed == [True]
+
+
+@pytest.mark.parametrize(("authored", "native", "expected"), [
+    ("|\n    {{ mode }}", False, True),
+    ("|\n    {{ null_mode }}", False, False),
+    ("'{{ 1.0 }} '", True, True),
+    ("|\n    {{ omit }}", True, None),
+])
+def test_standalone_legacy_become_keyword_keeps_typed_values_and_newline(tmp_path, monkeypatch,
+                                                                       authored, native, expected):
+    from ansiroll.loader import _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("requires legacy templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.delenv("ANSIBLE_NULL_REPRESENTATION", raising=False)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  become: true
+  vars: {mode: 1.0, null_mode: null}
+  tasks:
+""" + textwrap.indent("- ping:\n  become: " + authored + "\n", "    "))
+    source, _ = compile_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    observed = []
+    monkeypatch.setattr(runtime, "run_module", lambda action, args, become=False:
+                        observed.append(become) or {"changed": False})
+    runtime.run_play(_compiled_plays(source, tmp_path)[0])
+    assert runtime.failed is (expected is None)
+    assert observed == ([] if expected is None else [expected])
+
+
+def test_compiled_legacy_native_become_uses_controller_macro_capture(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+    from jinja2.nativetypes import NativeEnvironment
+
+    if _core_version() >= (2, 19):
+        pytest.skip("requires legacy templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ping:
+      become: >-
+        {% macro flag(value) %}{{ value }}{% endmacro %}{{ flag("False") is string }}
+    - ping:
+      become: >-
+        {% macro flagged(v) %}{{ v | string }}{% endmacro %}
+        {% macro bare(v) %}{{ v }}{% endmacro %}{{ flagged('None') != bare('None') }}
+    - ping:
+      become: null
+""")
+    source, _ = compile_playbook(str(playbook))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(source, encoding="utf-8")
+    probe = """import json, runpy, sys
+compiled = runpy.run_path(sys.argv[1])
+play, = compiled["PLAYS"]
+inventory = {"inventory_hostname": "localhost", "ansible_become": "{# guard #}{{ 1.0 }}"}
+runtime = compiled["Runtime"]({}, "", inventory, on_result=lambda frame: None)
+observed = []
+
+def run_module(action, args, become=False):
+    observed.append(become)
+    return {"changed": False}
+
+runtime.run_module = run_module
+runtime.run_play(play)
+print(json.dumps([play["controller_config"]["ansiroll_native_capture"], observed, runtime.failed]))
+"""
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(artifact)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    native_capture = hasattr(NativeEnvironment, "concat")
+    expected_flags = [not native_capture, native_capture and _core_version() >= (2, 13), True]
+    assert json.loads(result.stdout) == [native_capture, expected_flags, False]
 
 
 def test_strategy_distinguishes_null_and_unset_check_mode(tmp_path):
@@ -8972,7 +9348,8 @@ def test_expanded_nested_include_honors_inherited_run_once(tmp_path):
 
 
 @pytest.mark.parametrize("omit_once", [False, True])
-def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once):
+@pytest.mark.parametrize("keyword", ["check_mode", "become"])
+def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, omit_once, keyword):
     from ansiroll.loader import _core_version
 
     if _core_version() < (2, 19):
@@ -8985,25 +9362,28 @@ def test_recursive_include_rebinds_templated_apply_flags(tmp_path, monkeypatch, 
   tasks:
     - include_tasks:
         file: recursive.yml
-        apply: {check_mode: APPLIED}
+        apply: {KEYWORD: APPLIED}
     - assert: {that: depth == 40}
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     (tmp_path / "recursive.yml").write_text("""- command: step
 - set_fact:
     depth: '{{ (depth | default(0) | int) + 1 }}'
     safe: '{{ not safe }}'
 - include_tasks:
     file: recursive.yml
-    apply: {check_mode: APPLIED}
+    apply: {KEYWORD: APPLIED}
   when: depth < 40
-""".replace("APPLIED", json.dumps(applied)))
+""".replace("KEYWORD", keyword).replace("APPLIED", json.dumps(applied)))
     source, manifest = compile_playbook(str(playbook))
     assert not manifest["fallback_tasks"]
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
     modes = []
     monkeypatch.setattr(runtime, "_run_accelerated_action", lambda *args, **kwargs: None)
-    monkeypatch.setattr(runtime, "run_module", lambda *args, **kwargs: modes.append(runtime.check_mode)
-                        or {"changed": False})
+    def run_module(action, args, become=False):
+        modes.append(runtime.check_mode if keyword == "check_mode" else become)
+        return {"changed": False}
+
+    monkeypatch.setattr(runtime, "run_module", run_module)
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert modes == [True, omit_once] + [True, False] * 19
