@@ -1720,6 +1720,30 @@ def test_file_lookup_with_container_strip_options(tmp_path, option, value):
             assert _summary(result.stdout, result.stderr)[0] == [expected]
 
 
+@pytest.mark.skipif(LEGACY_SETUP or MODERN_TEMPLATING, reason="Core 2.12–2.18 rejects container strip options")
+@pytest.mark.parametrize("error_mode", ["ignore", "warn"])
+def test_file_lookup_strip_coercion_honors_error_mode(tmp_path, error_mode):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    file_path: "{{ playbook_dir }}/data.txt"
+    invalid_strip: []
+  tasks:
+    - debug:
+        msg: >-
+          {{ 'missing' if lookup('file', file_path, rstrip=invalid_strip, errors='MODE') is none else 'present' }} /
+          {{ query('file', file_path, lstrip=invalid_strip, errors='MODE') | length }} /
+          {{ lookup('file', file_path, rstrip=invalid_strip, wantlist=true, errors='MODE') | length }}
+""".replace("MODE", error_mode), {"data.txt": "fixture"})
+    native = _ansible(path, tmp_path, raw=True)
+    compiled = _ansiroll(path, tmp_path, raw=True)
+    for result in (native, compiled):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _summary(result.stdout, result.stderr)[0] == ["missing / 0 / 0"]
+        assert ("unhashable type" in result.stderr) == (error_mode == "warn")
+
+
 def test_delegated_template_does_not_run_unused_block_lookups(tmp_path):
     marker = tmp_path / "lookup-marker"
     playbook = _write(tmp_path, """
