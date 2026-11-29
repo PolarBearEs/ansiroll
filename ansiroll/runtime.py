@@ -7393,7 +7393,9 @@ class Runtime:
                         and _looks_templated(hostvars) and not isinstance(hostvars, _NO_TEMPLATE)):
                     # The first write has no replay view yet. Validate the
                     # authored mapping while task errors can still be handled.
-                    hosts = _fail_on_undef(self.templater.resolve_variable("hostvars", hostvars, ctx, strict=True))
+                    hosts = self.templater.resolve_variable("hostvars", hostvars, ctx, strict=True)
+                    if _is_undef(hosts):
+                        hosts._fail_with_undefined_error()
                     fact_host_present = isinstance(hosts, dict) and fact_host in hosts
                 concrete = dict(concrete, delegate_to=target, delegate_facts=bool(fact_host))
             except Exception as ex:

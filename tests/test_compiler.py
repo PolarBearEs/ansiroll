@@ -772,6 +772,8 @@ def test_standalone_resolves_templated_hosts_before_first_delegated_write(tmp_pa
     hostvars: "{hostvars}"
     authored_hosts:
       fixture-target: {{saved: prior, kept: authored}}
+      unrelated-host:
+        unused: "{{{{ undefined_fixture_member }}}}"
   tasks:
     - debug: {{msg: reached before delegation}}
     - set_fact: {{saved: written}}
