@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
+from copy import deepcopy
 from dataclasses import asdict
 from functools import wraps
 from itertools import count
@@ -257,10 +258,80 @@ def _legacy_environment_validator(validate, aliases):
     return validate_environment
 
 
+class _OmitKeyJsonFactCache:
+    """Keep typed omit facts separate from stock jsonfile facts."""
+
+    _metadata_key = "_ansiroll:typed-omit-facts:v2"
+    _projection_key = "_ansiroll:typed-omit-facts:v1"
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+
+    def __getattr__(self, name):
+        return getattr(self._plugin, name)
+
+    def set(self, key, value):
+        from ansiroll.runtime import _has_omit_mapping_key, _pack_delegated_value
+
+        packed = {name: _pack_delegated_value(fact, preserve_scalars=True)
+                  for name, fact in value.items() if _has_omit_mapping_key(fact)}
+        if not packed:
+            return self._plugin.set(key, value)
+        ordinary = {name: fact for name, fact in value.items() if name not in packed}
+        ordinary[self._metadata_key] = packed
+        return self._plugin.set(key, ordinary)
+
+    def get(self, key):
+        from ansiroll.runtime import _restore_delegated_mapping_keys, _restore_rescue_scalars
+
+        value = self._plugin.get(key)
+        if not isinstance(value, dict):
+            return value
+        metadata = value.get(self._metadata_key)
+        if not isinstance(metadata, dict) and not isinstance(value.get(self._projection_key), dict):
+            return value
+        restored = dict(value)
+        if isinstance(value.get(self._projection_key), dict):
+            # The old format cannot distinguish its own projection from a
+            # stock writer that stored the same value. Keep the ordinary facts.
+            del restored[self._projection_key]
+        if isinstance(metadata, dict):
+            del restored[self._metadata_key]
+            for name, packed in metadata.items():
+                if name in value or not isinstance(packed, dict):
+                    continue  # An explicit stock write always takes precedence.
+                try:
+                    # Decoding mutates the wire containers, so leave the
+                    # backing cache's snapshot intact for subsequent readers.
+                    fact = _restore_rescue_scalars(deepcopy(packed))
+                    restored[name] = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
+                except (IndexError, KeyError, TypeError, ValueError):
+                    continue
+        return restored
+
+
+def _enable_omit_key_json_cache(manager):
+    from ansible.plugins.cache.jsonfile import CacheModule
+
+    cache = getattr(manager, "_fact_cache", None)
+    if isinstance(cache, _OmitKeyJsonFactCache):
+        return
+    if isinstance(cache, CacheModule):
+        manager._fact_cache = _OmitKeyJsonFactCache(cache)
+    elif isinstance(plugin := getattr(cache, "_plugin", None), CacheModule):
+        # Before Core switched to using cache plugins directly, the
+        # variable manager accessed them through a mutable mapping.
+        cache._plugin = _OmitKeyJsonFactCache(plugin)
+
+
 class StrategyModule(StrategyBase):
 
     def run(self, iterator, play_context):
+        from ansiroll.loader import _core_version
+
         play = iterator._play
+        if _core_version() >= (2, 19):
+            _enable_omit_key_json_cache(self._variable_manager)
         self._cur_play = play
         self._set_hosts_cache(play)
         self._profile_enabled = _truthy(os.environ.get("ANSIROLL_PROFILE"))

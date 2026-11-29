@@ -59,6 +59,22 @@ def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
     assert frame["result"]["msg"] == {"8080": "enabled"}
 
 
+def test_non_loop_result_preserves_typed_display_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    rt.emit({"name": "show", "action": "debug"}, "ok", {
+        "msg": {1: "numeric", "1": "literal", (1, 2): "tuple"},
+    })
+    frame, = frames
+    assert json.loads(json.dumps(frame))["result"]["msg"] == {
+        "1 (1)": "numeric", "1": "literal", "(1, 2)": "tuple",
+    }
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
@@ -2194,6 +2210,24 @@ def test_delegated_template_alias_uses_agent_filters():
     assert sent["alias"] == "TASK"
     assert sent["nested"] == {"value": "TASK", "literal": {"__ansiroll_unsafe__": "{{ untouched }}"}}
     assert sent["sequence"] == ["TASK"]
+
+
+def test_explicit_native_omit_blocks_gather_default_before_setup_default(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    observed = []
+
+    def setup(name, args, *, become):
+        observed.append((name, args))
+        return {"ansible_facts": {}}
+
+    monkeypatch.setattr(runtime, "run_module", setup)
+    assert runtime.gather_facts(
+        setup_options={"fact_path": "{{ omit }}"},
+        gather_defaults=[{"fact_path": "gather-default"}],
+        setup_defaults=[{"fact_path": "setup-default"}],
+    )
+    assert observed == [("ansible.builtin.setup", {"fact_path": "setup-default"})]
 
 
 def test_delegation_resolves_selected_action_variables():

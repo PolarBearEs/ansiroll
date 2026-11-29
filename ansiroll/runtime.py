@@ -5906,7 +5906,8 @@ class Runtime:
                     state = _result_with_module_fields(result)
             elif isinstance(result.get("ansible_facts"), dict) and (
                     no_log or node.get("loop") is not None
-                    or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"):
+                    or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"
+                    or _has_omit_mapping_key(result)):
                 state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
                 if not no_log and not native_values and not _contains_typed_mapping_keys(state):
                     state = None
@@ -11181,7 +11182,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
                      else [reserve(index) for index in range(len(rendered))])
         else:
             slots = None
-        if members is not None and _core_at_least(2, 19) and isinstance(rendered, _Omit):
+        if members is not None and _core_at_least(2, 19) and type(rendered) is _Omit:
             return {"value": None, "undefined": [], "omit_paths": [[]]}
         result = _pack_delegated_value(rendered if slots is None else slots,
                                        preserve_scalars=preserve_scalars, preserve_omit=preserve_omit,
@@ -11471,7 +11472,8 @@ def agent_main():
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
-                                   template_metadata=template_metadata, template_native_text=template_native_text),
+                                   template_metadata=template_metadata,
+                                   template_native_text=template_native_text),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -11550,13 +11552,11 @@ def agent_main():
                             template_vars[key] = _decode_iso_datetime(template_vars[key])
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                 fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
-                                                       preserve_scalars=missing_archive or template_native_text,
-                                                       preserve_omit=modern_template,
+                                                       preserve_scalars=missing_archive or template_native_text, preserve_omit=modern_template,
                                                        native_text_type=native_text_type)
             elif members is not None and type(member) is int and 0 <= member < len(members):
                 fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
-                                                       preserve_scalars=template_native_text,
-                                                       preserve_omit=modern_template,
+                                                       preserve_scalars=template_native_text, preserve_omit=modern_template,
                                                        native_text_type=native_text_type)
             _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()
