@@ -7773,6 +7773,51 @@ def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypat
     assert "unreachable-child" not in proc.stdout
 
 
+@pytest.mark.parametrize("controller_lookup", [False, True], ids=["portable-name", "controller-lookup"])
+@pytest.mark.parametrize("import_action", ["import_tasks", "import_role"])
+def test_compile_guards_reachable_import_operands_before_native_parser(
+        tmp_path, monkeypatch, controller_lookup, import_action):
+    from ansible.plugins.loader import lookup_loader
+
+    calls = []
+    if import_action == "import_role":
+        (tmp_path / "main.yml").write_text("- import_role: {name: '{{ source_file }}'}\n")
+        child = tmp_path / "roles" / "fixture_child" / "tasks" / "main.yml"
+        child.parent.mkdir(parents=True)
+        operand = "fixture_{{ 'CHILD' | lower }}"
+        selected = "fixture_child"
+    else:
+        (tmp_path / "main.yml").write_text("- import_tasks: '{{ source_file }}'\n")
+        child = tmp_path / "child.yml"
+        operand = "{{ 'CHILD' | lower }}.yml"
+        selected = "child.yml"
+    child.write_text("- debug: {msg: synthetic-static-child}\n")
+
+    def mock_lookup(plugin, terms, variables=None, **kwargs):
+        assert list(terms) == ["ANSIROLL_SYNTHETIC_STATIC_IMPORT"]
+        calls.append(True)
+        return [selected]
+
+    monkeypatch.setattr(type(lookup_loader.get("env")), "run", mock_lookup)
+    if controller_lookup:
+        operand = "{{ lookup('env', 'ANSIROLL_SYNTHETIC_STATIC_IMPORT') }}"
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: OPERAND
+""".replace("OPERAND", json.dumps(operand)))
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert bool(manifest["fallback_tasks"]) == controller_lookup
+    plan = _compiled_plays(source, tmp_path)[0]
+    assert ("synthetic-static-child" in json.dumps(plan)) is not controller_lookup
+
+
 @pytest.mark.parametrize(("selector", "deferred"), [
     ("{{ options.filename }}", False),
     ("{{ 'chosen.yml' if true else options.unused }}", False),
@@ -11787,7 +11832,8 @@ def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(
 
         filename = trust_as_template(filename)
     variables = {"filename": filename, "child": "child.yml"}
-    assert _portable_include_scope(task, ["{{ filename }}"], variables) == variables
+    expected = variables if reachable or _core_version() >= (2, 19) else {"filename": filename}
+    assert _portable_include_scope(task, ["{{ filename }}"], variables) == expected
     plugin_dir.mkdir()
     (plugin_dir / "plugin.py").touch()
     assert _portable_include_scope(task, ["{{ filename }}"], variables) is None

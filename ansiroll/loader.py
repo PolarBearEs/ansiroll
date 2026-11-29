@@ -2587,17 +2587,13 @@ def _include_source_loader(loader, plaintext_only, roots):
 
 @contextmanager
 def _include_import_scope(task, includes):
-    """Give the native import parser the candidate's play bindings."""
+    """Check import operands before giving Core the candidate play bindings."""
     from ansible import constants as C
     from ansible.playbook.task_include import TaskInclude
 
     controller_scope = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     native_scope = (not controller_scope and includes.vars_file_scopes is None
                     and includes.compile_selected_vars is not None)
-    if native_scope and not includes.build_only_selector_names:
-        yield
-        return
-
     manager = task.get_variable_manager()
     original = vars(manager).get("get_vars")
     get_vars = manager.get_vars
@@ -2611,11 +2607,12 @@ def _include_import_scope(task, includes):
             candidate_play.vars_files = []
             kwargs["play"] = candidate_play
         variables = get_vars(*args, **kwargs)
-        if current is not None and current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
+        action = getattr(current, "action", None)
+        if action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
             # The native parser templates the operand and its ancestry before
             # opening a file. Validate both before it can run controller lookups.
             sources = [current.args]
-            if current.action in C._ACTION_IMPORT_ROLE:
+            if action in C._ACTION_IMPORT_ROLE:
                 sources.extend((current._role_name, current._from_files, current.vars))
             parent = _include_parent(current)
             while parent is not None:
@@ -2627,6 +2624,11 @@ def _include_import_scope(task, includes):
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
             if controller_scope and any(not _is_literal_include_template(source) for source in templates):
                 raise ValueError("templated imports with dynamic vars files require core linear")
+            portable_scope = _portable_include_scope(current, templates, variables)
+            if portable_scope is None:
+                raise ValueError("static import uses a controller-only template")
+            if native_scope and not includes.build_only_selector_names:
+                return variables
             selector_reads = set()
             for source in templates:
                 reads, unknown_lookup = set(), set()
@@ -2645,9 +2647,7 @@ def _include_import_scope(task, includes):
             else:
                 includes.compile_selector_reads.update(selector_reads)
             if includes.compile_selected_vars is None:
-                variables = _portable_include_scope(current, templates, variables)
-                if variables is None:
-                    raise ValueError("runtime-only import uses a controller-only template")
+                variables = portable_scope
         return variables
 
     manager.get_vars = scoped_get_vars
