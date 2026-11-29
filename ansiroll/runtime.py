@@ -2291,7 +2291,22 @@ def _jinja_now(utc=False, fmt=None):
 
 
 def _legacy_setup_plain_lookup(ctx, kwargs):
-    return _LEGACY_SETUP_TEMPLATE in (ctx or {}) and kwargs.get("allow_unsafe") is True
+    if ctx is None or _LEGACY_SETUP_TEMPLATE not in ctx:
+        return False
+    config = ctx.get("__ansiroll_controller_config") or {}
+    return kwargs.get("allow_unsafe", config.get("DEFAULT_ALLOW_UNSAFE_LOOKUPS")) is True
+
+
+def _lookup_result(vals, ctx, kwargs, wantlist=False):
+    if vals is None:
+        return [] if wantlist else None
+    if wantlist or _legacy_setup_plain_lookup(ctx, kwargs):
+        return vals
+    if len(vals) == 1:
+        return vals[0]
+    if ctx is not None and _LEGACY_SETUP_TEMPLATE in ctx:
+        return ",".join(vals) if vals and all(isinstance(value, str) for value in vals) else vals
+    return ",".join(str(value) for value in vals)
 
 
 def _lookup(name, *args, **kwargs):
@@ -2299,14 +2314,7 @@ def _lookup(name, *args, **kwargs):
     # (unless wantlist=True).
     ctx = kwargs.pop("_ansiroll_ctx", None)
     wantlist = kwargs.pop("wantlist", False)
-    vals = _lookup_values(name, args, kwargs, ctx)
-    if vals is None:
-        return [] if wantlist else None
-    if wantlist or _legacy_setup_plain_lookup(ctx, kwargs):
-        return vals
-    if len(vals) == 1:
-        return vals[0]
-    return ",".join(str(v) for v in vals)
+    return _lookup_result(_lookup_values(name, args, kwargs, ctx), ctx, kwargs, wantlist)
 
 
 def _query(name, *args, **kwargs):
@@ -4305,6 +4313,9 @@ class _Templater:
     def _lookup_ctx(self, name, terms):
         """The vars lookup templates trusted values like a variable reference."""
         ctx = self._current_ctx
+        if (_LEGACY_SETUP_TEMPLATE in ctx and name in self._lookup_sources
+                and not _legacy_setup_supports_lookup(name)):
+            raise _UnsupportedLookup(name)
         if str(name).rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
             return ctx
         view = dict(ctx)
@@ -4335,10 +4346,7 @@ class _Templater:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
                 return vals
-            vals = _mark_unsafe(vals)
-            if k.pop("wantlist", False):
-                return vals
-            return vals[0] if len(vals) == 1 else ",".join(str(v) for v in vals)
+            return self._mark_lookup_result(_lookup_result(vals, self._current_ctx, k, k.get("wantlist", False)), k)
         except _UncapturedSetupLookup:
             raise
         except jinja2.UndefinedError as e:
@@ -4353,7 +4361,7 @@ class _Templater:
             return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
-            return vals if _is_undef(vals) else _mark_unsafe(vals)
+            return vals if _is_undef(vals) else self._mark_lookup_result(vals, k)
         except _UncapturedSetupLookup:
             raise
         except jinja2.UndefinedError as e:
@@ -6441,10 +6449,16 @@ class Runtime:
                     continue
                 if (legacy_setup and isinstance(method, nodes.Name) and method.name in ("lookup", "query", "q")
                         and call.args and isinstance(call.args[0], nodes.Const)
-                        and isinstance(call.args[0].value, str)
-                        and not _legacy_setup_supports_lookup(call.args[0].value)):
-                    # The renderer rejects these lookups if execution reaches them.
-                    continue
+                        and isinstance(call.args[0].value, str)):
+                    name = call.args[0].value
+                    if not _legacy_setup_supports_lookup(name):
+                        # Baked plugins can read arbitrary entries in their variable scope.
+                        if name not in self.templater._lookup_sources:
+                            # The renderer rejects this lookup if execution reaches it.
+                            continue
+                    elif not _setup_builtin_lookup(name) and not (call.dyn_args or call.dyn_kwargs):
+                        if name.rsplit(".", 1)[-1] != "vars" or _is_literal_vars_lookup(call):
+                            continue
                 if (setup_lookups and isinstance(method, jinja2.nodes.Name) and method.name in ("lookup", "query", "q")
                         and call.args and all(isinstance(arg, jinja2.nodes.Const) and isinstance(arg.value, str)
                                               for arg in call.args)

@@ -1912,6 +1912,32 @@ def test_delegated_cacheable_fact_preserves_explicit_ansible_facts():
     assert rt.vars["hostvars"]["recipient"]["marker"] == "written"
 
 
+def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    runtime = Runtime({}, "", {})
+    scope = {_LEGACY_SETUP_TEMPLATE: None, "fixture": "value"}
+    inputs = runtime._pre_setup_template_inputs("{{ query('list', fixture) | first }}", scope,
+                                                setup_lookups=True)
+    assert inputs == {"fixture": "value"}
+
+
+def test_legacy_setup_uses_baked_lookup_plugin():
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    runtime = Runtime({}, "", {})
+    runtime.templater.register_plugins([{
+        "kind": "lookup", "name": "fixture_literal", "source": """
+class LookupModule:
+    def run(self, terms, variables=None, **kwargs):
+        return ["fixture"]
+""",
+    }])
+    scope = {_LEGACY_SETUP_TEMPLATE: set()}
+    assert runtime.template("{{ lookup('fixture_literal') }}", scope) == "fixture"
+    assert runtime.template("{{ query('fixture_literal') | first }}", scope) == "fixture"
+
+
 def test_delegated_fact_writes_share_implicit_localhost_aliases():
     rt, _ = run([
         _task("1", "send", "set_fact", args={"first": "shared"},
