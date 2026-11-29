@@ -6869,7 +6869,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
-        if task.get("special") == "template" and _core_at_least(2, 19):
+        if task.get("special") in ("template", "set_fact") and _core_at_least(2, 19):
             ctx.setdefault("omit", _default_omit())
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
@@ -8544,7 +8544,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return isinstance(value, _Omit) or (
+            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):
