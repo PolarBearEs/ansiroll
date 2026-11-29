@@ -5676,11 +5676,15 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
           - saved_omit.omit is string
           - saved_omit.omit == '<<Omit>>'
           - saved_omit.omit | length == 8
+    - set_fact:
+        copied_debug_msg: '{{ saved.msg }}'
+    - assert:
+        that: copied_debug_msg[omit] == 'kept'
 """)
     if mode == "strategy":
         compiled = _ansible(playbook, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "7"
+        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "9"
         return
 
     script = tmp_path / "compiled.py"
@@ -5696,6 +5700,7 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
         assert results[1]["saved.msg[omit]"] == "kept"
         assert results[4]["msg"] == {"true": "yes", "null": "missing"}
         assert results[5]["omit"] == "<<Omit>>"
+        assert results[7]["ansible_facts"]["copied_debug_msg"]["<<Omit>>"] == "kept"
     else:
         assert '"<<Omit>>": "kept"' in compiled.stdout
         assert '"true": "yes"' in compiled.stdout

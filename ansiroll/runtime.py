@@ -5773,10 +5773,10 @@ class Runtime:
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
         if not no_log and not include:
-            debug_omit = node.get("special") == "debug" and _contains_wire_types(emitted_result, (_KeywordOmit,))
-            if is_item or node.get("loop") is not None or native_text is not None or debug_omit:
+            omit_payload = _core_at_least(2, 19) and _contains_wire_types((emitted_result, item), (_KeywordOmit,))
+            if is_item or node.get("loop") is not None or native_text is not None or omit_payload:
                 if _contains_typed_mapping_keys(emitted_result):
-                    emitted_result = _public_loop_payload(emitted_result, json_keys=debug_omit)
+                    emitted_result = _public_loop_payload(emitted_result, json_keys=omit_payload)
                 if _contains_typed_mapping_keys(item):
                     item = _public_loop_payload(item)
         if name is None:
