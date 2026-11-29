@@ -2013,12 +2013,12 @@ def test_legacy_setup_routes_qualified_filter_and_test_overrides(monkeypatch):
         {"kind": "filter", "name": "fixture_override", "source": """
 class FilterModule:
     def filters(self):
-        return {'regex_replace': lambda *args: 'local'}
+        return {'regex_replace': lambda *args: 'local', 'fixture_custom': lambda value: value.upper()}
 """},
         {"kind": "test", "name": "fixture_override", "source": """
 class TestModule:
     def tests(self):
-        return {'match': lambda *args: False}
+        return {'match': lambda *args: False, 'fixture_custom': lambda value: value == 'hello'}
 """},
     ])
     scope = {_LEGACY_SETUP_TEMPLATE: set(), "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
@@ -2026,6 +2026,8 @@ class TestModule:
     assert rt.template("{{ 'hello' | ansible.builtin.regex_replace('h', 's') }}", scope) == "sello"
     assert rt.template("{{ 'hello' is ansible.legacy.match('h') }}", scope) is False
     assert rt.template("{{ 'hello' is ansible.builtin.match('h') }}", scope) is True
+    assert rt.template("{{ 'hello' | ansible.legacy.fixture_custom }}", scope) == "HELLO"
+    assert rt.template("{{ 'hello' is ansible.legacy.fixture_custom }}", scope) is True
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -2039,11 +2041,15 @@ def test_legacy_setup_preserves_concat_and_derived_lookup_types(monkeypatch, nat
                                                      "env_values": {"ANSIROLL_SYNTHETIC": "fixture"}},
              "unsafe_alias": "{{ 'count_%s' % (query('env', 'ANSIROLL_SYNTHETIC') | length) }}",
              "plain_alias": "prefix{{ query('env', 'ANSIROLL_SYNTHETIC', allow_unsafe=true)[0] }}",
-             "mixed_alias": "{{ plain_alias }}{{ query('env', 'ANSIROLL_SYNTHETIC')[0] }}"}
+             "mixed_alias": "{{ plain_alias }}{{ query('env', 'ANSIROLL_SYNTHETIC')[0] }}",
+             "collection_alias": "{{ [{'member': query('env', 'ANSIROLL_SYNTHETIC')[0] ~ '.txt'}] }}",
+             "plain_collection": "{{ [query('env', 'ANSIROLL_SYNTHETIC', allow_unsafe=true)[0] ~ '.txt'] }}"}
     assert rt.template("{{ query('env', 'ANSIROLL_SYNTHETIC')[0] ~ '.txt' }}", scope) == "fixture.txt"
     assert rt.template("{{ unsafe_alias | type_debug }}", scope) == "AnsibleUnsafeText"
     assert rt.template("{{ plain_alias | type_debug }}", scope) == "str"
     assert rt.template("{{ mixed_alias | type_debug }}", scope) == "AnsibleUnsafeText"
+    assert rt.template("{{ collection_alias[0].member | type_debug }}", scope) == "AnsibleUnsafeText"
+    assert rt.template("{{ plain_collection[0] | type_debug }}", scope) == "str"
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -2087,6 +2093,26 @@ class LookupModule:
         runtime.template("{{ query('fixture_literal', 'bad') is none }}", scope)
     with pytest.raises(_SetupLookupError, match="lookup plugin 'dict' failed"):
         runtime.template("{{ query('dict', 'bad') is none }}", scope)
+
+
+@pytest.mark.parametrize("name", ["file", "ansible.legacy.file"])
+def test_modern_setup_baked_file_honors_error_mode(monkeypatch, capsys, name):
+    from ansiroll.runtime import _SetupLookupError
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.20.11")
+    runtime = Runtime({}, "", {})
+
+    def fail(terms, variables):
+        raise ValueError("fixture lookup error")
+
+    runtime.templater._lookup_loaded["file"] = fail
+    scope = {"__ansiroll_setup_controller_lookups": {"file_overrides": [name]}}
+    assert runtime.template("{{ query('%s', 'fixture', errors='ignore') }}" % name, scope) == []
+    assert not capsys.readouterr().err
+    assert runtime.template("{{ lookup('%s', 'fixture', errors='warn') is none }}" % name, scope) is True
+    assert "lookup plugin '%s' failed: fixture lookup error" % name in capsys.readouterr().err
+    with pytest.raises(_SetupLookupError, match="fixture lookup error"):
+        runtime.template("{{ lookup('%s', 'fixture') is none }}" % name, scope)
 
 
 @pytest.mark.parametrize(("version", "mode"), [("2.10.17", "SKIP"), ("2.18.20", "skip")])

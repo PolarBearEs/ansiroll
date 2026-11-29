@@ -1100,11 +1100,11 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         raise ValueError("The variable contains an undecryptable variable")
     if isinstance(value, _LegacyNativeText):
         return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
-    if isinstance(value, _AuthoredNativeFactText):
+    if isinstance(value, (_AuthoredNativeFactText, _Omit)):
         return value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
-            if condition_text is _LegacyPlainLookupText and type(value) is str:
+            if condition_text is _LegacyPlainLookupText and type(value) in (str, _LegacyPlainLookupText):
                 return _LegacyPlainLookupText(value)
             return _UntrustedConditionValue(value)
         if _looks_templated(value, comments=True) and not isinstance(value, _NO_TEMPLATE):
@@ -2163,7 +2163,7 @@ def _recover_legacy_lookup_error(ctx, name, kwargs, error):
     return True
 
 
-def _setup_config_error(ctx, name, kwargs, message, *, option_error=False):
+def _setup_lookup_error(ctx, name, kwargs, message, *, option_error=False):
     if _core_at_least(2, 19):
         mode = kwargs.get("errors")
         if mode == "warn":
@@ -2174,6 +2174,14 @@ def _setup_config_error(ctx, name, kwargs, message, *, option_error=False):
     elif not option_error and _recover_legacy_lookup_error(ctx, name, kwargs, ValueError(message)):
         return None
     raise _SetupLookupError(message)
+
+
+def _setup_config_scope_option(value):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (bool, int, float, complex)):
+        return str(value)
+    raise ValueError("Invalid type provided for config scope: %r" % (value,))
 
 
 def _lookup_values(name, args, kwargs, ctx=None):
@@ -2189,9 +2197,14 @@ def _lookup_values(name, args, kwargs, ctx=None):
         setup_lookups = setup_lookups or {}
     if setup_lookups is not None and name in ("env", "config", "file") and not _setup_builtin_lookup(qualified_name):
         raise _UnsupportedLookup(qualified_name)
-    plugin_type = kwargs.get("plugin_type")
-    plugin_name = kwargs.get("plugin_name")
-    plugin_config = name == "config" and _core_at_least(2, 12) and (plugin_type or plugin_name)
+    plugin_config = False
+    if setup_lookups is not None and name == "config" and _core_at_least(2, 12):
+        try:
+            plugin_type, plugin_name = (_setup_config_scope_option(kwargs.get(key))
+                                        for key in ("plugin_type", "plugin_name"))
+        except ValueError as error:
+            return _setup_lookup_error(ctx, qualified_name, kwargs, str(error), option_error=True)
+        plugin_config = bool(plugin_type or plugin_name)
     if setup_lookups is not None and name in ("env", "config") and "default" not in kwargs and not plugin_config:
         known = setup_lookups.get(name, ())
         if any(str(term) not in known for term in args):
@@ -2234,7 +2247,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
         if plugin_config and setup_lookups is not None:
             if not (isinstance(plugin_type, str) and plugin_type and isinstance(plugin_name, str) and plugin_name):
-                return _setup_config_error(ctx, qualified_name, kwargs,
+                return _setup_lookup_error(ctx, qualified_name, kwargs,
                                            "Both plugin_type and plugin_name are required, cannot use one without the other",
                                            option_error=True)
             plugin_options = setup_lookups.get("plugin_config", {}).get(plugin_type, {}).get(plugin_name, {})
@@ -2250,7 +2263,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
             elif not raw_mode and mode is None:
                 mode = "error"
             if not isinstance(mode, str) or mode not in ("error", "warn", "skip"):
-                return _setup_config_error(ctx, qualified_name, kwargs,
+                return _setup_lookup_error(ctx, qualified_name, kwargs,
                                            '"on_missing" must be one of "error", "warn" or "skip"',
                                            option_error=not raw_mode)
             show_origin = _core_at_least(2, 16) and _ansible_boolean(kwargs.get("show_origin", False))
@@ -2260,7 +2273,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     entry = controller_config[term]
                     if plugin_config and isinstance(entry, dict):
                         option_error = "options_error" in entry
-                        return _setup_config_error(ctx, qualified_name, kwargs,
+                        return _setup_lookup_error(ctx, qualified_name, kwargs,
                                                    entry["options_error" if option_error else "error"],
                                                    option_error=option_error)
                     if plugin_config:
@@ -2271,7 +2284,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
                 elif mode == "error":
-                    return _setup_config_error(ctx, qualified_name, kwargs, "Unable to find setting %s" % term)
+                    return _setup_lookup_error(ctx, qualified_name, kwargs, "Unable to find setting %s" % term)
             return values
         if isinstance(controller_config, dict):
             return [controller_config.get(str(a)) for a in args]
@@ -4704,6 +4717,7 @@ class _Templater:
         self._legacy_setup_lookup_text = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
+        self._baked_plugin_names = {"filter": set(), "test": set()}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
@@ -4844,7 +4858,8 @@ class _Templater:
             # Lookup output is data and is never templated again.
             return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
-            vals = self._plugin_lookup(self._setup_lookup_override(name) or name, a, k)
+            override = self._setup_lookup_override(name)
+            vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
             if _is_undef(vals):
                 return vals
             return self._mark_lookup_result(_lookup_result(vals, self._current_ctx, k, k.get("wantlist", False)), k)
@@ -4861,7 +4876,8 @@ class _Templater:
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
-            vals = self._plugin_lookup(self._setup_lookup_override(name) or name, a, k)
+            override = self._setup_lookup_override(name)
+            vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
             if vals is None:
                 return []
             return vals if _is_undef(vals) else self._mark_lookup_result(vals, k)
@@ -4922,8 +4938,10 @@ class _Templater:
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
                 target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if "." not in pname:
+                    self._baked_plugin_names[kind].add(pname)
 
-    def _plugin_lookup(self, name, args, kwargs):
+    def _plugin_lookup(self, name, args, kwargs, *, setup_alias=None):
         """Run a baked lookup plugin; errors come back captured."""
         if name in self._lookup_loaded:
             try:
@@ -4941,6 +4959,8 @@ class _Templater:
             except _SetupLookupError:
                 raise
             except Exception as e:
+                if setup_alias is not None and _core_at_least(2, 19):
+                    return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
                 if _recover_legacy_lookup_error(self._current_ctx, name, kwargs, e):
                     return None
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
@@ -4962,7 +4982,7 @@ class _Templater:
         except Exception as e:
             self._lookup_errors[name] = str(e)
             return _captured("lookup plugin '%s' failed to load: %s" % (name, e))
-        return self._plugin_lookup(name, args, kwargs)
+        return self._plugin_lookup(name, args, kwargs, setup_alias=setup_alias)
 
     def resolve_variable(self, key, value, ctx, strict=False):
         """Template a variable's trusted value when a template references it."""
@@ -5108,6 +5128,9 @@ class _Templater:
                     result = _legacy_native_text(result, unsafe=True)
                 elif marker and isinstance(result, str) and not isinstance(result, (_Omit, _LegacyNativeText)):
                     result = marker(result)
+                elif marker and isinstance(result, (dict, list, tuple)):
+                    result = _mark_unsafe(result, condition_text=marker, preserve_lookup_hostvars=True,
+                                          preserve_native_text=marker is _LegacyPlainLookupText)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
@@ -5464,6 +5487,9 @@ class _Templater:
                                 builtin = filters.setdefault("ansible.builtin." + name, _wrap_filter(fn))
                                 if _core_at_least(2, 14):
                                     filters["ansible.legacy." + name] = dict.get(filters, name, builtin)
+                        if _core_at_least(2, 14):
+                            for name in self._baked_plugin_names["filter"]:
+                                filters.setdefault("ansible.legacy." + name, filters[name])
                         env.filters = _LegacyNativeFilters(filters, setup_string_filters)
                         tests = _PluginDict("test", self._plugin_errors["test"])
                         tests.update(env.tests)
@@ -5472,6 +5498,9 @@ class _Templater:
                                 builtin = tests.setdefault("ansible.builtin." + name, fn)
                                 if _core_at_least(2, 14):
                                     tests["ansible.legacy." + name] = dict.get(tests, name, builtin)
+                        if _core_at_least(2, 14):
+                            for name in self._baked_plugin_names["test"]:
+                                tests.setdefault("ansible.legacy." + name, tests[name])
                         env.tests = tests
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl

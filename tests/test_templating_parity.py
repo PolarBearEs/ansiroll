@@ -875,6 +875,8 @@ def test_legacy_setup_captures_global_config_when_plugin_scope_is_inactive(tmp_p
     ("plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'", "0"),
     ("plugin_type='ansiroll_invalid_fixture_type', plugin_name='sh'", "1"),
     ("plugin_type='shell'", "1"),
+    ("plugin_type='shell', plugin_name=false", "0"),
+    ("plugin_type=false, plugin_name=false", "1"),
 ])
 def test_legacy_setup_replays_scoped_config_error_policy(tmp_path, plugin_scope, failures):
     _, recap = _assert_parity(tmp_path, """
@@ -938,6 +940,33 @@ def test_legacy_setup_resolves_qualified_tests(tmp_path, namespace):
       content: "{{ 'valid' if 'foo' is NAMESPACE.match('f') else missing | mandatory }}"
   tasks: []
 """.replace("NAMESPACE", namespace))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14"),
+                    reason="legacy setup with qualified local plugins")
+def test_legacy_setup_resolves_custom_only_qualified_plugins(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if 'text' | ansible.legacy.fixture_setup_upper is ansible.legacy.fixture_setup_uppercase
+           else missing | mandatory }}
+  tasks: []
+""", files={
+        "filter_plugins/fixture_setup_upper.py": """
+class FilterModule:
+    def filters(self):
+        return {'fixture_setup_upper': lambda value: value.upper()}
+""",
+        "test_plugins/fixture_setup_uppercase.py": """
+class TestModule:
+    def tests(self):
+        return {'fixture_setup_uppercase': lambda value: value == 'TEXT'}
+""",
+    })
     assert recap[3] == "0"
 
 
@@ -1140,8 +1169,17 @@ class LookupModule(LookupBase):
     assert "synthetic private contents" not in result.stdout
 
 
-def test_setup_replays_a_baked_file_lookup_override(tmp_path):
-    expression = "query('file', 'fixture-lookup.txt') | first"
+@pytest.mark.parametrize("mode", ["success", "ignore", "warn", "strict"])
+def test_setup_replays_a_baked_file_lookup_override(tmp_path, mode):
+    if mode != "success" and not MODERN_TEMPLATING:
+        pytest.skip("modern setup lookup error modes")
+    expressions = {
+        "success": "query('file', 'fixture-lookup.txt') | first",
+        "ignore": "'ansible_distribution' if query('file', 'fixture-error.txt', errors='ignore') == [] else missing | mandatory",
+        "warn": "'ansible_distribution' if lookup('file', 'fixture-error.txt', errors='warn') is none else missing | mandatory",
+        "strict": "'ansible_distribution' if lookup('file', 'fixture-error.txt') is none else missing | mandatory",
+    }
+    expression = expressions[mode]
     if not LEGACY_SETUP:
         expression = "[" + expression + "]"
     files = {"lookup_plugins/file.py": """
@@ -1153,6 +1191,8 @@ except ImportError:
 
 class LookupModule(LookupBase):
     def run(self, terms, variables=None, **kwargs):
+        if terms == ['fixture-error.txt']:
+            raise ValueError('synthetic lookup error')
         return ['ansible_distribution']
 """}
     path = _write(tmp_path, """
@@ -1166,7 +1206,7 @@ class LookupModule(LookupBase):
 """.replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
         .replace("EXPRESSION", expression), files)
     native = _ansible(path, tmp_path)
-    assert native[1][3] == "0"
+    assert native[1][3] == ("1" if mode == "strict" else "0")
     script = tmp_path / "compiled.py"
     build = subprocess.run([sys.executable, "-c", "from pathlib import Path; import sys; "
                             "from ansiroll.compiler import compile_playbook; "

@@ -550,7 +550,8 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup,
                           _legacy_setup_template_parts,
                           _selector_input_paths, _selector_local_values, _selector_projection_cycle, _selector_scope,
-                          _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup)
+                          _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup,
+                          _setup_config_scope_option)
 
     env = Environment()
     resolve_aliases = computed is not None or unknown_lookup is not None
@@ -608,12 +609,17 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                         plugin_type, plugin_name = (
                             _selector_vars_key(options[key], scope_values, (), template_variables=key_scope)
                             if key in options else None for key in ("plugin_type", "plugin_name"))
-                        if ("plugin_config" in lookups and isinstance(plugin_type, str) and plugin_type
-                                and isinstance(plugin_name, str) and plugin_name):
+                        try:
+                            plugin_type, plugin_name = (_setup_config_scope_option(value)
+                                                        if _selector_truth(value) is not None else None
+                                                        for value in (plugin_type, plugin_name))
+                        except ValueError:
+                            continue  # The invalid option is rejected at runtime.
+                        if "plugin_config" in lookups and plugin_type and plugin_name:
                             lookups["plugin_config"].update(
                                 (plugin_type, plugin_name, arg.value) for arg in call.args[1:]
                                 if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
-                        if any(_selector_truth(option) is True for option in (plugin_type, plugin_name)):
+                        if plugin_type or plugin_name:
                             continue
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
