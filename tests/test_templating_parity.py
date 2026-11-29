@@ -2997,6 +2997,23 @@ def test_legacy_inline_assignment_preserves_key_view_output(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core inline mapping view finalization")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_non_native_inline_assignment_retains_unsafe_keys(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    literal_key: !unsafe alpha
+    keys: '{% set mapping = {literal_key: 1, "beta": 2} %}{{ mapping.keys() }}'
+  tasks:
+    - debug: {msg: "{{ keys[0] | type_debug }},{{ keys[1] | type_debug }}"}
+""", use_strategy=use_strategy)
+    assert messages == ["AnsibleUnsafeText,AnsibleUnsafeText"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core inline mapping view finalization")
 @pytest.mark.parametrize("native", ["true", "false"])
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_legacy_inline_assignment_with_date_keys(tmp_path, monkeypatch, native, use_strategy):

@@ -3789,9 +3789,13 @@ def _finalize_legacy_inline_segment(context, value):
     # its representation is a literal. Date and datetime reprs are calls.
     rendered = str(keys)
     try:
-        return ast.literal_eval(rendered)
+        result = ast.literal_eval(rendered)
     except (SyntaxError, ValueError):
-        return rendered
+        result = rendered
+    # Legacy Core marks the result unsafe when a source key was unsafe.
+    if any(isinstance(key, _NO_TEMPLATE + (_LegacyNativeUnsafeText,)) for key in keys):
+        return _mark_unsafe(result, condition_text=True)
+    return result
 
 
 class _AnsirollCodeGenerator(jinja2.compiler.CodeGenerator):
