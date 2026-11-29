@@ -10739,6 +10739,32 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
     return None
 
 
+def _delegate_wire_keys(value, mapping_keys, path, native_text_type=None, on_bad_key=None):
+    keys = list(value)
+    if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) and not _is_native_omit_key(key)
+           and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
+        wire_keys = keys
+    else:
+        # Index this mapping on the wire so 8080 and '8080' never collide.
+        encoded_keys = []
+        supported_keys = []
+        for key in keys:
+            try:
+                encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
+            except (TypeError, ValueError):
+                if on_bad_key is None:
+                    raise
+                on_bad_key()
+                continue
+            encoded_keys.append(encoded)
+            supported_keys.append(key)
+        keys = supported_keys
+        wire_keys = [str(index) for index in range(len(keys))]
+        if keys:
+            mapping_keys.append((path, encoded_keys))
+    return keys, wire_keys
+
+
 def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
                              on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
@@ -10746,29 +10772,8 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         errors.append((path, _CONTROLLER_VAULT_ERROR))
         return None
     if isinstance(value, (dict, _RawSnapshotMapping)):
-        keys = list(value)
         native_text_type = scalars[2] if scalars is not None else None
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) and not _is_native_omit_key(key)
-               and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
-            wire_keys = keys
-        else:
-            # Index this mapping on the wire so 8080 and '8080' never collide.
-            encoded_keys = []
-            supported_keys = []
-            for key in keys:
-                try:
-                    encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
-                except (TypeError, ValueError):
-                    if on_bad_key is None:
-                        raise
-                    on_bad_key()
-                    continue
-                encoded_keys.append(encoded)
-                supported_keys.append(key)
-            keys = supported_keys
-            wire_keys = [str(index) for index in range(len(keys))]
-            if keys:
-                mapping_keys.append((path, encoded_keys))
+        keys, wire_keys = _delegate_wire_keys(value, mapping_keys, path, native_text_type, on_bad_key)
         return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
                                                     (*path, wire_key), scalars, unsafe_paths, on_bad_key)
                 for wire_key, key in zip(wire_keys, keys)}
@@ -10874,6 +10879,92 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False,
     return result
 
 
+def _pack_eager_template_value(value, *, preserve_member_errors=False):
+    """Pack an eager template variable without rereading lazy members."""
+    stack = []
+    active = set()
+    mapping_keys = []
+    scalars = []
+    undefined = []
+    errors = []
+    first_error = None
+    has_omit_or_vault = False
+
+    def pack(member, path):
+        nonlocal has_omit_or_vault
+        if isinstance(member, _UnavailableControllerVault):
+            has_omit_or_vault = True
+            errors.append((path, _CONTROLLER_VAULT_ERROR))
+            return None
+        backing = member._raw if isinstance(member, (_LazyTplDict, _LazyTplList)) else member
+        identity = id(backing)
+        if identity in active:
+            raise ValueError("Circular reference detected")
+        if isinstance(member, (dict, _RawSnapshotMapping)):
+            keys, wire_keys = _delegate_wire_keys(member, mapping_keys, path)
+            if wire_keys is not keys and _contains_wire_types(keys, (_NativeOmit, _Omit)):
+                has_omit_or_vault = True
+            packed = {}
+        elif isinstance(member, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
+            keys = wire_keys = range(len(member))
+            packed = [None] * len(keys)
+        else:
+            _fail_on_undef(member)
+            if isinstance(member, _WIRE_SCALAR_TYPES) or _is_native_omit_key(member):
+                scalars.append((path, _encode_delegated_key(member)))
+                return None
+            if isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True):
+                return {"__ansiroll_unsafe__": str(member)}
+            return member
+        active.add(identity)
+        stack.append((member, packed, path, iter(zip(keys, wire_keys)), identity))
+        return packed
+
+    root = pack(value, ())
+    while stack:
+        source, packed, path, entries, identity = stack[-1]
+        pair = next(entries, None)
+        if pair is None:
+            active.remove(identity)
+            stack.pop()
+            continue
+        key, wire_key = pair
+        member_path = (*path, wire_key)
+        try:
+            packed[wire_key] = pack(source[key], member_path)
+        except _UnavailableControllerVaultError as error:
+            has_omit_or_vault = True
+            errors.append((member_path, str(error)))
+            packed[wire_key] = None
+        except jinja2.UndefinedError as error:
+            if first_error is None:
+                first_error = error
+            if isinstance(error, _CapturedTemplateError):
+                errors.append((member_path, str(error)))
+            elif error.__cause__ is not None:
+                errors.append((member_path, str(error.__cause__)))
+            else:
+                undefined.append(member_path)
+            packed[wire_key] = None
+        except Exception as error:
+            if first_error is None:
+                first_error = error
+            errors.append((member_path, "%s: %s" % (type(error).__name__, error)))
+            packed[wire_key] = None
+
+    # A lazy member can add annotations only after earlier members failed.
+    if first_error is not None and not (preserve_member_errors or has_omit_or_vault or scalars):
+        raise first_error
+    result = {"value": json.loads(json.dumps(root, default=str)), "undefined": undefined}
+    if errors:
+        result["errors"] = errors
+    if mapping_keys:
+        result["mapping_keys"] = json.loads(json.dumps(mapping_keys, default=_encode_delegated_key))
+    if scalars:
+        result["scalars"] = scalars
+    return result
+
+
 def _has_omit_mapping_key(value):
     # Already resolved aliases keep their keys in raw storage. Do not
     # evaluate unrelated lazy members just to decide how to serialize them.
@@ -10899,6 +10990,12 @@ def _has_omit_mapping_key(value):
     return False
 
 
+def _has_typed_mapping_key(keys):
+    return any(type(key) is not str and
+               (not isinstance(key, str) or isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key))
+               for key in keys)
+
+
 def _contains_typed_mapping_keys(value):
     pending = [value]
     seen = set()
@@ -10907,12 +11004,48 @@ def _contains_typed_mapping_keys(value):
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
-                if any(not isinstance(key, str) or isinstance(key, _FactKeyTemplate) or _is_native_omit_key(key)
-                       for key in member):
+                if _has_typed_mapping_key(member):
                     return True
                 pending.extend(member.values())
             else:
                 pending.extend(member)
+    return False
+
+
+_EAGER_TEMPLATE_PACK_TYPES = (
+    _LazyTplDict, _LazyTplList, _LazyTplTuple, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList,
+    _UnavailableControllerVault, jinja2.Undefined, _Omit,
+) + _WIRE_SCALAR_TYPES
+_PLAIN_WIRE_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
+
+
+def _needs_eager_template_pack(value):
+    """Check raw keys and members in one pass before taking the JSON path."""
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if type(member) in _PLAIN_WIRE_SCALAR_TYPES:
+            continue
+        if (isinstance(member, _EAGER_TEMPLATE_PACK_TYPES)
+                or isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True)):
+            return True
+        if not isinstance(member, (dict, list, tuple, _SnapshotBinding)):
+            continue
+        identity = id(member)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(member, dict):
+            if _has_typed_mapping_key(dict.keys(member)):
+                return True
+            pending.extend(dict.values(member))
+        elif isinstance(member, list):
+            pending.extend(list.__iter__(member))
+        elif isinstance(member, tuple):
+            pending.extend(tuple.__iter__(member))
+        else:
+            pending.append(member._value if member._resolved else member.source)
     return False
 
 
@@ -11234,9 +11367,10 @@ def _is_inline_template_data(value):
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None,
-                   template_native_text=False):
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None,
+                   template_metadata=None, template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
+    modern_template = template_metadata is not None and not _legacy_templating()
     safe = {}
     omit_types = (_NativeOmit, _Omit) if template_metadata is not None and _core_at_least(2, 19) else (_NativeOmit,)
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -11276,13 +11410,21 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
-            if eager_snapshot and not unavailable_vault:
+            unavailable_vault = (not modern_template and template_metadata is not None
+                                 and _contains_wire_types(value, (_UnavailableControllerVault,)))
+            if eager_snapshot and not modern_template and not unavailable_vault:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            if metadata is not None:
+            if modern_template:
+                if eager_snapshot or _needs_eager_template_pack(value):
+                    packed = _pack_eager_template_value(value, preserve_member_errors=key == "hostvars")
+                    safe[key] = packed.pop("value")
+                    if any(packed.values()):
+                        template_metadata[key] = packed
+                else:
+                    safe[key] = json.loads(json.dumps(value, default=str))
+            elif metadata is not None:
                 packed = _pack_delegated_value(value, preserve_scalars=True)
                 safe[key] = packed.pop("value")
                 if any(packed.values()):

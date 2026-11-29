@@ -20,6 +20,77 @@ from ansiroll.runtime import (
 )
 
 
+@pytest.mark.parametrize("omit_as_key", [False, True], ids=["omit-value", "omit-key"])
+def test_eager_template_keeps_siblings_when_lazy_read_discovers_omit(monkeypatch, omit_as_key):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return "selected"
+
+    runtime.templater.env.globals["lookup"] = lookup
+    expression = ("{{ {omit: lookup('fixture')} }}" if omit_as_key else
+                  "{{ {lookup('fixture'): omit} }}")
+    omit = runtime_mod._NATIVE_OMIT
+    scope = {"omit": omit, runtime_mod._TEMPLATE_FILE_TEXT: True}
+    data = runtime_mod._LazyTplDict({"broken": "{{ missing }}", "nested": expression, "keep": "ready"},
+                                     runtime, scope)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, {"omit"}, {},
+                                      template_metadata=metadata)
+    packed = {"value": sent["data"], **metadata["data"]}
+    restored = runtime_mod._restore_agent_rescue_value(packed)
+
+    assert calls == ["fixture"]
+    assert restored["keep"] == "ready"
+    assert runtime_mod._is_undef(restored["broken"])
+    assert restored["nested"] == ({omit: "selected"} if omit_as_key else {"selected": omit})
+
+
+def test_agent_delegated_template_keeps_hosts_beside_restored_undefined():
+    agent = """
+from ansiroll import runtime
+runtime._ANSIROLL_CORE_VERSION = "2.21.1"
+runtime.PLAYS = [{"gather_facts": False, "tasks": [{
+    "type": "task", "name": "Render", "action": "ansible.builtin.template",
+    "special": "template", "delegate_to": "localhost",
+    "args": {"src": "sample.j2", "dest": "sample.txt"},
+}]}]
+runtime.MODULES = {}
+runtime.ANSIBALLZ_CODE = ""
+runtime._INJECTED_HOST = "target"
+runtime._INJECTED_VARS = {"hostvars": {"target": {}, "other": {"label": "fixture"}}}
+runtime._INJECTED_RESCUE_FACTS = {
+    "value": {"ansible_failed_result": {"optional": None}},
+    "undefined": [["ansible_failed_result", "optional"]],
+}
+runtime.agent_main()
+"""
+    reply = json.dumps({"t": "delegate_result", "result": {"changed": False}}).encode()
+    result = subprocess.run([sys.executable, "-c", agent],
+                            input=len(reply).to_bytes(4, "big") + reply,
+                            capture_output=True, timeout=15, check=True)
+    frames = {}
+    stream = io.BytesIO(result.stdout)
+    while True:
+        header = stream.read(4)
+        if not header:
+            break
+        frame = json.loads(stream.read(int.from_bytes(header, "big")))
+        frames[frame["t"]] = frame
+
+    assert not frames["done"]["failed"], result.stderr
+    frame = frames["delegate"]
+    assert frame["vars"]["hostvars"]["other"] == {"label": "fixture"}
+    assert frame["template_metadata"]["hostvars"]["undefined"] == [
+        ["target", "ansible_failed_result", "optional"],
+    ]
+
+
 def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
     from ansiroll import runtime
 
@@ -2210,6 +2281,303 @@ def test_delegated_template_alias_uses_agent_filters():
     assert sent["alias"] == "TASK"
     assert sent["nested"] == {"value": "TASK", "literal": {"__ansiroll_unsafe__": "{{ untouched }}"}}
     assert sent["sequence"] == ["TASK"]
+
+
+@pytest.mark.parametrize("omit_member", [False, True], ids=["plain", "omit-value"])
+def test_delegated_template_marker_scan_does_not_resolve_lazy_values(omit_member, monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return "call-%d" % len(calls)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    raw = {"stamp": "{{ lookup('counting') }}"}
+    expected = {"stamp": "call-1"}
+    if omit_member:
+        raw["optional"] = runtime_mod._NATIVE_OMIT
+        expected["optional"] = None
+    data = runtime_mod._LazyTplDict(raw, runtime, {})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, template_metadata=metadata)
+    assert sent == {"data": expected}
+    assert calls == ["counting"]
+    assert metadata == ({"data": {"undefined": [], "scalars": [(("optional",), {"omit": True})]}}
+                        if omit_member else {})
+
+
+def test_delegated_template_encodes_mapping_key_created_by_lazy_value_once(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return "call-%d" % len(calls)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    data = runtime_mod._LazyTplDict(
+        {"stamp": "{{ {omit: lookup('counting')} }}"}, runtime, {"omit": runtime_mod._NATIVE_OMIT})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, template_metadata=metadata)
+    assert sent == {"data": {"stamp": {"0": "call-1"}}}
+    assert calls == ["counting"]
+    value = runtime_mod._restore_delegated_mapping_keys(sent["data"], metadata["data"]["mapping_keys"])
+    assert value == {"stamp": {runtime_mod._NATIVE_OMIT: "call-1"}}
+
+
+def test_template_delegate_plain_hostvars_use_json(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    monkeypatch.setattr(runtime_mod, "_pack_eager_template_value",
+                        lambda *args, **kwargs: pytest.fail("plain inventory must use JSON"))
+    hostvars = {"local": {"label": "ready"}, "other": {"plain": "fixture"}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars}, template_metadata=metadata)
+    assert sent["hostvars"] == hostvars
+    assert metadata == {}
+
+
+@pytest.mark.parametrize("check", ["scan", "identity"])
+def test_template_delegate_uses_one_container_scan_for_plain_inventory(monkeypatch, check):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    if check == "scan":
+        monkeypatch.setattr(runtime_mod, "_contains_typed_mapping_keys",
+                            lambda value: pytest.fail("plain inventory must not use a second scan"))
+    else:
+        def container_id(value):
+            assert isinstance(value, (dict, list, tuple)), "only containers need identity tracking"
+            return id(value)
+
+        monkeypatch.setattr(runtime_mod, "id", container_id, raising=False)
+    shared = {"label": "fixture", "rank": 5, "nested": [None, True, 2.5]}
+    hostvars = {"first": shared, "second": shared, "third": {**shared, "rank": 3}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars}, template_metadata=metadata)
+    assert sent == {"hostvars": hostvars}
+    assert metadata == {}
+
+
+@pytest.mark.parametrize("nested_key", [False, True], ids=["omit-key", "tuple-key"])
+def test_template_delegate_old_omit_key_retains_member_errors_on_modern_core(monkeypatch, nested_key):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    omit, old_omit = runtime_mod._NATIVE_OMIT, runtime_mod._OMIT
+    key = (old_omit, "fixture") if nested_key else old_omit
+    data = {key: "typed", "plain": str(old_omit), "broken": runtime_mod._AnsirollUndefined(name="missing")}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_agent_rescue_value({"value": sent["data"], **metadata["data"]})
+    assert restored[(omit, "fixture") if nested_key else omit] == "typed"
+    assert type(restored["plain"]) is str
+    assert restored["plain"] == old_omit
+    assert runtime_mod._is_undef(restored["broken"])
+
+
+def test_template_delegate_reads_lazy_tuple_members_once(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return runtime_mod._OMIT
+
+    runtime.templater.env.globals["lookup"] = lookup
+    data = runtime_mod._LazyTplTuple(("{{ lookup('fixture') }}", "plain"), runtime, {})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["data"], **metadata["data"]})
+    assert calls == ["fixture"]
+    assert restored[0] is runtime_mod._NATIVE_OMIT
+    assert restored[1] == "plain"
+
+
+def test_template_delegate_promotes_eager_old_omit_value_on_modern_core(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    data = {"typed": runtime_mod._OMIT, "plain": str(runtime_mod._OMIT)}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, template_metadata=metadata)
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["data"], **metadata["data"]})
+    assert restored["typed"] is runtime_mod._NATIVE_OMIT
+    assert type(restored["plain"]) is str
+
+
+def test_template_delegate_keeps_hostvars_omit_and_unavailable_vault_metadata(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    omit = runtime_mod._NATIVE_OMIT
+    unavailable = runtime_mod._UnavailableControllerVault()
+    hostvars = {"local": {"omit": omit}, "other": {"keep": "<<Omit>>", "unavailable": unavailable}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars(
+        {"hostvars": hostvars, "unavailable": unavailable}, template_metadata=metadata)
+
+    assert sent["hostvars"] == {"local": {"omit": None}, "other": {"keep": "<<Omit>>", "unavailable": None}}
+    assert sent["unavailable"] is None
+    assert metadata["hostvars"] == {
+        "undefined": [],
+        "errors": [(("other", "unavailable"), runtime_mod._CONTROLLER_VAULT_ERROR)],
+        "scalars": [(("local", "omit"), {"omit": True})],
+    }
+    assert metadata["unavailable"]["errors"] == [((), runtime_mod._CONTROLLER_VAULT_ERROR)]
+    assert hostvars["local"]["omit"] is omit
+    assert hostvars["other"]["unavailable"] is unavailable
+
+
+def test_eager_template_preserves_siblings_when_lazy_vault_read_fails(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    data = runtime_mod._LazyTplDict(
+        {"missing": "{{ missing }}", "keep": "fixture", "unavailable": runtime_mod._UnavailableControllerVault()},
+        runtime, {},
+    )
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, {"omit"}, {},
+                                      template_metadata=metadata)
+    assert sent == {"data": {"missing": None, "keep": "fixture", "unavailable": None}}
+    assert metadata["data"] == {
+        "undefined": [("missing",)],
+        "errors": [(("unavailable",), runtime_mod._CONTROLLER_VAULT_ERROR)],
+    }
+
+
+def test_template_delegate_keeps_legacy_native_text_and_unavailable_vault(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    value = {"text": runtime_mod._legacy_native_text("001", unsafe=True),
+             "unavailable": runtime_mod._UnavailableControllerVault()}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": value}, template_metadata=metadata, template_native_text=True)
+
+    assert sent == {"data": {"text": "001", "unavailable": None}}
+    assert metadata["data"] == {
+        "undefined": [],
+        "errors": [(("unavailable",), runtime_mod._CONTROLLER_VAULT_ERROR)],
+        "scalars": [(("text",), {"native_text": ["001", True]})],
+    }
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["data"], **metadata["data"]})
+    assert isinstance(restored["text"], runtime_mod._LegacyNativeUnsafeText)
+    assert restored["text"] == "001"
+
+
+def test_template_delegate_eager_omit_transport_preserves_deep_variables(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    nested = runtime_mod._NATIVE_OMIT
+    for _ in range(520):
+        nested = [nested]
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"payload": {"nested": nested, "keep": "ready"}},
+                                      template_metadata=metadata)
+    assert sent["payload"]["keep"] == "ready"
+    restored = runtime_mod._restore_rescue_scalars({"value": sent["payload"], **metadata["payload"]})
+    nested = restored["nested"]
+    for _ in range(520):
+        nested, = nested
+    assert nested is runtime_mod._NATIVE_OMIT
+
+
+def test_template_delegate_keeps_dynamic_mapping_members_deferred(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    runtime.templater.env.globals["lookup"] = lambda name: pytest.fail("later lookup ran")
+    raw = {"broken": "{{ missing }}", "later": {"lookup_result": "{{ lookup('counting') }}"}}
+    data = runtime_mod._LazyTplDict(raw, runtime, {}, dynamic=True)
+    metadata = {}
+    deferred = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, {"omit"}, deferred,
+                                      template_metadata=metadata)
+    assert sent == {"data": raw}
+    assert metadata == {}
+    assert deferred == {"data": "play"}
+
+
+def test_template_delegate_retains_typed_inventory_and_member_errors(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    omit = runtime_mod._NATIVE_OMIT
+    hostvars = {"local": {
+        "omit": omit,
+        omit: "typed",
+        8080: "number",
+        "8080": "text",
+        "broken": runtime_mod._AnsirollUndefined(name="missing"),
+    }}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars}, template_metadata=metadata)
+    packed = {"value": sent["hostvars"], **metadata["hostvars"]}
+    local = runtime_mod._restore_agent_rescue_value(packed)["local"]
+    assert local["omit"] is omit
+    assert local[omit] == "typed"
+    assert local[8080] == "number"
+    assert local["8080"] == "text"
+    assert runtime_mod._is_undef(local["broken"])
+
+
+def test_eager_template_packer_rejects_cycles_through_lazy_wrappers():
+    from ansiroll import runtime as runtime_mod
+
+    raw = {}
+    raw["cycle"] = raw
+    value = runtime_mod._LazyTplDict(raw, Runtime({}, "", {}), {})
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        runtime_mod._pack_eager_template_value(value)
+
+
+def test_eager_delegated_template_captures_ordinary_member_errors(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+
+    class Mapping(dict):
+        def __getitem__(self, key):
+            if key == "broken":
+                raise ZeroDivisionError("fixture failure")
+            return super().__getitem__(key)
+
+    value = Mapping(keep="ready", broken=None, optional=runtime_mod._NATIVE_OMIT)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": value}, template_metadata=metadata)
+    assert sent["data"]["keep"] == "ready"
+    assert sent["data"]["broken"] is None
+    assert metadata["data"]["errors"] == [(("broken",), "ZeroDivisionError: fixture failure")]
+
+
+def test_eager_delegated_template_marks_literal_text_in_hostvars(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    literal = runtime_mod._UntrustedConditionValue("{{ fixture }}")
+    hostvars = {"local": {"omit": runtime_mod._NATIVE_OMIT, "literal": literal}}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars, "literal": literal},
+                                      template_metadata=metadata)
+    encoded = {"__ansiroll_unsafe__": "{{ fixture }}"}
+    assert sent["literal"] == encoded
+    assert sent["hostvars"]["local"]["literal"] == encoded
 
 
 def test_explicit_native_omit_blocks_gather_default_before_setup_default(monkeypatch):
