@@ -572,7 +572,7 @@ def test_role_parent_payload_requires_literal_prefix(tmp_path, monkeypatch):
     assert task["_baked"] == {"sites/app.j2": "reachable"}
 
 
-def test_role_skipped_root_reuses_discovery_without_emitting_unrelated_routes(tmp_path, monkeypatch):
+def test_role_skipped_root_reuses_discovery_for_different_endpoints(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from ansiroll import loader
@@ -598,8 +598,17 @@ def test_role_skipped_root_reuses_discovery_without_emitting_unrelated_routes(tm
         assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "templates",
                                         "{{ name }}." + extension, source_walk_cache=cache)
         _, directories, aliases, blocked, files, _, _ = task["_baked_tree_traversal"][0]
-        assert directories and all(path.startswith("\0hidden:") for path in directories)
-        assert (aliases, blocked, files) == ({}, {}, {})
+        assert any(path.startswith("\0hidden:") for path in directories)
+        assert ".cache" not in directories
+        if extension == "j2":
+            assert "unrelated/nested" in directories
+            assert aliases == {"unrelated/other/alias": "unrelated/nested/deep"}
+        else:
+            assert all(path.startswith("\0hidden:") for path in directories)
+            assert aliases == {}
+        assert (blocked, files) == ({}, {})
+        assert "hidden" not in task["_baked"].values()
+        assert "unrelated" not in task["_baked"].values()
     assert walks.count(str(bare)) == 1
 
 
@@ -1299,6 +1308,34 @@ def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypat
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
     assert Runtime._baked_source_key(task, parent + "branch/../app.zip") == "\0live"
     assert task["_baked_role_live_archive"]
+
+
+@pytest.mark.parametrize("early_branch", [False, True])
+def test_compile_dynamic_archive_reaches_omitted_endpoint_after_visible_cancellation(
+        tmp_path, monkeypatch, early_branch):
+    from types import SimpleNamespace
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    early, late = tmp_path / "early", tmp_path / "late"
+    _write(early, {".scratch/app.zip": "early fixture"})
+    _write(late, {".scratch/app.zip": "later fixture"})
+    (late / "branch").mkdir()
+    if early_branch:
+        (early / "branch").mkdir()
+    roots = [(str(early), False), (str(late), True)]
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
+    task = {"action": "unarchive"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
+
+    key = Runtime._baked_source_key(task, "branch/../.scratch/app.zip")
+    if early_branch:
+        assert key == "\0live"
+    else:
+        assert task["_baked"][key] == "later fixture"
+    assert task["_baked_role_live_archive"]
+    assert "early fixture" not in task["_baked"].values()
 
 
 @pytest.mark.parametrize("suffix_dir", [None, "unrelated/fixed", "reachable"])
