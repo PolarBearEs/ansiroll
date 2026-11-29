@@ -35,6 +35,8 @@ from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
 from numbers import Number
+from threading import Lock
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -10722,6 +10724,42 @@ class _LegacyDatetimeKey:
         return "_LegacyDatetimeKey(%r)" % self._timestamp
 
 
+_WIRE_ZONE_IDS = WeakKeyDictionary()
+_WIRE_ZONE_INSTANCES = WeakValueDictionary()
+_WIRE_ZONE_LOCK = Lock()
+
+
+def _wire_datetime_zone(tzinfo):
+    if not isinstance(getattr(tzinfo, "key", None), str):
+        return {}
+    try:
+        from pickle import PicklingError
+        from zoneinfo import ZoneInfo
+    except ImportError:
+        return {}
+    if not isinstance(tzinfo, ZoneInfo):
+        return {}
+    try:
+        _, (name, cached) = ZoneInfo.__reduce__(tzinfo)
+    except PicklingError:
+        # A zone constructed from a TZif stream cannot be restored by name.
+        return {}
+    if cached:
+        return {"zone": name}
+
+    # Two no-cache zone instances may distinguish repeated wall times in
+    # a mapping. Keep the identity stable across separate wire snapshots.
+    with _WIRE_ZONE_LOCK:
+        token = _WIRE_ZONE_IDS.get(tzinfo)
+        if token is None:
+            from uuid import uuid4
+
+            token = uuid4().hex
+            _WIRE_ZONE_IDS[tzinfo] = token
+            _WIRE_ZONE_INSTANCES[name, token] = tzinfo
+    return {"zone": name, "zone_instance": token}
+
+
 def _encode_delegated_key(key):
     from datetime import date, datetime
 
@@ -10730,23 +10768,7 @@ def _encode_delegated_key(key):
         if isinstance(key, datetime):
             if getattr(key, "fold", 0):
                 marker["fold"] = 1
-            zone = getattr(key.tzinfo, "key", None)
-            if isinstance(zone, str):
-                try:
-                    from pickle import PicklingError
-                    from zoneinfo import ZoneInfo
-                except ImportError:
-                    pass
-                else:
-                    if isinstance(key.tzinfo, ZoneInfo):
-                        try:
-                            # ZoneInfo constructed from a TZif stream cannot
-                            # be reconstructed from its name alone.
-                            ZoneInfo.__reduce__(key.tzinfo)
-                        except PicklingError:
-                            pass
-                        else:
-                            marker["zone"] = zone
+            marker.update(_wire_datetime_zone(key.tzinfo))
         return marker
     if isinstance(key, date):
         return {"date": key.isoformat()}
@@ -10942,13 +10964,21 @@ def _decode_wire_datetime(marker, *, mapping_key):
     if marker.get("fold") == 1 and hasattr(value, "fold"):
         value = value.replace(fold=1)
     zone = marker.get("zone")
-    # Reusing a named zone would make the two folds of a repeated wall time
-    # compare equal as keys. Retain their distinct offset-based identities.
-    if not mapping_key and isinstance(zone, str) and value.tzinfo is not None:
+    if isinstance(zone, str) and value.tzinfo is not None:
         try:
             from zoneinfo import ZoneInfo
 
-            zoned = value.replace(tzinfo=ZoneInfo(zone))
+            token = marker.get("zone_instance")
+            if isinstance(token, str):
+                with _WIRE_ZONE_LOCK:
+                    tzinfo = _WIRE_ZONE_INSTANCES.get((zone, token))
+                    if tzinfo is None:
+                        tzinfo = ZoneInfo.no_cache(zone)
+                        _WIRE_ZONE_IDS[tzinfo] = token
+                        _WIRE_ZONE_INSTANCES[zone, token] = tzinfo
+            else:
+                tzinfo = ZoneInfo(zone)
+            zoned = value.replace(tzinfo=tzinfo)
             # Keep the wire offset if local timezone data cannot reproduce it.
             if zoned.utcoffset() == value.utcoffset():
                 return zoned

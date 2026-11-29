@@ -9984,7 +9984,7 @@ def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_
 def test_strategy_preserves_cached_datetime_fold_and_zone_in_host_views(tmp_path):
     from ansiroll.loader import _core_version
 
-    if _core_version() < (2, 20):
+    if _core_version() < (2, 19):
         pytest.skip("requires a stock cache supporting native datetimes")
     zoneinfo = pytest.importorskip("zoneinfo")
     try:

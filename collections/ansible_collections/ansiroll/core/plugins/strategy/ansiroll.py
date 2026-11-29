@@ -2105,7 +2105,7 @@ class StrategyModule(StrategyBase):
                     from ansiroll.runtime import _fact_datetime_ids
 
                     cache = getattr(self._variable_manager, "_fact_cache", None)
-                    if (getattr(cache, "_persistent", False) and _core_version() >= (2, 20)
+                    if (getattr(cache, "_persistent", False) and _core_version() >= (2, 19)
                             and not isinstance(cache, _FactCacheDatetimeView) and _fact_datetime_ids(facts)):
                         self._variable_manager._fact_cache = _FactCacheDatetimeView(cache)
                 # Match StrategyBase: cacheable set_fact results populate the

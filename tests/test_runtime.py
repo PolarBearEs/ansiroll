@@ -470,23 +470,43 @@ def test_datetime_scalar_marker_preserves_fold_and_named_zone():
     assert runtime._decode_delegated_key({**old_marker, "zone": "Fixture/Unavailable"}).utcoffset() == stamp.utcoffset()
 
 
-def test_named_zone_wire_mapping_keys_keep_repeated_hours_distinct():
+@pytest.mark.parametrize(("zone_source", "folds"), [
+    ("cached", (1,)),
+    ("mixed", (0, 1)),
+    ("distinct", (0, 1)),
+    ("distinct", (1, 1)),
+    ("shared", (0, 1)),
+], ids=["cached", "mixed", "distinct-folds", "same-fold", "shared"])
+def test_wire_datetime_keys_keep_zone_identity_across_snapshots(monkeypatch, zone_source, folds):
     from ansiroll import runtime
 
     zoneinfo = pytest.importorskip("zoneinfo")
+    name = "America/New_York"
     try:
-        earlier_zone = zoneinfo.ZoneInfo.no_cache("America/New_York")
-        later_zone = zoneinfo.ZoneInfo.no_cache("America/New_York")
+        first = (zoneinfo.ZoneInfo.no_cache(name) if zone_source in ("distinct", "shared")
+                 else zoneinfo.ZoneInfo(name))
+        second = zoneinfo.ZoneInfo.no_cache(name) if zone_source in ("distinct", "mixed") else first
     except zoneinfo.ZoneInfoNotFoundError:
         pytest.skip("requires an IANA timezone database")
-    earlier = datetime.datetime(2024, 11, 3, 1, 15, tzinfo=earlier_zone, fold=0)
-    later = earlier.replace(tzinfo=later_zone, fold=1)
-    packed = runtime._pack_delegated_value({earlier: "earlier", later: "later"})
-    restored = runtime._restore_delegated_mapping_keys(packed["value"], packed["mapping_keys"])
-    assert [(stamp.utcoffset(), stamp.fold, label) for stamp, label in restored.items()] == [
-        (datetime.timedelta(hours=-4), 0, "earlier"),
-        (datetime.timedelta(hours=-5), 1, "later"),
-    ]
+    stamps = [datetime.datetime(2024, 11, 3, 1, 15, tzinfo=zone, fold=fold)
+              for zone, fold in zip((first, second), folds)]
+    index = {stamp: number for number, stamp in enumerate(stamps)}
+    packed_index = runtime._pack_delegated_value(index)
+    packed_stamps = runtime._pack_delegated_value(stamps, preserve_scalars=True)
+
+    # Decode in a fresh receiver, without access to the sender's instances.
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_IDS", type(runtime._WIRE_ZONE_IDS)())
+    monkeypatch.setattr(runtime, "_WIRE_ZONE_INSTANCES", type(runtime._WIRE_ZONE_INSTANCES)())
+    restored_stamps = runtime._restore_rescue_scalars(packed_stamps)
+    restored_index = runtime._restore_delegated_mapping_keys(packed_index["value"], packed_index["mapping_keys"])
+
+    assert len(restored_index) == len(index)
+    assert [restored_index[stamp] for stamp in restored_stamps] == [index[stamp] for stamp in stamps]
+    for original, value in zip(stamps, restored_stamps):
+        assert value.fold == original.fold
+        assert value.tzinfo.key == name
+        assert value.utcoffset() == original.utcoffset()
+    assert runtime._pack_delegated_value(restored_stamps, preserve_scalars=True)["scalars"] == packed_stamps["scalars"]
 
 
 def test_wire_datetime_keeps_fixed_rules_from_a_zoneinfo_file():
