@@ -2454,6 +2454,19 @@ def test_modern_template_file_mapping_views(tmp_path):
             "{% set d = {'mode': 'ready'} %}{% set _ = d.update(wrapped=d) %}{{ d.items() }}",
             b"[['mode', 'ready'], ['wrapped', {'mode': 'ready'}]]",
         ),
+        "ordered_self_update": (
+            "{% set d = {} %}{% set _ = d.update({'first': 1, 'loop': d}, last=d) %}{{ d.items() }}",
+            b"[['first', 1], ['loop', {'first': 1}], ['last', {}]]",
+        ),
+        "pair_self_update": (
+            "{% set d = {} %}{% set _ = d.update([('first', 1), ('loop', d)]) %}{{ d.items() }}",
+            b"[['first', 1], ['loop', {'first': 1}]]",
+        ),
+        "self_setdefault": (
+            "{% set d = {'first': 1} %}{% set old = d.setdefault('first', d) %}"
+            "{% set new = d.setdefault('loop', d) %}{{ [old, new, d.items()] }}",
+            b"[1, {'first': 1}, [['first', 1], ['loop', {'first': 1}]]]",
+        ),
         "unused_member": ("{% set view = {'mode': missing_member}.items() %}{{ view | length }}", b"1"),
         "unused_hard_error": ("{% set unused = vars.items() %}static", b"static"),
         "unused_buffer": (
@@ -2471,6 +2484,10 @@ def test_modern_template_file_mapping_views(tmp_path):
         "undefined_call": "{{ dict(mode=missing_member).keys() }}",
         "used_filter_branch": "{{ false | ternary('ready', missing_member) }}",
         "undefined_copy": "{{ {'mode': missing_member}.values().copy() | string }}",
+        "undefined_external_repr": "{{ '%r' % {'mode': undef(123)}.values().copy() }}",
+        "undefined_item_repr": "{{ '%r' % {'mode': undef()}.items().copy() }}",
+        "undefined_alias_repr": "{{ '%r' % {'mode': missing_alias}.values().copy() }}",
+        "undefined_nested_repr": "{{ '%r' % {'mode': [undef()]}.values().copy() }}",
         "undefined_dict_items": "{{ dict(mode=missing_member).items() }}",
         "hard_error": "{{ dict(mode=undef(123)).keys() | default('ready') }}",
         "invalid_undef_hint": "{{ undef(missing_member) | default('ready') }}",
@@ -2495,6 +2512,7 @@ def test_modern_template_file_mapping_views(tmp_path):
             "demo": "ready",
             "broken": "prefix {{ dict(vars.demo) }}",
             "good_alias": "{{ dict(mode='ready').items() }}",
+            "missing_alias": "{{ absent_alias_value }}",
             "bad_alias": "{{ {'mode': missing_member}.items() }}",
         },
         "tasks": [

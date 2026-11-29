@@ -4298,41 +4298,77 @@ class _KeywordContext(_AnsirollContext):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
 
 
-def _snapshot_file_update_args(mapping, args, kwargs):
-    """Snapshot a dict used as an immediate value in its own update."""
-    positional = args[0] if len(args) == 1 and type(args[0]) is dict else None
-    if not any(value is mapping for values in (positional or {}, kwargs) for value in values.values()):
-        return args, kwargs
-    snapshot = mapping.copy()
-    if positional is not None:
-        args = ({key: snapshot if value is mapping else value for key, value in positional.items()},)
-    kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}
-    return args, kwargs
+def _file_undefined(value):
+    if _is_undef(value) and not isinstance(value, _DeferredFileError):
+        # Markers from play variables and globals must also fail when seen
+        # through the Python repr of a file-template container.
+        return _DeferredFileError(hint=value._undefined_message, exc=value._undefined_exception)
+    return value
+
+
+def _file_view_member(value):
+    # items() yields pairs whose members may have arrived from outside Jinja.
+    if type(value) is tuple:
+        return tuple(_file_view_member(member) for member in value)
+    return _file_undefined(value)
+
+
+def _file_update_pairs(mapping, source):
+    # Dict update consumes positional entries one at a time. A self-reference
+    # sees the entries already applied, unlike keyword arguments.
+    if hasattr(source, "keys"):
+        for key in list(source.keys()):
+            value = source[key]
+            yield key, mapping.copy() if value is mapping else value
+        return
+    for pair in source:
+        try:
+            members = tuple(pair)
+        except TypeError:
+            # Let dict.update report malformed entries itself.
+            yield pair
+            continue
+        if len(members) == 2 and members[1] is mapping:
+            yield members[0], mapping.copy()
+        else:
+            yield members
 
 
 class _FileContext(_AnsirollContext):
+    def resolve_or_missing(self, key):
+        return _file_undefined(super().resolve_or_missing(key))
+
     def call(__self, __obj, *args, **kwargs):
         if _is_undef(__obj):
-            return _DeferredFileError(hint=__obj._undefined_message, exc=__obj._undefined_exception)
+            return _file_undefined(__obj)
         templater = __self.environment._ansiroll_templater
         if not isinstance(__obj, jinja2.runtime.Macro) and __obj not in (
                 templater._g_lookup, templater._g_query, _jinja_undef):
             for arg in (*args, *kwargs.values()):
                 if _is_undef(arg):
-                    return _DeferredFileError(hint=arg._undefined_message, exc=arg._undefined_exception)
+                    return _file_undefined(arg)
         try:
-            if isinstance(__obj, BuiltinMethodType) and type(__obj.__self__) is dict and __obj.__name__ == "update":
-                args, kwargs = _snapshot_file_update_args(__obj.__self__, args, kwargs)
+            if isinstance(__obj, BuiltinMethodType) and type(__obj.__self__) is dict:
+                mapping = __obj.__self__
+                if __obj.__name__ == "update" and len(args) <= 1:
+                    if args and args[0] is not mapping:
+                        args = (_file_update_pairs(mapping, args[0]),)
+                    if any(value is mapping for value in kwargs.values()):
+                        snapshot = mapping.copy()
+                        kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}
+                elif (__obj.__name__ == "setdefault" and len(args) == 2 and not kwargs
+                      and args[1] is mapping):
+                    args = (args[0], mapping.copy())
             result = super().call(__obj, *args, **kwargs)
         except jinja2.UndefinedError as error:
             return _deferred_file_error(error)
         if isinstance(result, MappingView):
             try:
                 # A captured view may never be read by the template.
-                return list(result)
+                return [_file_view_member(member) for member in result]
             except Exception as error:
                 return _deferred_file_error(error)
-        return result
+        return _file_undefined(result)
 
 
 class _PluginDict(dict):
