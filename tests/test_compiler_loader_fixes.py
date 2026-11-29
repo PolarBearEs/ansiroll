@@ -1448,6 +1448,110 @@ def test_compile_dynamic_archive_ignores_lookup_placeholders_outside_a_fixed_hea
     assert not task["_baked_role_live_archive"]
 
 
+@pytest.mark.parametrize("case", [
+    "missing", "present", "blocked", "nested", "fixed-head", "fixed-tail", "literal-parent", "chained",
+])
+def test_compile_dynamic_archive_accounts_for_normalized_live_payload(tmp_path, monkeypatch, case):
+    from ansible.parsing.dataloader import DataLoader
+
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    root = tmp_path / "files"
+    nested = "archives/" if case in ("nested", "fixed-tail") else ""
+    alias = "prod-link" if case == "fixed-head" else "link"
+    raw_file = root / ("other/" + nested + "app.zip")
+    normalized_file = root / (nested + "app.zip")
+    _write(root, {"other/" + nested + "app.zip": "raw fixture"})
+    (root / "other/pivot").mkdir()
+    if case == "chained":
+        (root / "first/pivot").mkdir(parents=True)
+        (root / alias).symlink_to("first/pivot", target_is_directory=True)
+        (root / "first/second").symlink_to("../other/pivot", target_is_directory=True)
+        raw_head = alias + "/../second/../"
+    else:
+        (root / alias).symlink_to("other/pivot", target_is_directory=True)
+        raw_head = alias + "/../"
+    if case == "present":
+        normalized_file.write_text("normalized fixture")
+    elif case == "blocked":
+        normalized_file.mkdir()
+
+    source = raw_head + nested + "app.zip"
+    expression = {
+        "fixed-head": "prod-{{ name }}.zip",
+        "fixed-tail": "{{ name }}/archives/app.zip",
+        "literal-parent": "link/../{{ name }}.zip",
+    }.get(case, "{{ name }}.zip")
+    native = DataLoader()
+    native.set_basedir(str(tmp_path))
+    lookup = native.path_dwim_relative_stack([str(root)], "files", source)
+    assert os.path.realpath(lookup) == str(raw_file)
+    assert native.path_dwim(lookup) == str(normalized_file)
+
+    monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: [(str(root), True)])
+    task = {"action": "unarchive", "runtime_id": "archive-fixture"}
+    assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", expression)
+    assert task["_baked"]["other/" + nested + "app.zip"] == "raw fixture"
+    if case == "present":
+        assert task["_baked"][Runtime._baked_source_key(task, source)] == "normalized fixture"
+    elif case == "blocked":
+        assert Runtime._baked_source_key(task, source) is None
+    else:
+        assert Runtime._baked_source_key(task, source) == "\0live"
+        normalized_file.parent.mkdir(parents=True, exist_ok=True)
+        normalized_file.write_bytes(b"runtime fixture")
+
+        def controller_source(path, task_id):
+            assert (path, task_id) == (source, "archive-fixture")
+            return {"data": normalized_file.read_bytes()}
+
+        runtime = Runtime({}, "", {})
+        runtime.controller_source_fn = controller_source
+        assert runtime._baked_module_source(task, {"src": source}) == b"runtime fixture"
+    assert task["_baked_role_live_archive"] is (case not in ("blocked", "present"))
+
+
+@pytest.mark.parametrize("layout", ["dense-roots", "dense-children", "dense-endpoints", "dense-physical"])
+def test_omitted_role_route_metadata_stays_bounded(tmp_path, monkeypatch, layout):
+    from ansiroll import loader
+    from ansiroll.runtime import Runtime
+
+    limit = 4096
+    root = str(tmp_path)
+    if layout == "dense-roots":
+        omitted = {".hidden-%d" % i: False for i in range(limit + 1)}
+        supplied = {}
+        raw = ".hidden-4096/../app.zip"
+    elif layout == "dense-children":
+        omitted = {".scratch": False}
+        supplied = {".scratch": (["child-%d" % i for i in range(limit + 1)], set(), [], {})}
+        raw = ".scratch/child-4096/../../app.zip"
+    else:
+        target = tmp_path / "target/nested"
+        target.mkdir(parents=True)
+        (tmp_path / ".scratch").symlink_to(target, target_is_directory=True)
+        omitted = {".scratch": True}
+        supplied = {"target/nested": ([], set(), [], {})}
+        if layout == "dense-endpoints":
+            supplied["target/nested"] = ([], set(), ["app-%d.zip" % i for i in range(limit + 1)], {})
+            monkeypatch.setattr(loader, "_role_source_mode", lambda path: stat.S_IFREG)
+            raw = ".scratch/app-4096.zip"
+        else:
+            supplied["target"] = (["child-%d" % i for i in range(limit // 2 + 1)], set(), [], {})
+            raw = ".scratch/../child-2048/../app.zip"
+
+    def list_directory(path, cache, **kwargs):
+        return supplied.get(os.path.relpath(path, root))
+
+    monkeypatch.setattr(loader, "_visible_role_directory", list_directory)
+    markers, _, _, aliases = loader._omitted_role_route_markers(
+        root, omitted, {"app.zip"}, (root,), {}, lambda *_: True, lambda _: True)
+    assert len(markers) + len(aliases) <= limit
+    assert Runtime._baked_role_path(raw.split("/"), markers, aliases) == "\0live"
+    assert Runtime._baked_role_path(["branch", "..", "app.zip"], markers | {"branch"}, aliases) == "app.zip"
+
+
 @pytest.mark.parametrize("omitted", [False, True])
 def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypatch, omitted):
     from types import SimpleNamespace

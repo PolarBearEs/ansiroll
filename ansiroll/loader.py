@@ -4359,19 +4359,18 @@ def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache
     """Record directory and endpoint existence without saving omitted names or payloads."""
     from .runtime import Runtime
 
+    remaining = 4096 - len(omitted_dirs)
+    if remaining < 0:
+        return {Runtime._omitted_role_directory("", linked=True)}, set(), set(), {}
     real_base = os.path.realpath(base)
     pending = [(relative, os.path.normpath(os.path.join(real_base, relative)), linked, ())
                for relative, linked in sorted(omitted_dirs.items(), reverse=True)]
     markers, parents = set(), {}
     route_directories, endpoints = set(), set()
     dot_endpoints = {name for name in wanted if name.startswith(".")}
-    remaining = 4096
     while pending:
         relative, path, linked, link_targets = pending.pop()
         marker = Runtime._omitted_role_directory(relative)
-        if not remaining:
-            markers.add(marker + ":link")
-            continue
         target = os.path.realpath(path)
         if linked:
             allowed = target not in link_targets and any(_visible_below(target, root) for root in visible_roots)
@@ -4380,29 +4379,39 @@ def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache
         if not allowed:
             markers.add(marker + ":link")
             continue
-        remaining -= 1
         listing = _visible_role_directory(target, cache, include_hidden_files=bool(linked or link_targets))
         if listing is None:
             markers.add(marker + ":link")
             continue
+        changes_parent = linked and os.path.dirname(target) != os.path.dirname(path)
         if linked:
-            if os.path.dirname(target) != os.path.dirname(path):
-                markers.add(marker + ":parent")
-                parents[marker + ":parent"] = os.path.dirname(target)
             link_targets += (target,)
         directories, links, files, hidden_dirs = listing
-        markers.add(marker)
-        route_directories.add(relative)
+        # Each queued directory already has capacity for one inspected or live marker.
+        if len(directories) + len(hidden_dirs) > remaining:
+            markers.add(marker + ":link")
+            continue
         children = {name: name in links for name in directories}
         children.update(hidden_dirs)
-        pending.extend((os.path.join(relative, name), os.path.join(target, name), children[name], link_targets)
-                       for name in sorted(children, reverse=True))
         available_names = set(files).union(children)
         names = wanted.intersection(available_names) | dot_endpoints
         if link_targets:
             # A live-only endpoint might have no matching baked filename.
             names.update(name for name in available_names
                          if matches_source(os.path.join(relative, name), name, ()))
+        # A changed parent needs both a marker and a physical alias.
+        count = len(children) + len(names) + (2 if changes_parent else 0)
+        if count > remaining:
+            markers.add(marker + ":link")
+            continue
+        remaining -= count
+        markers.add(marker)
+        route_directories.add(relative)
+        if changes_parent:
+            markers.add(marker + ":parent")
+            parents[marker + ":parent"] = os.path.dirname(target)
+        pending.extend((os.path.join(relative, name), os.path.join(target, name), children[name], link_targets)
+                       for name in sorted(children, reverse=True))
         for name in names:
             if _role_source_mode(os.path.join(target, name)) is not None:
                 endpoint = os.path.join(relative, name)
@@ -4451,7 +4460,9 @@ def _omitted_role_parent_routes(base, parents, visible_roots, cache, remaining, 
         if listing is None:
             continue
         directories, links, files, hidden_dirs = listing
-        count = 1 + len(directories) + len(hidden_dirs) + len(files)
+        # A physical directory and its parent alias each cost one entry. Its
+        # children can each emit both a traversal alias and an endpoint marker.
+        count = 2 + 2 * (len(directories) + len(hidden_dirs) + len(files))
         if count > remaining:
             continue
         remaining -= count
@@ -4519,11 +4530,12 @@ def _role_source_children(directories, aliases):
     return children
 
 
-def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal_tail):
-    """Yield normalized and raw paths that can come from the same lookup."""
-    if not raw_paths:
-        return
+def _role_parent_dir(path):
+    return (os.path.dirname(path) or ".") if path not in (None, ".") else None
 
+
+def _role_parent_routes(directories, aliases):
+    """Find physical destinations of directory walks canceled by parent steps."""
     from collections import deque
 
     children, parents = _role_source_children(directories, aliases), {}
@@ -4531,13 +4543,10 @@ def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal
         for target in entries.values():
             parents.setdefault(target, set()).add(parent)
 
-    def parent_of(path):
-        return (os.path.dirname(path) or ".") if path != "." else None
-
     # A child/parent pair leaves the normalized path unchanged. Only explore
     # nontrivial pairs and ancestors that can contain them.
-    affected = {parent_of(path) for path, target in aliases.items()
-                if target != "." and parent_of(path) != parent_of(target)}
+    affected = {_role_parent_dir(path) for path, target in aliases.items()
+                if target != "." and _role_parent_dir(path) != _role_parent_dir(target)}
     if all(path.count(os.sep) == target.count(os.sep) and target != "." for path, target in aliases.items()):
         # A depth-preserving walk can only end elsewhere if an alias leaves
         # the subtree of the starting directory.
@@ -4574,10 +4583,10 @@ def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal
             origin, current = work.popleft()
             if current != ".":
                 for outer in waiting.get(origin, ()):
-                    add(outer, parent_of(current))
+                    add(outer, _role_parent_dir(current))
             for child in children.get(current, {}).values():
                 if child not in affected:
-                    parent = parent_of(child)
+                    parent = _role_parent_dir(child)
                     if parent is not None:
                         add(origin, parent)
                     continue
@@ -4589,24 +4598,37 @@ def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal
                 # A child may have been visited before this query needed it.
                 for reached in tuple(arrivals[child]):
                     if reached != ".":
-                        add(origin, parent_of(reached))
+                        add(origin, _role_parent_dir(reached))
+    return children, destinations
 
-    normalized_tail = os.path.normpath(os.sep.join(literal_tail)).split(os.sep) if literal_tail else []
+
+def _role_traversal_tail(literal_tail):
+    normalized = os.path.normpath(os.sep.join(literal_tail)).split(os.sep) if literal_tail else []
     pops = 0
-    while pops < len(normalized_tail) and normalized_tail[pops] == "..":
+    while pops < len(normalized) and normalized[pops] == "..":
         pops += 1
-    ending = normalized_tail[pops:]
-    raw_names = {os.path.basename(path) for path in raw_paths}
+    return pops, normalized[pops:]
 
-    def endpoint(parent, tail):
-        for part in tail[:-1]:
-            if part == "..":
-                parent = parent_of(parent)
-            elif part not in ("", "."):
-                parent = children.get(parent, {}).get(part)
-            if parent is None:
-                return None
-        return os.path.normpath(os.path.join(parent, tail[-1]))
+
+def _role_route_endpoint(children, parent, tail):
+    for part in tail[:-1]:
+        if part == "..":
+            parent = _role_parent_dir(parent)
+        elif part not in ("", "."):
+            parent = children.get(parent, {}).get(part)
+        if parent is None:
+            break
+    return os.path.normpath(os.path.join(parent, tail[-1])) if parent is not None else None
+
+
+def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal_tail):
+    """Yield normalized and raw paths that can come from the same lookup."""
+    if not raw_paths:
+        return
+
+    children, destinations = _role_parent_routes(directories, aliases)
+    pops, ending = _role_traversal_tail(literal_tail)
+    raw_names = {os.path.basename(path) for path in raw_paths}
 
     for path in candidates:
         parts = path.split(os.sep)
@@ -4622,9 +4644,89 @@ def _role_traversal_matches(candidates, raw_paths, directories, aliases, literal
             current = {child for start in current for parent in destinations(start)
                        for child in children.get(parent, {}).values()}
         tail = literal_tail or parts[-1:]
-        endpoints = {endpoint(parent, tail) for start in current for parent in destinations(start)}
+        endpoints = {_role_route_endpoint(children, parent, tail) for start in current for parent in destinations(start)}
         for match in endpoints & raw_paths:
             yield path, match
+
+
+def _role_archive_needs_normalized_source(directories, aliases, blocked, files, raw_paths,
+                                          source_head, basename_head, literal_tail):
+    """Check whether a baked raw winner can require a different, unbaked payload."""
+    from collections import deque
+
+    from .runtime import Runtime
+
+    if not any(_role_parent_dir(path) != _role_parent_dir(target)
+               and target != "." for path, target in aliases.items()):
+        return False
+    raw_paths = set(raw_paths)
+    if not raw_paths:
+        return False
+
+    def resolve(path):
+        directory = Runtime._baked_role_path(path.split(os.sep) + ["."], directories, aliases)
+        return os.path.normpath(directory) if directory and directory != "\0live" else None
+
+    raw_start = resolve(source_head)
+    if raw_start is None:
+        return False
+    lexical_start = resolve(os.path.normpath(source_head))
+    children, destinations = _role_parent_routes(directories, aliases)
+    pops, ending = _role_traversal_tail(literal_tail)
+    names = {}
+    for relative in raw_paths:
+        parent, name = os.path.split(relative)
+        names.setdefault(parent or ".", set()).add(name)
+
+    def missing(path):
+        return path not in blocked and not files.get(path)
+
+    initial = (lexical_start, raw_start, basename_head)
+    pending, seen = deque([initial]), {initial}
+
+    def schedule(normal, raw, head=""):
+        state = normal, raw, head
+        if raw is not None and state not in seen:
+            if len(seen) >= 4096:
+                return False
+            pending.append(state)
+            seen.add(state)
+        return True
+
+    while pending:
+        normal, raw, head = pending.popleft()
+        if head:
+            # A fixed basename prefix must be consumed before a variable
+            # directory can cancel itself with `..`.
+            for name, child in children.get(raw, {}).items():
+                if name.startswith(head):
+                    if (not schedule(children.get(normal, {}).get(name), child)
+                            or not all(schedule(normal, _role_parent_dir(moved)) for moved in destinations(child))):
+                        return True  # The selected root's payload could not be proven baked.
+            if not literal_tail and normal != raw and any(
+                    name.startswith(head) and missing(_role_route_endpoint(children, normal, (name,)))
+                    for name in names.get(raw, ())):
+                return True
+            continue
+        reachable = set(destinations(raw))
+        if literal_tail:
+            # Initial parents in the suffix cancel variable components.
+            tail_parents = reachable
+            for _ in range(pops):
+                tail_parents = {moved for parent in tail_parents for child in children.get(parent, {}).values()
+                                for moved in destinations(child)}
+            if (missing(_role_route_endpoint(children, normal, ending))
+                    and any(_role_route_endpoint(children, parent, literal_tail) in raw_paths
+                            for parent in tail_parents)):
+                return True
+        elif any(missing(_role_route_endpoint(children, normal, (name,)))
+                 for parent in reachable - {normal} for name in names.get(parent, ())):
+            return True
+        for parent in reachable:
+            for name, child in children.get(parent, {}).items():
+                if not schedule(children.get(normal, {}).get(name), child):
+                    return True
+    return False
 
 
 def _role_directory_parents(path):
@@ -5068,26 +5170,29 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     if action == "unarchive":
         # A placeholder can describe a raw lookup without being a possible
         # live payload. Keep it for lookup and account for reachability here.
-        def needs_live_archive(index, directories, aliases, files):
+        def needs_live_archive(index, directories, aliases, blocked, files):
             markers, hidden_directories, endpoints, _ = omitted_routes.get(index, ((), (), (), {}))
             if any(marker.endswith((":link", ":parent")) for marker in markers):
                 # An unchecked route must still let the controller decide.
                 return True
-            raw_paths = set(endpoints)
-            raw_paths.update(
-                rel for rel, key in files.items()
-                if key is None and (not trees[index][-2] or matches_basename_head(rel))
-                and not earlier_covers_role_route(rel, index, require_file=True)
-            )
-            if not literal_tail or not raw_paths:
-                return bool(raw_paths)
+            def reachable(relative):
+                return ((not trees[index][-2] or matches_basename_head(relative))
+                        and not earlier_covers_role_route(relative, index, require_file=True))
+
+            raw_paths = set(endpoints).union(rel for rel, key in files.items() if key is None and reachable(rel))
             layout = directories.difference(markers).union(hidden_directories)
-            return any(_role_traversal_matches(wanted_paths | raw_paths, raw_paths,
-                                               layout, aliases, literal_tail))
+            if raw_paths and (not literal_tail or any(_role_traversal_matches(
+                    wanted_paths | raw_paths, raw_paths, layout, aliases, literal_tail))):
+                return True
+            # A raw winner can have baked bytes and still load a different
+            # normalized pathname from that same search root.
+            return _role_archive_needs_normalized_source(
+                layout, aliases, blocked, files, (rel for rel, key in files.items() if key and reachable(rel)),
+                source_head, basename_head, literal_tail)
 
         node["_baked_role_live_archive"] = "\0live" in direct.values() or any(
-            needs_live_archive(index, directories, aliases, files)
-            for index, (directories, aliases, _, files) in enumerate(source_roots)
+            needs_live_archive(index, directories, aliases, blocked, files)
+            for index, (directories, aliases, blocked, files) in enumerate(source_roots)
         )
     node["_baked_meta"] = meta
     node["_baked_tree"] = subdir

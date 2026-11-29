@@ -7704,7 +7704,8 @@ class Runtime:
                 elif directory not in directories:
                     if omitted_depth is not None or part.startswith("."):
                         marker = Runtime._omitted_role_directory(directory)
-                        if marker + ":link" in directories:
+                        if (marker + ":link" in directories
+                                or Runtime._omitted_role_directory("", linked=True) in directories):
                             return "\0live"
                         if marker in directories:
                             if omitted_depth is None:
