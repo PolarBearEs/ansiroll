@@ -4316,7 +4316,8 @@ class _Templater:
         previous = self._untrusted_task_interpolation
         self._untrusted_task_interpolation = False
         try:
-            result = self.render_string(text, ctx, strict=strict, conditional_output=not scalar_assertion)
+            result = self.render_string(text, ctx, strict=strict, conditional_output=not scalar_assertion,
+                                        scalar_assertion=scalar_assertion)
             # Resolve lazy members while tracking is still active. Computed
             # booleans, including assertion lists, need no expression parsing.
             if isinstance(result, (list, tuple)):
@@ -4338,7 +4339,8 @@ class _Templater:
         return ctx
 
     def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
-                      file_newline=None, file_options=(), file_header=False, conditional_output=False):
+                      file_newline=None, file_options=(), file_header=False, conditional_output=False,
+                      scalar_assertion=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
@@ -4372,7 +4374,7 @@ class _Templater:
             with self._plugin_arg_scope(None):
                 result = self._render_string(
                     text, ctx, strict, file_newline=file_newline, file_options=file_options,
-                    file_header=file_header, conditional_output=conditional_output)
+                    file_header=file_header, conditional_output=conditional_output, scalar_assertion=scalar_assertion)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
@@ -4589,7 +4591,8 @@ class _Templater:
         return False
 
     def _render_string(self, text, ctx, strict=False, *,
-                       file_newline=None, file_options=(), file_header=False, conditional_output=False):
+                       file_newline=None, file_options=(), file_header=False, conditional_output=False,
+                      scalar_assertion=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
@@ -4732,9 +4735,13 @@ class _Templater:
                     prefix = tokens[0][2] if tokens[0][1] == "data" else ""
                     suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
                     if prefix:
-                        result = prefix + str(result) + suffix
+                        keys = result
+                        result = prefix + str(keys) + suffix
                         if config.get("DEFAULT_JINJA2_NATIVE") is True:
                             result = _finalize_legacy_native_text(result, text)
+                        if scalar_assertion and isinstance(result, str) and not self._untrusted_task_interpolation:
+                            # Only the already evaluated key view supplies truth here.
+                            result = bool(keys)
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.

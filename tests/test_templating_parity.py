@@ -4570,7 +4570,8 @@ def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy scalar assertion templating")
 @pytest.mark.parametrize("legacy_native", [False, True])
-def test_prefixed_legacy_key_view_does_not_expand_an_empty_assertion_list(tmp_path, monkeypatch, legacy_native):
+@pytest.mark.parametrize(("mapping", "failed"), [("{}", "1"), ('{"prod": 1}', "0")])
+def test_prefixed_legacy_key_view_preserves_scalar_assertion(tmp_path, monkeypatch, legacy_native, mapping, failed):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
     monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
     path = _write(tmp_path, """
@@ -4578,11 +4579,11 @@ def test_prefixed_legacy_key_view_does_not_expand_an_empty_assertion_list(tmp_pa
   gather_facts: false
   tasks:
     - assert:
-        that: ' {{ {}.keys() }}'
-""")
+        that: ' {{ MAPPING.keys() }}'
+""".replace("MAPPING", mapping))
     _, native = _ansible(path, tmp_path)
     _, standalone = _ansiroll(path, tmp_path)
-    assert native[3] == "1"
+    assert native[3] == failed
     assert standalone == native
 
 
