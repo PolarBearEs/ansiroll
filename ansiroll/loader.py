@@ -173,7 +173,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                 node["controller_config"].update(_controller_config_values(lookups.get("config", ())))
                 scoped = lookups["unrelated_defaults"]
                 scoped_env = scoped["env"]
-                files, file_errors = _capture_setup_files(
+                files, file_errors, file_overrides = _capture_setup_files(
                     play, lookups.get("file", {}), lookups.get("file_bindings", {}))
                 setup_scope = setup_layers["gather_setup_scope"]
                 setup_scope["controller_lookups"] = {
@@ -184,6 +184,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
                     "plugin_config": lookups.get("plugin_config", {}),
                     "file": files,
                     "file_errors": file_errors,
+                    "file_overrides": file_overrides,
                 }
             node.update(setup_layers)
         # The standalone file never maps back to ansible-core Task objects
@@ -485,7 +486,7 @@ def _gather_timeout_file_scope(play, entries, runtime, *, scoped_options=None, s
 
 def _capture_setup_plugin_config(play, requests, variables):
     """Snapshot only the explicitly requested plugin options."""
-    from ansible.errors import AnsibleError
+    from ansible.errors import AnsibleError, AnsibleOptionsError
     from ansible.plugins import loader as plugin_loader
 
     if not requests or _core_version() < (2, 12):
@@ -499,6 +500,8 @@ def _capture_setup_plugin_config(play, requests, variables):
         try:
             values = plugin.run([term], variables=variables, plugin_type=plugin_type, plugin_name=plugin_name,
                                 show_origin=with_origin, on_missing="skip")
+        except AnsibleOptionsError as error:
+            entry = {"options_error": str(error)}
         except AnsibleError as error:
             entry = {"error": str(error)}
         else:
@@ -514,22 +517,28 @@ def _capture_setup_files(play, terms_by_alias, bindings_by_alias):
     from ansible.plugins.lookup import file as builtin_file
 
     if not terms_by_alias and not bindings_by_alias:
-        return {}, {}
+        return {}, {}, []
     loader = play._loader
     plugin = plugin_loader.lookup_loader.get("ansible.builtin.file", loader=loader)
     search_path = play.get_search_path() if hasattr(play, "get_search_path") else [loader.get_basedir()]
     variables = {"ansible_search_path": search_path}
     plugin_dirs = [loader.get_basedir(), *(role._role_path for role in (play.roles or ())
                                           if role._role_path and not role._role_collection)]
-    overrides_file = any(os.path.isfile(os.path.join(root, "lookup_plugins", "file.py")) for root in plugin_dirs)
+    plugin_paths = [os.path.join(root, "lookup_plugins", "file.py") for root in plugin_dirs]
+    local_overrides = {os.path.realpath(path) for path in plugin_paths if os.path.isfile(path)}
     builtin_path = os.path.realpath(builtin_file.__file__)
     captured = {}
     failures = {}
+    overrides = []
     roots = {os.path.realpath(os.fsdecode(root)) for root in (*search_path, loader.get_basedir())}
     for alias in sorted(terms_by_alias.keys() | bindings_by_alias.keys()):
         if alias != "ansible.builtin.file":
             resolved = plugin_loader.lookup_loader.find_plugin_with_context(alias).plugin_resolved_path
-            if overrides_file or not resolved or os.path.realpath(resolved) != builtin_path:
+            resolved = os.path.realpath(resolved) if resolved else None
+            if resolved in local_overrides:
+                overrides.append(alias)
+                continue
+            if local_overrides or resolved != builtin_path:
                 continue
         files = captured[alias] = {}
         names = terms_by_alias.get(alias, set())
@@ -549,7 +558,7 @@ def _capture_setup_files(play, terms_by_alias, bindings_by_alias):
             except (AnsibleError, OSError) as exc:
                 # Replay a failure only for terms the controller tried to read.
                 failures.setdefault(alias, {})[name] = str(exc)
-    return captured, failures
+    return captured, failures, overrides
 
 
 def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
@@ -561,8 +570,9 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
 
     from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup, _looks_setup_template,
                           _legacy_setup_template_parts,
-                          _selector_input_paths, _selector_projection_cycle, _selector_scope, _selector_template_sources,
-                          _setup_builtin_lookup)
+                          _selector_input_paths, _selector_local_values, _selector_projection_cycle, _selector_scope,
+                          _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup,
+                          _setup_config_scope_option)
 
     env = Environment()
     resolve_aliases = computed is not None or unknown_lookup is not None
@@ -614,16 +624,23 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                 if plugin in lookups:
                     if plugin == "config" and _core_version() >= (2, 12):
                         options = {option.key: option.value for option in call.kwargs}
-                        plugin_type = options.get("plugin_type")
-                        plugin_name = options.get("plugin_name")
-                        if any(option is not None and (not isinstance(option, nodes.Const) or option.value)
-                               for option in (plugin_type, plugin_name)):
-                            if ("plugin_config" in lookups and isinstance(plugin_type, nodes.Const)
-                                    and isinstance(plugin_type.value, str) and isinstance(plugin_name, nodes.Const)
-                                    and isinstance(plugin_name.value, str)):
-                                lookups["plugin_config"].update(
-                                    (plugin_type.value, plugin_name.value, arg.value) for arg in call.args[1:]
-                                    if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                        bindings = analysis[0]
+                        local = bindings.get(id(call), {})
+                        scope_values = {**key_scope, **_selector_local_values(local, bindings, key_scope)}
+                        plugin_type, plugin_name = (
+                            _selector_vars_key(options[key], scope_values, (), template_variables=key_scope)
+                            if key in options else None for key in ("plugin_type", "plugin_name"))
+                        try:
+                            plugin_type, plugin_name = (_setup_config_scope_option(value)
+                                                        if _selector_truth(value) is not None else None
+                                                        for value in (plugin_type, plugin_name))
+                        except ValueError:
+                            continue  # The invalid option is rejected at runtime.
+                        if "plugin_config" in lookups and plugin_type and plugin_name:
+                            lookups["plugin_config"].update(
+                                (plugin_type, plugin_name, arg.value) for arg in call.args[1:]
+                                if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                        if plugin_type or plugin_name:
                             continue
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
@@ -928,8 +945,18 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     ordered_vars_files = [] if gather_facts is None and (replay_order or early_setup or include_replay) else None
     order_deferred = {}
     hash_scope = {} if ordered_vars_files is not None and C.DEFAULT_HASH_BEHAVIOUR == "merge" else None
+    controller_vars_files = gather_facts is not None and _has_templated_vars_files(play)
+    tag_vars = all_vars
+    if controller_vars_files:
+        # A hostless compile can select a different file than any given host.
+        # Compile the common task graph without those file contents.
+        scope = play.copy()
+        scope.vars_files = []
+        all_vars = scope.get_variable_manager().get_vars(play=scope)
+    else:
+        scope = play
     play_vars = _resolved_play_vars(
-        play, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
+        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
     deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
@@ -954,8 +981,9 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         for host_vars in getattr(manager, cache_name, {}).values():
             known_writes.update(host_vars)
     includes = _IncludeVariables(play_vars, all_vars, known_writes, controller_execution=gather_facts is not None)
-    includes.incomplete = any(index not in order_deferred or entry.get("unmodeled")
-                              for index, entry in enumerate(deferred))
+    includes.tag_vars = tag_vars
+    includes.incomplete = controller_vars_files or any(
+        index not in order_deferred or entry.get("unmodeled") for index, entry in enumerate(deferred))
     includes.unresolved_vars_file = include_replay and any(
         not selected and not checked for selected, checked, _ in order_deferred.values())
     includes.vars_file_writes = ordered_writes if ordered_writes is not None else {
@@ -1016,13 +1044,15 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         "become_user": getattr(play, "become_user", None),
         "force_handlers": bool(getattr(play, "force_handlers", False)),
         "ignore_errors": getattr(play, "ignore_errors", None),
-        "vars": _tag_untrusted(play_vars),
+        "vars": {} if controller_vars_files else _tag_untrusted(play_vars),
         "playbook_dir": basedir,
         "tasks": tasks,
         "handlers": handlers,
     }
     if deferred:
         result["deferred_vars_files"] = deferred
+    if controller_vars_files:
+        result["controller_vars_files"] = True
     if gather:
         setup_options = {
             name: value
@@ -1747,8 +1777,8 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native_text_type=None):
-    """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
+def _tag_untrusted(value, template_syntax_only=False, preserve_vault=False, *, tag_values=True, native_text_type=None):
+    """Mark untrusted values and preserve authored template keys in mappings."""
     from .runtime import _FactKeyTemplate
 
     try:
@@ -1760,9 +1790,38 @@ def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native
         def untrusted(v):
             return not TrustedAsTemplate.is_tagged_on(v)
 
+    encrypted = unavailable = ()
+    legacy_vault = False
+    if preserve_vault:
+        try:
+            from ansible._internal._templating._jinja_common import VaultExceptionMarker
+            from ansible.parsing.vault import EncryptedString
+        except ImportError:
+            from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode
+
+            encrypted = (AnsibleVaultEncryptedUnicode,)
+            legacy_vault = True
+        else:
+            encrypted = (EncryptedString,)
+            unavailable = (VaultExceptionMarker,)
+
     def walk(v):
         if native_text_type is not None and isinstance(v, native_text_type):
             return v
+        if isinstance(v, unavailable):
+            return {"__ansiroll_vault__": None}
+        if isinstance(v, encrypted):
+            if legacy_vault and v.vault is None:
+                return {"__ansiroll_vault__": None}
+            try:
+                plaintext = str(v)
+            except Exception:
+                # Only an error marker needs to cross to the execution host.
+                return {"__ansiroll_vault__": None}
+            if legacy_vault and tag_values and untrusted(v):
+                if not template_syntax_only or any(token in plaintext for token in ("{{", "{%", "{#")):
+                    return {"__ansiroll_unsafe__": plaintext}
+            return walk(plaintext)
         if tag_values and isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
@@ -1905,7 +1964,7 @@ def _convert_handlers(blocks, actions, basedir, includes):
                 seen.add(node.get("uuid"))
                 node["handler_block"] = block_index
                 if node.get("type") == "include":
-                    node.update(_handler_match(handler))
+                    node.update(_handler_match(handler, controller_execution=includes.controller_execution))
                 handlers.append(node)
     return handlers
 
@@ -1947,7 +2006,7 @@ def _convert_node(node, actions, basedir,
         return block_node
 
     if isinstance(node, Task):
-        if not _matches_tags(node, only_tags, skip_tags, includes.all_vars):
+        if not _matches_tags(node, only_tags, skip_tags, includes.tag_vars):
             return None
         if node.action in ("include_tasks", "ansible.builtin.include_tasks"):
             inc = _convert_include_tasks(node, actions, basedir, only_tags,
@@ -1979,6 +2038,12 @@ _UNRESOLVED_INCLUDE_VALUE = object()
 
 def _is_templated(value):
     return isinstance(value, str) and ("{{" in value or "{%" in value)
+
+
+def _has_templated_vars_files(play):
+    return any(_is_templated(filename)
+               for entry in _as_list(getattr(play, "vars_files", None))
+               for filename in _as_list(entry))
 
 
 def _loop_binding_names(loop_var, index_var, extended):
@@ -2039,7 +2104,8 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True,
+                     defer_unknown_lookups=False):
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
@@ -2086,6 +2152,10 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
             if not call.args or not isinstance(call.args[0], nodes.Const):
                 return True
             if call.args[0].value not in ("vars", "ansible.builtin.vars", "ansible.legacy.vars"):
+                # Plugins can inspect their entire variable context. An
+                # opaque lookup cannot prove a controller include is stable.
+                if defer_unknown_lookups:
+                    return True
                 continue
             if call.dyn_args is not None:
                 return True
@@ -2117,6 +2187,7 @@ class _IncludeVariables:
         self.play_vars = play_vars
         self.compile_selected_vars = play_vars
         self.all_vars = all_vars
+        self.tag_vars = all_vars
         self.runtime_writes = runtime_writes
         self.controller_execution = controller_execution
         self.variant_writes = set()
@@ -2435,7 +2506,10 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
             return _expand_include_variants(
                 task, sources, variants, inputs, actions, basedir, only_tags, skip_tags, includes)
     path = _include_tasks_path(task, fname, includes)
-    return _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_tags, skip_tags, includes)
+    expanded = _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_tags, skip_tags, includes)
+    if expanded is None and includes.controller_execution and _has_templated_vars_files(_play_of(task)):
+        return _expand_include_variants(task, (raw_fname,), {}, None, actions, basedir, only_tags, skip_tags, includes)
+    return expanded
 
 
 def _expand_include_variants(task, sources, variants, inputs, actions, basedir, only_tags, skip_tags, includes):
@@ -2649,7 +2723,9 @@ def _include_import_scope(task, includes):
     from ansible import constants as C
     from ansible.playbook.task_include import TaskInclude
 
-    native_scope = includes.vars_file_scopes is None and includes.compile_selected_vars is not None
+    controller_scope = includes.controller_execution and _has_templated_vars_files(_play_of(task))
+    native_scope = (not controller_scope and includes.vars_file_scopes is None
+                    and includes.compile_selected_vars is not None)
     if native_scope and not includes.build_only_selector_names:
         yield
         return
@@ -2660,16 +2736,14 @@ def _include_import_scope(task, includes):
 
     def scoped_get_vars(*args, **kwargs):
         current = kwargs.get("task")
-        if current is None:
-            return get_vars(*args, **kwargs)
         play = kwargs.get("play")
-        if play is not None and not native_scope:
+        if play is not None and not native_scope and (current is not None or controller_scope):
             candidate_play = play.copy()
             candidate_play.vars = includes.play_vars
             candidate_play.vars_files = []
             kwargs["play"] = candidate_play
         variables = get_vars(*args, **kwargs)
-        if current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
+        if current is not None and current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
             # The native parser templates the operand and its ancestry before
             # opening a file. Validate both before it can run controller lookups.
             sources = [current.args]
@@ -2683,6 +2757,8 @@ def _include_import_scope(task, includes):
             from .runtime import _selector_template_sources
 
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
+            if controller_scope and any(not _is_literal_include_template(source) for source in templates):
+                raise ValueError("templated imports with dynamic vars files require core linear")
             selector_reads = set()
             for source in templates:
                 reads, unknown_lookup = set(), set()
@@ -3130,6 +3206,7 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     # Higher mappings can inherit keys from vars_files when hashes are merged.
     higher_names = set().union(*higher_layers)
     incomplete_scope = includes.incomplete or includes.unresolved_vars_file
+    controller_vars_files = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     replayed_names = higher_names if incomplete_scope else higher_names & includes.vars_file_writes
     vars_file_inputs = dict.fromkeys(replayed_names, frozenset())
     for layer in higher_layers:
@@ -3180,8 +3257,11 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     def is_runtime(name):
         if name in loop_names or variables.get(name) is _UNRESOLVED_INCLUDE_VALUE:
             return True
+        if ((name == "vars" and includes.controller_execution and incomplete_scope)
+                or (name in ("vars", "hostvars") and controller_vars_files)):
+            return True
         if ((incomplete_scope or name in includes.vars_file_writes)
-                and name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)
+                and (controller_vars_files or (name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)))
                 and vars_file_can_change(name)):
             return True
         if not (_can_write_var(includes.runtime_writes, name) or _can_write_var(includes.variant_writes, name)):
@@ -3192,7 +3272,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
             DEFAULT_HASH_BEHAVIOUR == "merge" and isinstance(extra_vars[name], dict)
         )
 
-    if _depends_on_vars(value, variables, is_runtime):
+    if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
+                        defer_unknown_lookups=controller_vars_files):
         return _UNRESOLVED_INCLUDE_VALUE
     if runtime_portable or includes.compile_selected_vars is None or portable:
         from .runtime import _selector_template_sources
@@ -3477,7 +3558,7 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         "special": _special_of(action),
     }
     if _is_handler(task):
-        node.update(_handler_match(task))
+        node.update(_handler_match(task, controller_execution=controller_execution))
     if unarchive:
         node["_builtin_unarchive"] = builtin_unarchive
     if node["async_val"] or action in ("async_status", "ansible.builtin.async_status",
@@ -3599,7 +3680,7 @@ def _role_names(task):
     return names
 
 
-def _handler_match(task):
+def _handler_match(task, *, controller_execution=False):
     """Names and ``listen`` topics a notification can match a handler by.
 
     Mirrors StrategyBase.search_handlers_by_notification: a handler matches
@@ -3618,9 +3699,17 @@ def _handler_match(task):
         if isinstance(_tag_untrusted(task.name, template_syntax_only=True), dict):
             match["handler_name_trusted"] = False
             return match
+        play = _play_of(task)
+        if controller_execution and _has_templated_vars_files(play):
+            if _is_literal_include_template(names[0]):
+                return match
+            # Core resolves handler names in a hostless scope. That scope can
+            # select a vars file whose values must stay on the controller.
+            match["controller_handler_name"] = True
+            return match
         # StrategyBase resolves handler names with play/task vars and no host.
         variables = task.get_variable_manager().get_vars(
-            play=_play_of(task), task=task, include_hostvars=False)
+            play=play, task=task, include_hostvars=False)
         variables.pop("vars", None)  # rebuilt after applying invocation vars
         variables.pop("omit", None)  # use the stable runtime omit token
         match["handler_name_vars"] = _tag_untrusted(variables)
@@ -3880,12 +3969,41 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
         and not _contains_dynamic_value(decrypt) and args.get("content") is None
         and (_source_flag(decrypt) if name == "copy" else bool(decrypt))
     )
+    loop = node.get("loop")
+    item_sources = ([_ITEM_RE.sub(lambda _match: str(item), src) for item in loop]
+                    if _JINJA_RE.search(src) and isinstance(loop, list) and _only_item(src) else None)
+    live_archive = (controller_execution and name == "unarchive" and _contains_dynamic_value(src)
+                    and "\0" not in src and task._loader._vault.secrets
+                    and (unknown_defaults or _contains_dynamic_value(decrypt) or bool(decrypt)))
+    archive_patterns = []
+    if live_archive:
+        loop_var = node.get("loop_var", "item")
+        index_var = node.get("index_var") if loop is not None else None
+        if isinstance(index_var, dict):
+            index_var = index_var.get("__ansiroll_unsafe__", index_var)
+        if index_var == "":
+            index_var = None
+        loop_names = (loop_var,) if index_var is None else (loop_var, index_var)
+        # Unknown binding names could shadow variables in the source.
+        if loop is None or all(isinstance(name, str) and name.isidentifier()
+                               and name not in ("ansible_loop", "ansible_loop_var", "ansible_index_var")
+                               for name in loop_names):
+            literal_loop = (loop_var, loop) if isinstance(loop, list) and not _contains_dynamic_value(loop) else None
+            parsed = _linked_role_source_patterns(
+                src, allow_absolute=True, literal_loop=literal_loop, index_var=index_var)
+            archive_patterns = [pattern for _, pattern in parsed[1]] if parsed else []
+    live_archive = bool(archive_patterns)
+    if live_archive:
+        # A prior task can create an archive after baking has finished.
+        node["_live_archive_source"] = True
+        node["_live_archive_source_patterns"] = archive_patterns
+        if not _JINJA_RE.search(src) or (item_sources is not None and "{%" in src):
+            return  # A Jinja statement must select the complete path at runtime.
+
     candidates = []
     if _JINJA_RE.search(src):
-        loop = node.get("loop")
-        if isinstance(loop, list) and _only_item(src):
-            for it in loop:
-                candidates.append(_ITEM_RE.sub(str(it), src))
+        if item_sources is not None:
+            candidates = item_sources
         elif _bake_absolute_tree(node, src, basedir, with_meta, newline=newline):
             return
         # Baked search trees are keyed relative to a search dir, so they can never match a src that renders to an
@@ -3895,8 +4013,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             # src is dynamic (e.g. "services/{{ item.name }}.service.j2") and the loop is a runtime var; bake every
             # file it could resolve to.
             return
-        elif remote is None:
-            return  # remote_src decided at runtime; src may be a target path
+        elif remote is None or live_archive:
+            return  # The source location will be resolved when the task runs.
         else:
             node["fallback"] = True
             node["fallback_reason"] = "dynamic baked src not resolvable at compile time: %s" % src
@@ -3909,8 +4027,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     for rel in candidates:
         path = _find_needle(task, subdir, rel)
         if path is None:
-            if remote is None:
-                continue  # may be a target path if remote_src renders true
+            if remote is None or live_archive:
+                continue  # The path may be on the target or created later on the controller.
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
             if controller_execution and name == "unarchive" and not _is_templated(src):
@@ -4577,7 +4695,7 @@ def _search_dirs(task, basedir, subdir, tagged=False, explicit_subdir=False):
     return dirs if tagged else [d for d, _ in dirs]
 
 
-def _linked_role_source_patterns(src):
+def _linked_role_source_patterns(src, *, allow_absolute=False, literal_loop=None, index_var=None):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     try:
@@ -4596,10 +4714,24 @@ def _linked_role_source_patterns(src):
         return ""
 
     head = literal(output_nodes[0], 0)
-    if (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
-            and not literal(output_nodes[-1], -1)):
+    complete_statement = (not (len(output_nodes) == 1 and isinstance(output_nodes[0], nodes.Output))
+                          and not literal(output_nodes[-1], -1))
+    if complete_statement and not allow_absolute:
         return None
     referenced = {name.name for name in parsed.find_all(nodes.Name) if name.ctx == "load"}
+    index_names = {index_var, "ansible_index_var"} if index_var is not None else set()
+    if literal_loop is not None and not isinstance(literal_loop[0], str):
+        return None
+    if literal_loop is None and index_names & referenced:
+        return None
+    bound_loop = literal_loop is not None and bool(
+        ({literal_loop[0], "ansible_loop_var", "ansible_loop"} | index_names) & referenced)
+    exact_only = complete_statement or bound_loop or (
+        literal_loop is not None and _JINJA_RE.search(src) and _only_item(src))
+    scalar_types = (str, int, float)
+
+    def has_unknown(value):
+        return isinstance(value, str) and "\0" in value
 
     def expand(sequence, bindings):
         paths = [("", bindings)]
@@ -4619,21 +4751,63 @@ def _linked_role_source_patterns(src):
     def expand_assignment(node, bindings):
         target = node.target
         if not isinstance(target, nodes.Name):
+            if allow_absolute:
+                raise ValueError("unsupported archive source assignment")
             unknown = {name.name: "\0" for name in target.find_all(nodes.Name)}
             return [("", {**bindings, **unknown})]
         if target.name not in referenced:
             return [("", bindings)]
         if isinstance(node, nodes.Assign):
-            values = expand_node(node.node, bindings)
+            if exact_only and isinstance(node.node, nodes.Name):
+                values = [(bindings.get(node.node.name, "\0"), bindings)]
+            elif exact_only and isinstance(node.node, nodes.Const) and isinstance(node.node.value, scalar_types):
+                value = node.node.value
+                if has_unknown(value):
+                    raise ValueError("NUL in linked source literal")
+                values = [(value, bindings)]
+            else:
+                values = expand_node(node.node, bindings)
         else:
             values = [("\0", bindings)]
             if node.filter is None:
                 try:
                     values = expand(node.body, bindings)
                 except ValueError:
+                    if allow_absolute:
+                        raise
                     # Captured output does not otherwise affect the path.
                     pass
+            elif allow_absolute:
+                raise ValueError("unsupported archive source capture filter")
         return [("", {**bindings, target.name: value}) for value, _ in values]
+
+    def test_truth(test, bindings):
+        if isinstance(test, nodes.Const):
+            return bool(test.value)
+        if not exact_only or not bindings:
+            return None
+        if isinstance(test, nodes.Name):
+            if test.name not in bindings:
+                return None
+            value = bindings[test.name]
+            if not has_unknown(value):
+                return bool(value)
+            raise ValueError("unsupported exact source condition")
+        if isinstance(test, nodes.Not):
+            truth = test_truth(test.node, bindings)
+            return None if truth is None else not truth
+        if isinstance(test, nodes.Compare) and len(test.ops) == 1:
+            left, right = test.expr, test.ops[0].expr
+            if isinstance(left, nodes.Const):
+                left, right = right, left
+            op = test.ops[0].op
+            if (isinstance(left, nodes.Name) and left.name in bindings and not has_unknown(bindings[left.name])
+                    and isinstance(right, nodes.Const) and op in ("eq", "ne")):
+                equal = bindings[left.name] == right.value
+                return equal if op == "eq" else not equal
+        if any(node.name in bindings for node in test.find_all(nodes.Name)):
+            raise ValueError("unsupported exact source condition")
+        return None
 
     def expand_node(node, bindings):
         if node is None:
@@ -4641,12 +4815,20 @@ def _linked_role_source_patterns(src):
             # when combined with the rest of a path.
             return [("", bindings)]
         if isinstance(node, nodes.TemplateData):
+            if allow_absolute and has_unknown(node.data):
+                raise ValueError("NUL in linked source literal")
             return [(node.data, bindings)]
         if isinstance(node, nodes.Const) and isinstance(node.value, str):
+            if allow_absolute and "\0" in node.value:
+                raise ValueError("NUL in linked source literal")
             return [(node.value, bindings)]
         if isinstance(node, nodes.Name):
-            return [(bindings.get(node.name, "\0"), bindings)]
+            return [(str(bindings.get(node.name, "\0")), bindings)]
         if isinstance(node, nodes.Add):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
+            if exact_only:
+                return [("\0", bindings)]
             # When an operand is a string, a successful addition preserves its
             # literal text even if the other operand is dynamic.
             return expand((node.left, node.right), bindings)
@@ -4657,32 +4839,58 @@ def _linked_role_source_patterns(src):
         if isinstance(node, nodes.If):
             choices = []
             for branch in (node, *node.elif_):
-                if not isinstance(branch.test, nodes.Const) or branch.test.value:
+                truth = test_truth(branch.test, bindings)
+                if truth is not False:
                     choices.extend(expand(branch.body, bindings))
-                if isinstance(branch.test, nodes.Const) and branch.test.value:
+                if truth is True:
                     return choices
             return choices + expand(node.else_, bindings)
         if isinstance(node, nodes.CondExpr):
-            branches = (node.expr1, node.expr2)
-            if isinstance(node.test, nodes.Const):
-                branches = (node.expr1 if node.test.value else node.expr2,)
+            truth = test_truth(node.test, bindings)
+            branches = (node.expr1, node.expr2) if truth is None else (node.expr1 if truth else node.expr2,)
             return [path for branch in branches for path in expand_node(branch, bindings)]
         if isinstance(node, nodes.Expr):
+            if allow_absolute:
+                raise ValueError("unsupported archive source expression")
             return [("\0", bindings)]
         raise ValueError("unsupported linked source statement")
 
+    bindings = ({},)
+    if bound_loop:
+        name, values = literal_loop
+        bindings = []
+        for index, value in enumerate(values):
+            item = value if isinstance(value, scalar_types) and not has_unknown(value) else "\0"
+            current = {name: item, "ansible_loop_var": name}
+            if index_var is not None:
+                current.update({index_var: index, "ansible_index_var": index_var})
+            bindings.append(current)
     try:
-        candidates = expand(body, {})
+        candidates = dict.fromkeys(path for binding in bindings for path, _ in expand(body, binding))
     except (ValueError, OverflowError):
         return None
     patterns = []
-    for candidate in dict.fromkeys(path for path, _ in candidates):
-        if not candidate or os.path.isabs(candidate) or ".." in candidate.split(os.sep):
+    for candidate in candidates:
+        if not candidate or (not allow_absolute and os.path.isabs(candidate)) or ".." in candidate.split(os.sep):
+            continue
+        # Complete statement paths and finite loop selections must resolve to
+        # exact names. Unsupported output expressions cannot authorize a wildcard.
+        if exact_only and "\0" in candidate:
             continue
         # These spellings require a directory, even after the variables render.
         if candidate.endswith((os.sep, os.sep + ".")):
             continue
-        patterns.append((candidate.partition("\0")[0], _linked_role_source_pattern(candidate)))
+        if allow_absolute and "\0" not in candidate:
+            pattern = candidate
+        elif allow_absolute:
+            # Preserve every literal character so matching and Ansible lookup use the same spelling.
+            if not candidate.strip("\0"):
+                continue
+            tokens = tuple(part for part in re.split("(\0)", candidate) if part)
+            pattern = [(tokens, False)]
+        else:
+            pattern = _linked_role_source_pattern(candidate)
+        patterns.append((candidate.partition("\0")[0], pattern))
     return (head, patterns) if patterns else None
 
 
