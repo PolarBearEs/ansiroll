@@ -2067,6 +2067,44 @@ def test_legacy_setup_dependency_scan_allows_local_lookup_arguments():
     assert inputs == {"fixture": "value"}
 
 
+@pytest.mark.parametrize(("source", "blocked_key", "paths_read", "allowed"), [
+    pytest.param("{{ lookup('vars', 'vars').get('label') }}", "other", {("label", ())}, True, id="projected-get"),
+    pytest.param("{{ lookup('vars', 'vars').get('label') }}", "label", {("label", ())}, False, id="get-blocked"),
+    pytest.param("{{ lookup('vars', 'vars').copy().get('nested').text }}", "other",
+                 {("other", (None,)), ("nested", ("text",))}, False, id="copy-reads-blocked-root"),
+    pytest.param("{{ query('vars', 'vars')[0].values() }}", "other", {("other", (None,))}, False,
+                 id="values-read-blocked-root"),
+    pytest.param("{{ ordinary.get('label') }}", "other", None, False, id="untracked"),
+    pytest.param("{% if choice %}{% set view = lookup('vars', 'vars') %}{% else %}"
+                 "{% set view = ordinary %}{% endif %}{{ view.get('label') }}", "other", None, False,
+                 id="uncertain-receiver"),
+    pytest.param("{% if choice %}{% set view = lookup('vars', 'vars') %}{% else %}"
+                 "{% set view = query('vars', 'vars')[0] %}{% endif %}{{ view.get('label') }}",
+                 "other", {("label", ())}, True, id="tracked-branches"),
+])
+def test_legacy_setup_preflight_tracks_magic_vars_mapping_reads(monkeypatch, source, blocked_key, paths_read, allowed):
+    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.18.20")
+    runtime = Runtime({}, "", {})
+    scope = {_LEGACY_SETUP_TEMPLATE: set(), "label": "inert", "nested": {"text": "inert"},
+             "ordinary": {"label": "inert"}}
+    blocked = {blocked_key: frozenset()}
+    paths = set()
+    result = runtime._pre_setup_template_inputs(
+        source, scope, selector=True, paths=paths, setup_lookups=True, blocked_inputs=blocked)
+    if paths_read is None:
+        assert result is None
+    else:
+        assert result is not None
+        assert paths_read <= paths
+    if allowed:
+        runtime._check_setup_default_dependencies(source, scope, blocked)
+    else:
+        with pytest.raises(ValueError, match="cannot be selected before setup"):
+            runtime._check_setup_default_dependencies(source, scope, blocked)
+
+
 def test_legacy_setup_dependency_scan_applies_alias_escaping(monkeypatch):
     from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _legacy_setup_template_parts, _selector_scope
 

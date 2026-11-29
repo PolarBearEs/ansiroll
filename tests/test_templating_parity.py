@@ -1277,6 +1277,12 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
      "chosen.text", {"nested.txt"}),
     ("{% set mapping = lookup('vars', 'vars') %}{% set cloned = dict(mapping) %}",
      "cloned.nested.text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}",
+     "mapping.copy().get('nested').text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set copied = dict(mapping) %}{% set key = 'nested' %}",
+     "copied.copy()[key].text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}",
+     "dict(mapping, nested={'text': 13}).get('nested').text", {"selected.txt"}),
 ])
 def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, assignment, member, captured):
     playbook = """
@@ -1344,6 +1350,29 @@ def test_legacy_setup_captures_file_lookups_from_magic_vars_iteration(tmp_path, 
     native = _ansible(path, tmp_path)
     assert native[1][3] == "0"
     assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated defaults")
+def test_legacy_setup_magic_vars_get_allows_unrelated_deferred_vars_files(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    label: fixture
+  vars_files:
+    - "settings-{{ 'gathered' if ansible_facts.get('distribution') else 'initial' }}.yml"
+  module_defaults:
+    COPY_ACTION:
+      content: "{{ 'ok' if lookup('vars', 'vars').get('label') == 'fixture' else missing | mandatory }}"
+  tasks:
+    - debug:
+        msg: "{{ other }}"
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
+        "settings-initial.yml": "other: inert",
+        "settings-gathered.yml": "other: inert",
+    })
+    assert messages == ["inert"]
+    assert recap[3] == "0"
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")

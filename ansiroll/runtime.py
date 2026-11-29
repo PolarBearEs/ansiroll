@@ -114,15 +114,19 @@ def _legacy_setup_null_value(source, ctx):
     return text + "\n" * (trailing - rendered_trailing)
 
 
+_VARS_SNAPSHOT_EXCLUDED = frozenset({
+    "vars", "__ansiroll_controller_config", "__ansiroll_controller_env",
+    "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
+    "__ansiroll_setup_controller_lookups",
+    _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
+    _LEGACY_SETUP_TEMPLATE, _LOOP_CONTROL_TEMPLATE,
+})
+
+
 def _vars_snapshot(ctx):
     # Ansible exposes a shallow copy of the task context under the magic
     # variable. From 2.20 onward it also exposes one nested copy under 'vars'.
-    excluded = {"vars", "__ansiroll_controller_config", "__ansiroll_controller_env",
-                "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
-                "__ansiroll_setup_controller_lookups",
-                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LEGACY_SETUP_TEMPLATE, _LOOP_CONTROL_TEMPLATE}
-    snapshot = {key: value for key, value in ctx.items() if key not in excluded}
+    snapshot = {key: value for key, value in ctx.items() if key not in _VARS_SNAPSHOT_EXCLUDED}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
     return snapshot
@@ -648,7 +652,7 @@ def _setup_mapping_call(node):
 
 def _selector_input_paths(expression, remaining=(), variables=None, computed=None, unknown_lookup=None,
                           *, resolve_aliases=False, analysis=None, retain_mutable=False,
-                          legacy_setup_vars=None):
+                          legacy_setup_vars=None, tracked_setup_calls=None):
     """Yield variable names and literal member paths read by a selector."""
     nodes = jinja2.nodes
     bindings, unreachable, _, closure_reads, closure_nodes = (
@@ -666,8 +670,14 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
     computed_member = object()
     all_values = object()
 
-    def magic_vars_lookup(node):
-        return legacy_setup_vars is not None and _is_magic_vars_lookup(node, bindings.get(id(node), {}))
+    def unshadowed_builtin(node):
+        name = node.node.name
+        sources = bindings.get(id(node), {}).get(name, (None,))
+        return len(sources) == 1 and None in sources and name not in (variables or {})
+
+    def magic_vars_lookup(node, *, definite=False):
+        return (legacy_setup_vars is not None and _is_magic_vars_lookup(node, bindings.get(id(node), {}))
+                and (not definite or unshadowed_builtin(node)))
 
     def magic_vars_key(node):
         # Keep literal local indexes even when controller values may change.
@@ -676,44 +686,65 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             return computed_member
         return key if isinstance(key, (str, int)) else None
 
-    def magic_vars_receiver(node, *, include_query=False):
-        if legacy_setup_vars is None:
-            return False
-        # The mapping can come directly from lookup or from selecting the
-        # only member of a query result through local bindings.
-        pending = [(node, False)]
-        seen = set()
-        while pending:
-            receiver, indexed = pending.pop()
-            key = (id(receiver), indexed)
-            if key in seen or id(receiver) in unreachable:
-                continue
-            seen.add(key)
-            if magic_vars_lookup(receiver) and (indexed or include_query or receiver.node.name == "lookup"):
-                return True
-            if isinstance(receiver, nodes.Name):
-                pending.extend((source, indexed) for source in bindings.get(id(receiver), {}).get(receiver.name, ()))
-            elif (not indexed and isinstance(receiver, nodes.Getitem)
-                  and magic_vars_key(receiver.arg) in (0, -1, computed_member)):
-                pending.append((receiver.node, True))
-            elif isinstance(receiver, nodes.CondExpr):
-                pending.extend(((receiver.expr1, indexed), (receiver.expr2, indexed)))
-            elif isinstance(receiver, (nodes.And, nodes.Or)):
-                pending.extend(((receiver.left, indexed), (receiver.right, indexed)))
-        return False
-
-    def magic_vars_access(node):
+    def setup_mapping_call(node, *, definite=False):
         if legacy_setup_vars is None:
             return None
         call = _setup_mapping_call(node)
-        if call is not None:
-            receiver, operation = call
-            method = node.node
-            if (isinstance(method, nodes.Name)
-                    and None not in bindings.get(id(node), {}).get(method.name, (None,))):
+        if call is None:
+            return None
+        method = node.node
+        if isinstance(method, nodes.Name):
+            sources = bindings.get(id(node), {}).get(method.name, (None,))
+            if None not in sources or (definite and not unshadowed_builtin(node)):
                 return None
-            if magic_vars_receiver(receiver):
-                return receiver, operation
+        return call
+
+    def magic_vars_receiver(node, *, include_query=False, definite=False):
+        if legacy_setup_vars is None:
+            return False
+        # A copy retains the mapping's source. An index can in turn select
+        # that mapping from the one-element result of a vars query.
+        pending = [(node, "either" if include_query else "mapping")]
+        seen = set()
+        found = False
+        while pending:
+            receiver, shape = pending.pop()
+            key = (id(receiver), shape)
+            if key in seen or id(receiver) in unreachable:
+                continue
+            seen.add(key)
+            if (magic_vars_lookup(receiver, definite=definite)
+                    and (shape != "mapping" or receiver.node.name == "lookup")):
+                if not definite:
+                    return True
+                found = True
+                continue
+            if isinstance(receiver, nodes.Name):
+                sources = bindings.get(id(receiver), {}).get(receiver.name, ())
+                alternatives = [(source, shape) for source in sources]
+            elif (shape != "sequence" and isinstance(receiver, nodes.Getitem)
+                  and magic_vars_key(receiver.arg) in (0, -1, computed_member)):
+                alternatives = [(receiver.node, "sequence")]
+            elif isinstance(receiver, nodes.CondExpr):
+                alternatives = [(arm, shape) for arm in (receiver.expr1, receiver.expr2)]
+            elif isinstance(receiver, (nodes.And, nodes.Or)):
+                truth = _selector_truth(resolve_key(receiver.left, lexical_only=retain_mutable))
+                short_circuit = isinstance(receiver, nodes.Or)
+                arms = ((receiver.left, receiver.right) if truth is None
+                        else (receiver.left if truth is short_circuit else receiver.right,))
+                alternatives = [(arm, shape) for arm in arms]
+            else:
+                copying = setup_mapping_call(receiver, definite=definite) if shape != "sequence" else None
+                alternatives = [(copying[0], "mapping")] if copying is not None and copying[1] == "copy" else []
+            if definite and not alternatives:
+                return False
+            pending.extend(alternatives)
+        return found
+
+    def magic_vars_access(node):
+        call = setup_mapping_call(node)
+        if call is not None and magic_vars_receiver(call[0]):
+            return call
         return None
 
     pending = [(expression, ())]
@@ -790,12 +821,21 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
         access = magic_vars_access(node)
         if access is not None:
             receiver, operation = access
+            if (tracked_setup_calls is not None and setup_mapping_call(node, definite=True) is not None
+                    and magic_vars_receiver(receiver, definite=True)):
+                tracked_setup_calls.add(id(node))
             if operation == "get":
                 pending.append((receiver, (magic_vars_key(node.args[0]), *suffix)))
             else:
                 pending.append((receiver, (all_values,)))
                 if operation == "copy" and suffix:
-                    pending.append((receiver, suffix))
+                    overrides = {keyword.key: keyword.value for keyword in node.kwargs}
+                    if suffix[0] in overrides:
+                        pending.append((overrides[suffix[0]], suffix[1:]))
+                    else:
+                        pending.append((receiver, suffix))
+                        if suffix[0] is computed_member:
+                            pending.extend((value, suffix[1:]) for value in overrides.values())
             pending.extend((child, ()) for child in node.iter_child_nodes()
                            if child is not node.node and child is not receiver)
             continue
@@ -7382,8 +7422,10 @@ class Runtime:
         return selector_vars if before_setup else selected
 
     def _pre_setup_template_inputs(self, source, ctx, *, selector=False, paths=None, setup_lookups=False,
-                                   mapping_shape=False):
+                                   mapping_shape=False, blocked_inputs=()):
         legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
+        setup_vars = ((ctx.keys() | set(blocked_inputs)) - _VARS_SNAPSHOT_EXCLUDED
+                      if legacy_setup and setup_lookups else None)
         inputs = {}
         pending = [(source, (), None, ())]
         seen = set()
@@ -7409,7 +7451,21 @@ class Runtime:
             direct_mapping = (mapping_shape and len(body) == 1 and isinstance(body[0], nodes.Output)
                               and len(body[0].nodes) == 1
                               and isinstance(body[0].nodes[0], (nodes.Name, nodes.Getattr, nodes.Getitem)))
+            unknown_setup_vars = set() if setup_vars is not None else None
+            tracked_setup_calls = set() if setup_vars is not None else None
+            projections = _selector_input_paths(
+                expression, remaining, ctx, unknown_lookup=unknown_setup_vars, resolve_aliases=True,
+                analysis=analysis, legacy_setup_vars=setup_vars, tracked_setup_calls=tracked_setup_calls,
+            )
+            if tracked_setup_calls is not None:
+                # Validate only the mapping calls whose reads the projection
+                # actually accounted for, before reading any scoped inputs.
+                projections = list(projections)
+                if unknown_setup_vars:
+                    return None
             for call in analysis[2]:
+                if tracked_setup_calls is not None and id(call) in tracked_setup_calls:
+                    continue
                 method = call.node
                 if isinstance(method, jinja2.nodes.Getattr) and method.attr in _GATHER_STRING_METHODS:
                     continue
@@ -7434,13 +7490,7 @@ class Runtime:
                         and not (call.dyn_args or call.dyn_kwargs)):
                     continue
                 return None
-            unknown_setup_vars = set() if legacy_setup and setup_lookups else None
-            for name, path in _selector_input_paths(
-                expression, remaining, ctx, unknown_lookup=unknown_setup_vars, resolve_aliases=True,
-                analysis=analysis, legacy_setup_vars=ctx if unknown_setup_vars is not None else None,
-            ):
-                if unknown_setup_vars:
-                    return None
+            for name, path in projections:
                 if paths is not None:
                     paths.add((name, path))
                 if (name, path) in seen:
@@ -10076,7 +10126,8 @@ class Runtime:
         for source, _, _ in _selector_template_sources(value, legacy_setup=_LEGACY_SETUP_TEMPLATE in ctx):
             paths = set()
             inputs = self._pre_setup_template_inputs(
-                source, ctx, selector=True, paths=paths, setup_lookups=True, mapping_shape=mapping_shape)
+                source, ctx, selector=True, paths=paths, setup_lookups=True, mapping_shape=mapping_shape,
+                blocked_inputs=blocked)
             if inputs is None or _vars_file_reads_blocked(blocked, paths):
                 raise ValueError("setup module defaults require a vars file that cannot be selected before setup")
 
@@ -10164,7 +10215,7 @@ class Runtime:
                         for source, _, _ in _selector_template_sources(value):
                             paths = set()
                             inputs = self._pre_setup_template_inputs(
-                                source, scope, selector=True, paths=paths, setup_lookups=True)
+                                source, scope, selector=True, paths=paths, setup_lookups=True, blocked_inputs=blocks)
                             if inputs is None or _vars_file_reads_blocked(blocks, paths):
                                 raise ValueError("%s requires a vars file that cannot be selected before setup" % key)
                     resolved_options[key] = self.template(value, scope, strict=True)
