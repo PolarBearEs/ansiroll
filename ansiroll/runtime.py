@@ -7815,14 +7815,16 @@ class Runtime:
         src = args.get("src")
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
-        if key == "\0live" and self.controller_source_fn and task.get("runtime_id"):
-            marker = self.controller_source_fn(src, task["runtime_id"]).get("data")
+        lookup_task_id = task.get("runtime_id") if self.controller_source_fn else None
+        live_role_source = lookup_task_id and key == "\0live"
+        live_archive_source = (lookup_task_id and task.get("_live_archive_source")
+                               and isinstance(src, str) and src and key != "\0blocked")
+        if (live_role_source or (marker is None and live_archive_source)) and self.native_only:
+            raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+        if live_role_source:
+            marker = self.controller_source_fn(src, lookup_task_id).get("data")
         if marker is None:
-            lookup_task_id = task.get("runtime_id")
-            if (self.controller_source_fn and task.get("_live_archive_source") and lookup_task_id
-                    and isinstance(src, str) and src and key != "\0blocked"):
-                if self.native_only:
-                    raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+            if live_archive_source:
                 return self.controller_source_fn(src, lookup_task_id, archive_decrypt=bool(decrypt))["data"]
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)

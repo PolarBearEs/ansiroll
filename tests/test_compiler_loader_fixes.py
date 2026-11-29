@@ -1311,15 +1311,20 @@ def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("early_branch", [False, True])
+@pytest.mark.parametrize("omitted_link", [False, True])
 def test_compile_dynamic_archive_reaches_omitted_endpoint_after_visible_cancellation(
-        tmp_path, monkeypatch, early_branch):
+        tmp_path, monkeypatch, early_branch, omitted_link):
     from types import SimpleNamespace
 
     from ansiroll import loader
     from ansiroll.runtime import Runtime
 
     early, late = tmp_path / "early", tmp_path / "late"
-    _write(early, {".scratch/app.zip": "early fixture"})
+    if omitted_link:
+        _write(early, {"target/app.zip": "early fixture"})
+        (early / ".scratch").symlink_to("target", target_is_directory=True)
+    else:
+        _write(early, {".scratch/app.zip": "early fixture"})
     _write(late, {".scratch/app.zip": "later fixture"})
     (late / "branch").mkdir()
     if early_branch:
@@ -3569,6 +3574,7 @@ def test_unarchive_fetches_live_role_source_with_task_scope():
 
     runtime = Runtime.__new__(Runtime)
     runtime.controller_source_fn = controller_source
+    runtime.native_only = False
     task = {
         "action": "unarchive",
         "runtime_id": "role-task",
@@ -3580,6 +3586,27 @@ def test_unarchive_fetches_live_role_source_with_task_scope():
     with pytest.raises(RuntimeError, match="was not baked"):
         runtime._baked_module_source(task, {"src": "excluded.tar"})
     assert calls == [("app.tar", "role-task")]
+
+
+@pytest.mark.parametrize("role_lookup", [False, True])
+def test_unarchive_native_only_rejects_controller_archive_reads(role_lookup):
+    from ansiroll.runtime import Runtime
+
+    def controller_source(*args, **kwargs):
+        pytest.fail("native-only mode must reject the read before contacting the controller")
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.controller_source_fn = controller_source
+    runtime.native_only = True
+    task = {"action": "unarchive", "_baked_tree": "files", "runtime_id": "archive-task",
+            "_baked": {"baked.tar": b"baked fixture"}, "_live_archive_source": True}
+    if role_lookup:
+        task["_baked_direct_sources"] = {"live.tar": "\0live"}
+
+    with pytest.raises(RuntimeError, match="native-only mode rejected live controller archive"):
+        runtime._baked_module_source(task, {"src": "live.tar"})
+    assert runtime._baked_module_source(task, {"src": "live.tar", "remote_src": True}) is None
+    assert runtime._baked_module_source(task, {"src": "baked.tar"}) == b"baked fixture"
 
 
 def test_dynamic_role_template_preserves_dot_prefixed_tilde(tmp_path):

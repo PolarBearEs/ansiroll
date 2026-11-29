@@ -4844,7 +4844,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             # contents in the bundle. Keep the visible routes to them.
             markers, hidden_directories, endpoints = _omitted_role_route_markers(
                 base, omitted_hidden_dirs, wanted, visible_roots, source_walk_cache)
-            if endpoints:
+            if endpoints or any(marker.endswith(":link") for marker in markers):
                 # A visible directory can be canceled before entering an omitted route.
                 root_dirs.update(directories)
                 root_aliases.update(aliases)
