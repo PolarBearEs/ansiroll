@@ -98,6 +98,48 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
     return expected
 
 
+@pytest.mark.parametrize("native", ["true"] if MODERN_TEMPLATING else ["true", "false"])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_ordinary_inline_key_view_rendering(tmp_path, monkeypatch, native, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", native)
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native == "true")
+    playbook = """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    source: {alpha: 1, beta: 2}
+    bare: "{{ source.keys() }}"
+    stringified: "{{ source.keys() | string }}"
+    formatted: "{% set view = source.keys() %}{{ '%s' | format(view) }}"
+  tasks:
+    - debug:
+        msg: "Keys: {{ source.keys() }}"
+    - debug:
+        msg: "{% set d = source %}Keys: {{ d.keys() }}."
+    - debug:
+        msg: "String: {{ stringified }}"
+    - debug:
+        msg: "Format: {{ formatted }}"
+    - debug:
+        msg: "JSON: {{ bare | to_json }}"
+"""
+    expected_keys = "['alpha', 'beta']" if MODERN_TEMPLATING else "dict_keys(['alpha', 'beta'])"
+    expected = ["Keys: ['alpha', 'beta']", "Keys: ['alpha', 'beta'].",
+                "String: " + expected_keys, "Format: " + expected_keys, 'JSON: ["alpha", "beta"]']
+    if MODERN_TEMPLATING:
+        playbook += """
+    - vars:
+        keys: "{% set d = source %}{% set view = d.keys() %}{{ view }}"
+      debug:
+        msg: "JSON: {{ keys | to_json }}"
+"""
+        expected.append('JSON: ["alpha", "beta"]')
+    messages, recap = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
+    assert messages == expected
+    assert recap == (str(len(expected)), "0", "0", "0", "0", "0", "0")
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
 def test_ordinary_inline_blocks_preserve_output_types(tmp_path, monkeypatch, use_strategy, native):
@@ -279,6 +321,87 @@ def test_to_datetime_filter_uses_controller_timezone(tmp_path, monkeypatch):
     expected = _ansible(path, tmp_path, interpreter=str(wrapper))
     assert expected[0] == ["hour=12"]
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", interpreter=str(wrapper)) == expected
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("legacy_native", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Jinja native mode")),
+], ids=["default", "legacy-native"])
+def test_inline_comments_match_linear(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    lines = """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    empty: '{# includes {{ missing }} and {% a block %} #}'
+    empty_line: "{# hidden #}\\n"
+    alias: 'left{# hidden #}right'
+    trimmed: "left {#- hidden #}\\nright"
+    kept: "left{# hidden +#}\\nright"
+    literal: !unsafe 'left{# literal #}right'
+    rendered_literal: "{{ 'left{# literal #}right' }}"
+    digits: '42{# hidden #}'
+    with_tail: "line{# note: {% ignored %} #}\\n\\n"
+    true_with_tail: "True{# note: {% ignored %} #}\\n"
+    sequence: '[true, null]{# hidden #}'
+    after_block: "left{% if true %}\\nright{% endif %}{# hidden #}"
+    after_plus: "left{% if true +%}\\nright{% endif %}{# hidden #}"
+    after_raw: "{% raw %}left{# literal #}{% endraw +%}\\nright{# hidden #}"
+  tasks:
+    - debug:
+        msg: 'direct{# hidden #}value'
+    - debug:
+        msg: '{# hidden #}'
+    - debug:
+        msg: >-
+          {{ [empty, empty_line, alias, trimmed, kept, literal, rendered_literal,
+          digits, sequence, after_block, after_plus, after_raw, with_tail, true_with_tail] | to_json }}
+    - debug:
+        msg: "{{ item }}:{{ per_item }}"
+      vars:
+        per_item: 'loop{# hidden #}value'
+      loop: [one]
+"""
+    messages, _ = _assert_parity(tmp_path, lines, use_strategy=use_strategy)
+    values = json.loads(next(message for message in messages if message.startswith("[")))
+    native = MODERN_TEMPLATING or legacy_native
+    assert values == [
+        None if native else "", None if native else "\n", "leftright", "leftright", "left\nright",
+        "left{# literal #}right", "left{# literal #}right", 42 if legacy_native else "42",
+        "[true, null]" if native else [True, None],
+        "leftright", "left\nright", "left{# literal #}\nright", "line\n\n",
+        "True\n" if MODERN_TEMPLATING or (not legacy_native and Version(__version__) < Version("2.13")) else True,
+    ]
+    assert "directvalue" in messages
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="requires legacy non-native conversion")
+def test_freeze_inline_comments_preserves_legacy_non_native_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    digits: '42{# comment #}'
+  tasks:
+    - debug:
+        msg: "{{ [digits] | to_json }}"
+""")
+    native = _ansible(path, tmp_path)
+    assert native[0] == ['["42"]']
+    assert _ansiroll(path, tmp_path) == native
+
+    source, manifest = compile_playbook(str(path), tree_shake=True, freeze_playbook_vars=True)
+    assert manifest["tree_shake"]["frozen_var_names"] == ["digits"]
+    script = tmp_path / "frozen.py"
+    script.write_text(source)
+    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr) == native
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])

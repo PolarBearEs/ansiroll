@@ -216,14 +216,14 @@ def _contains_undefined(value):
 
 def _encode_rendered(value):
     """Wire form of a rendered value, including literal string provenance."""
-    from .runtime import _LegacyNativeText, _UntrustedConditionValue
+    from .runtime import _LegacyNativeText, _UntrustedConditionValue, _looks_templated
 
     if isinstance(value, _LegacyNativeText):
         return {"native_text": [str(value), isinstance(value, _UntrustedConditionValue)]}
     if isinstance(value, _UntrustedConditionValue):
         return {"untrusted": str(value)}
     if isinstance(value, str):
-        if "{{" in value or "{%" in value:
+        if _looks_templated(value, comments=True):
             return {"text": str(value)}
         return value
     if isinstance(value, dict):
@@ -358,7 +358,7 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                 reason = "shadowed dependency"
                 break
             config = play.get("controller_config") or {}
-            if config.get("DEFAULT_JINJA2_NATIVE") is True and _legacy_templating():
+            if _legacy_templating():
                 context["__ansiroll_controller_config"] = config
             value, known = _freeze_value(raw, context)
             if not known:

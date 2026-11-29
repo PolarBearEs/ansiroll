@@ -3396,7 +3396,7 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
                      and (node.get("_baked_tree") or node.get("_baked_absolute_tree")))
         if (source_action in ("copy", "unarchive") and not node.get("_vault_plaintext")
                 and (unknown_defaults or argument_layers or _contains_dynamic_value(decrypt)
-                     or (_source_flag(decrypt) if source_action == "copy" else bool(decrypt)))
+                     or _source_flag(decrypt, truthy=source_action == "unarchive"))
                 and (live_copy or any(isinstance(value, str) and value.startswith("$ANSIBLE_VAULT;")
                                       for value in (node.get("_baked") or {}).values()))):
             node["_deferred_vault_source"] = True
@@ -3487,14 +3487,16 @@ def _handler_match(task):
     return match
 
 
-def _contains_dynamic_value(value):
+def _contains_dynamic_value(value, *, comments=False):
     if isinstance(value, str):
-        return "{{" in value or "{%" in value
+        return "{{" in value or "{%" in value or (
+            comments and "{#" in value and isinstance(_tag_untrusted(value, template_syntax_only=True), str)
+        )
     if isinstance(value, dict):
-        return any(_contains_dynamic_value(k) or _contains_dynamic_value(v)
+        return any(_contains_dynamic_value(k, comments=comments) or _contains_dynamic_value(v, comments=comments)
                    for k, v in value.items())
     if isinstance(value, (list, tuple)):
-        return any(_contains_dynamic_value(v) for v in value)
+        return any(_contains_dynamic_value(v, comments=comments) for v in value)
     return False
 
 
@@ -3512,7 +3514,7 @@ def _classify_accelerator(action, args, loop):
         return None
     # A loop by itself does not make literal arguments dynamic.  Only classify
     # per invocation when templating can actually change the capability set.
-    if _contains_dynamic_value(args):
+    if _contains_dynamic_value(args, comments=True):
         return "dynamic"
     return "always" if can_accelerate(name, args, check_mode=False) else None
 
@@ -3722,7 +3724,7 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     # mode for mode=preserve; otherwise it is left out, since mtimes would make compiles differ across checkouts.
     mode = args.get("mode")
     with_meta = name == "template" or (name == "copy" and (
-        mode == "preserve" or _contains_dynamic_value(mode)
+        mode == "preserve" or _contains_dynamic_value(mode, comments=True)
         or "mode" in node.get("_file_source_default_keys", ())
         or (node.get("_file_source_argument_layers") and (
             "mode" not in args or "mode" in node["_file_source_inherited_args"]))
@@ -3738,7 +3740,7 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     decrypt_selected = (
         not unknown_defaults and name in ("copy", "unarchive") and remote is False and not _contains_dynamic_value(src)
         and not _contains_dynamic_value(decrypt) and args.get("content") is None
-        and (_source_flag(decrypt) if name == "copy" else bool(decrypt))
+        and _source_flag(decrypt, truthy=name == "unarchive")
     )
     candidates = []
     if _JINJA_RE.search(src):
@@ -3838,24 +3840,37 @@ def _remote_src(args, *, unarchive=False):
     return True if copy is False or remote_src is True or (copy is not None and remote_src is not None) else None
 
 
-def _source_flag(value):
+def _source_flag(value, *, truthy=False):
     from ansible.parsing import vault
-    from .runtime import _ansible_boolean
+    from .runtime import _ansible_boolean, _comment_template_result
 
+    as_flag = bool if truthy else _ansible_boolean
+    if truthy and not _contains_dynamic_value(value, comments=True):
+        return bool(value)
     try:
         if isinstance(value, getattr(vault, "EncryptedString", ())) or getattr(value, "__ENCRYPTED__", False):
             value = str(value)
-        if _contains_dynamic_value(value) and isinstance(_tag_untrusted(value, template_syntax_only=True), str):
+        if _contains_dynamic_value(value, comments=True) and isinstance(_tag_untrusted(value, template_syntax_only=True), str):
             from jinja2 import Environment, nodes
 
+            if "{#" in value:
+                tokens = list(Environment(trim_blocks=True).lex(value))
+                if all(kind in ("data", "comment_begin", "comment", "comment_end", "whitespace")
+                       for _, kind, _ in tokens):
+                    # Only consume literal text left by comments. Evaluating an
+                    # expression here could select a controller file too early.
+                    text = "".join(token for _, kind, token in tokens if kind == "data")
+                    config = _controller_config_values(("DEFAULT_JINJA2_NATIVE",)) if _core_version() < (2, 19) else {}
+                    rendered = _comment_template_result(text, value, {"__ansiroll_controller_config": config})
+                    return as_flag(rendered)
             parsed = Environment().parse(value).body
             if (len(parsed) == 1 and isinstance(parsed[0], nodes.Output) and len(parsed[0].nodes) == 1
                     and isinstance(parsed[0].nodes[0], nodes.Const) and isinstance(parsed[0].nodes[0].value, bool)):
                 return parsed[0].nodes[0].value
             return None
-        if isinstance(value, (dict, list, tuple)):
+        if not truthy and isinstance(value, (dict, list, tuple)):
             return None
-        return _ansible_boolean(value)
+        return as_flag(value)
     except Exception:
         return None
 
