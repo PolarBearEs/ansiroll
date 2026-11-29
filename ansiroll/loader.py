@@ -17,6 +17,7 @@ import time
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache
+from itertools import islice, product
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -1186,24 +1187,94 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
     def values(inputs, bindings, unreachable, *, containers=False):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
-        pending = list(inputs)
+        pending = [(node, ()) for node in inputs]
         visited = set()
         while pending:
-            node = pending.pop()
-            if not isinstance(node, nodes.Node) or id(node) in visited or id(node) in unreachable:
+            node, members = pending.pop()
+            key = id(node), members
+            if not isinstance(node, nodes.Node) or key in visited or id(node) in unreachable:
                 continue
-            visited.add(id(node))
+            visited.add(key)
             if isinstance(node, nodes.Name):
-                pending.extend(bindings.get(id(node), {}).get(node.name, ()))
+                pending.extend((source, members) for source in bindings.get(id(node), {}).get(node.name, ()))
             elif isinstance(node, nodes.CondExpr):
-                pending.extend((node.expr1, node.expr2))
+                pending.extend(((node.expr1, members), (node.expr2, members)))
+            elif (isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const)
+                  and isinstance(node.arg.value, (str, int, float, type(None)))):
+                pending.append((node.node, (node.arg.value, *members)))
+            elif members:
+                index, rest = members[0], members[1:]
+                if isinstance(node, (nodes.List, nodes.Tuple)) and isinstance(index, int):
+                    if -len(node.items) <= index < len(node.items):
+                        pending.append((node.items[index], rest))
+                elif isinstance(node, nodes.Dict) and all(isinstance(pair.key, nodes.Const) for pair in node.items):
+                    for pair in reversed(node.items):
+                        if pair.key.value == index:
+                            pending.append((pair.value, rest))
+                            break
             elif containers and isinstance(node, (nodes.List, nodes.Tuple)):
-                pending.extend(node.items)
+                pending.extend((item, ()) for item in node.items)
             elif containers and isinstance(node, nodes.Dict):
                 for pair in node.items:
-                    pending.extend((pair.key, pair.value))
+                    pending.extend(((pair.key, ()), (pair.value, ())))
             else:
                 yield node
+
+    def output_projections(body, bindings, unreachable):
+        # Static output is inserted where the template emits it, so quoting and
+        # escaping in the surrounding expression still determine its meaning.
+        segments = []
+        unknown = "__ansiroll_expr"
+        for statement in body:
+            if id(statement) in unreachable:
+                continue
+            if isinstance(statement, nodes.Output):
+                for part in statement.nodes:
+                    if isinstance(part, nodes.TemplateData):
+                        segments.append((part.data,))
+                        continue
+                    alternatives = tuple(dict.fromkeys(
+                        value.value if isinstance(value, nodes.Const) and isinstance(value.value, str) else unknown
+                        for value in values((part,), bindings, unreachable)))
+                    segments.append(alternatives or (unknown,))
+            elif isinstance(statement, nodes.If):
+                alternatives = []
+                for branch in (statement, *statement.elif_):
+                    if id(branch) not in unreachable and (not branch.body or
+                            any(id(child) not in unreachable for child in branch.body)):
+                        alternatives.extend(output_projections(branch.body, bindings, unreachable))
+                if not statement.else_ or any(id(child) not in unreachable for child in statement.else_):
+                    alternatives.extend(output_projections(statement.else_, bindings, unreachable))
+                segments.append(tuple(dict.fromkeys(alternatives)) or (unknown,))
+            elif isinstance(statement, nodes.For):
+                alternatives = output_projections(statement.body, bindings, unreachable)
+                alternatives.extend(output_projections(statement.else_, bindings, unreachable))
+                segments.append(tuple(dict.fromkeys(alternatives)))
+            elif isinstance(statement, (nodes.With, nodes.Scope)):
+                segments.append(output_projections(statement.body, bindings, unreachable))
+            elif not isinstance(statement, (nodes.Assign, nodes.AssignBlock, nodes.Macro, nodes.Import, nodes.FromImport)):
+                segments.append((unknown,))
+        # Avoid multiplying the compile-time work for many independent branches.
+        return ["".join(parts) for parts in islice(product(*segments), 64)]
+
+    def collect_projected_first_terms(source):
+        # An interpolation can supply an operator or other syntax. Use the
+        # lexer even when the projected expression does not parse, so string
+        # contents cannot turn into executable lookup calls.
+        try:
+            tokens = [(kind, value) for _, kind, value in env.lex(source) if kind != "whitespace"]
+        except TemplateSyntaxError:
+            return
+        for index in range(len(tokens) - 4):
+            head = tokens[index:index + 5]
+            if (head[0] == ("name", "lookup") and head[1] == ("operator", "(")
+                    and (index == 0 or tokens[index - 1] != ("operator", "."))
+                    and head[2][0] == "string" and head[3] == ("operator", ",") and head[4][0] == "string"):
+                match = _LEGACY_FIRST_LOOKUP.fullmatch("".join(value for _, value in head))
+                if match:
+                    plugin, term = match.groups()
+                    if _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
+                        names[plugin].add(term)
 
     def collect(text, environment, *, evaluate_output=False):
         if evaluate_output and not _is_templated(text):
@@ -1223,25 +1294,29 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 if projected_output and not first_term_only:
                     # Interpolation may supply syntax rather than a value.
                     # Retain legacy first-term capture from the authored text.
-                    collect_first_terms(source)
+                    collect_projected_first_terms(source)
                 continue
-            if (parser is env and not projected_output
-                    and all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)):
+            if parser is env and not projected_output:
                 output = [part for node in tree.body if isinstance(node, nodes.Output) for part in node.nodes]
-                if any(isinstance(part, nodes.TemplateData) and _LOOKUP_CALL_TEXT.search(part.data)
-                       for part in output):
+                if evaluate_output:
+                    for expression in output_projections(tree.body, bindings, unreachable):
+                        templates.append(("{{ " + expression + " }}", env, False, False, True))
+                    # A whole expression may return an indirect list of
+                    # conditions. A list embedded in text is just rendered text.
+                    if len(tree.body) == 1 and len(output) == 1:
+                        for part in values(output, bindings, unreachable):
+                            if isinstance(part, (nodes.List, nodes.Tuple)):
+                                for item in values(part.items, bindings, unreachable, containers=True):
+                                    if isinstance(item, nodes.Const) and isinstance(item.value, str):
+                                        templates.append((item.value, env, True, False, False))
+                elif (all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)
+                      and any(isinstance(part, nodes.TemplateData) and _LOOKUP_CALL_TEXT.search(part.data)
+                              for part in output)):
                     # Keep the authored expression text. The generated segments
                     # are unknown and cannot provide additional lookup terms.
                     projected = "".join(part.data if isinstance(part, nodes.TemplateData) else "__ansiroll_expr"
                                         for part in output)
-                    templates.append(("{{ " + projected + " }}", env, False, not evaluate_output, True))
-                if evaluate_output:
-                    for part in values(output, bindings, unreachable, containers=True):
-                        if isinstance(part, nodes.Const) and isinstance(part.value, str):
-                            if _is_templated(part.value):
-                                templates.append((part.value, env, True, False, False))
-                            else:
-                                templates.append(("{{ " + part.value + " }}", env, False, False, False))
+                    templates.append(("{{ " + projected + " }}", env, False, True, True))
             for call in calls:
                 target = call.node
                 if not isinstance(target, nodes.Name) or target.name not in ("lookup", "query", "q"):

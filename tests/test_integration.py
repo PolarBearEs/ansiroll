@@ -295,11 +295,13 @@ def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monke
     assert not runtime.failed
 
 
-def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, monkeypatch):
+@pytest.mark.parametrize("block", [False, True])
+def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, monkeypatch, block):
     values = {"ANSIROLL_LOOKUP_OUTER_WHEN": "ready", "ANSIROLL_LOOKUP_OUTER_ASSERT": "ready",
               "ANSIROLL_LOOKUP_OUTER_DEBUG": "-suffix", "ANSIROLL_LOOKUP_OUTER_SECOND": "-second"}
     for name, value in values.items():
         monkeypatch.setenv(name, value)
+    selector = "{% if true %}{{ word }}{% endif %}" if block else "{{ word }}"
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
@@ -312,8 +314,8 @@ def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, m
         that: '{{ expressions }}'
     - debug:
         var: "'{{ word }}' ~ (q('env', 'ANSIROLL_LOOKUP_OUTER_DEBUG', 'ANSIROLL_LOOKUP_OUTER_SECOND') | join(''))"
-      when: "'{{ word }}' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_WHEN')"
-""")
+      when: "'SELECTOR' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_WHEN')"
+""".replace("SELECTOR", selector))
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
     assert plan["controller_env"] == values
     for name in values:
@@ -333,6 +335,23 @@ def test_controller_lookup_names_preserves_legacy_term_when_interpolation_suppli
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_FIRST"}, "config": set()}
 
 
+@pytest.mark.parametrize("source,terms", [
+    ('''"{{ "q('env', 'SYNTHETIC_TEXT')" }}" != ""''', set()),
+    ('''"{{ "lookup('env', 'SYNTHETIC_TEXT')" }}" != "" and lookup('env', 'SYNTHETIC_USED')''',
+     {"SYNTHETIC_USED"}),
+    ("'{% if true %}{{ word }}{% endif %}' == lookup('env', 'SYNTHETIC_USED')", {"SYNTHETIC_USED"}),
+    ("{% if enabled %}q('env', 'SYNTHETIC_LEFT'){% else %}q('env', 'SYNTHETIC_RIGHT'){% endif %}",
+     {"SYNTHETIC_LEFT", "SYNTHETIC_RIGHT"}),
+    ("{% if true %}q('env', 'SYNTHETIC_USED'){% else %}q('env', 'SYNTHETIC_UNUSED'){% endif %}",
+     {"SYNTHETIC_USED"}),
+    ('''{{ operator }} fixture("lookup('env', 'SYNTHETIC_TEXT')", "")''', set()),
+])
+def test_controller_lookup_names_preserves_second_pass_context(source, terms):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {"env": terms, "config": set()}
+
+
 def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():
     from ansiroll.loader import _controller_lookup_names
 
@@ -350,11 +369,15 @@ def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings(
         """{% set lookup = 'plain data' %}{{ lookup('env', 'SYNTHETIC_SHADOWED') }}""",
         """{{ lookup('env', unresolved_term) }}""",
         """{{ q(unresolved_plugin, 'SYNTHETIC_UNRESOLVED') }}""",
+        """{% set entries = {'use': ("{{ lookup('env', 'SYNTHETIC_SELECTED') }}",
+                                    "{{ lookup('env', 'SYNTHETIC_UNSELECTED') }}")} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=entries['use'][0]) }}""",
     ]
     names = _controller_lookup_names(sources)
     assert names == {
         "env": {"SYNTHETIC_FIRST", "SYNTHETIC_MISS", "SYNTHETIC_SECOND", "SYNTHETIC_LEFT",
-                "SYNTHETIC_RIGHT", "SYNTHETIC_KNOWN", "SYNTHETIC_OVERRIDDEN", "SYNTHETIC_MACRO"},
+                "SYNTHETIC_RIGHT", "SYNTHETIC_KNOWN", "SYNTHETIC_OVERRIDDEN", "SYNTHETIC_MACRO",
+                "SYNTHETIC_SELECTED"},
         "config": {"SYNTHETIC_CONFIG_ONE", "SYNTHETIC_CONFIG_TWO"},
     }
 
