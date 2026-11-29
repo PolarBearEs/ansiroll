@@ -4021,6 +4021,24 @@ def test_legacy_list_condition_with_undefined_member_matches_linear(tmp_path, mo
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core accepts native list conditions")
 @pytest.mark.parametrize("legacy_native", [False, True])
+def test_legacy_list_condition_rejects_nested_keys_view(tmp_path, monkeypatch, legacy_native):
+    if legacy_native and Version(__version__) < Version("2.16"):
+        pytest.skip("Older Core can hang on this native conditional")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unexpected}
+      when: "{{ [{'prod': 1}.keys()] }}"
+""")
+    assert messages == []
+    assert recap[3] == "1"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core accepts native list conditions")
+@pytest.mark.parametrize("legacy_native", [False, True])
 def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, legacy_native):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
     monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)

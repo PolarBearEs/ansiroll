@@ -1292,15 +1292,18 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value, *, allow_missing=False):
+def _fail_on_undef(value, *, allow_missing=False, legacy_condition=False):
     """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k, allow_missing=allow_missing)
-            _fail_on_undef(v, allow_missing=allow_missing)
+            _fail_on_undef(k, allow_missing=allow_missing, legacy_condition=legacy_condition)
+            _fail_on_undef(v, allow_missing=allow_missing, legacy_condition=legacy_condition)
     elif isinstance(value, (list, tuple, _HostVarEntries)):
         for v in value:
-            _fail_on_undef(v, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing, legacy_condition=legacy_condition)
+    elif legacy_condition and isinstance(value, KeysView):
+        # Legacy Core cannot evaluate the representation of a nested view.
+        raise jinja2.UndefinedError("'dict_keys' is undefined")
     elif _is_undef(value):
         if allow_missing:
             _raise_captured_template_error(value)
@@ -5110,7 +5113,8 @@ class Runtime:
                 return self.when(list(result), ctx, strict=strict,
                                  keyword=keyword, expand_assert_list=False)
             if not modern and isinstance(result, (list, tuple)):
-                _fail_on_undef(result, allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
+                _fail_on_undef(result, legacy_condition=True,
+                               allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
