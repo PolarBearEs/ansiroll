@@ -597,7 +597,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
         if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
                 and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
                      or _is_selector_string_call(node.node)
-                     or (_LEGACY_SETUP_TEMPLATE in variables and _is_magic_vars_lookup(node.node, names)))):
+                     or (_LEGACY_SETUP_TEMPLATE in variables
+                         and (_is_magic_vars_lookup(node.node, names) or _setup_mapping_call(node.node) is not None)))):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -631,6 +632,20 @@ def _is_magic_vars_lookup(node, names):
             and None in names.get(node.node.name, (None,)))
 
 
+def _setup_mapping_call(node):
+    nodes = jinja2.nodes
+    if not isinstance(node, nodes.Call) or node.dyn_args is not None or node.dyn_kwargs is not None:
+        return None
+    method = node.node
+    if isinstance(method, nodes.Getattr) and not node.kwargs:
+        if (method.attr in ("items", "values", "copy") and not node.args
+                or method.attr == "get" and len(node.args) in (1, 2)):
+            return method.node, method.attr
+    if isinstance(method, nodes.Name) and method.name == "dict" and len(node.args) == 1:
+        return node.args[0], "copy"
+    return None
+
+
 def _selector_input_paths(expression, remaining=(), variables=None, computed=None, unknown_lookup=None,
                           *, resolve_aliases=False, analysis=None, retain_mutable=False,
                           legacy_setup_vars=None):
@@ -639,39 +654,67 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
     bindings, unreachable, _, closure_reads, closure_nodes = (
         analysis if analysis is not None else _selector_scope(expression, variables or {}))
 
-    def resolve_key(node, aliases=None):
+    def resolve_key(node, aliases=None, *, lexical_only=False):
         local = bindings.get(id(node))
         template_variables = variables or {}
-        scope = template_variables
+        scope = {} if lexical_only else template_variables
         if local:
             external_scalars = None if retain_mutable or id(node) in closure_nodes else scope
             scope = {**scope, **_selector_local_values(local, bindings, external_scalars)}
         return _selector_vars_key(node, scope, aliases, template_variables=template_variables)
 
     computed_member = object()
+    all_values = object()
 
     def magic_vars_lookup(node):
         return legacy_setup_vars is not None and _is_magic_vars_lookup(node, bindings.get(id(node), {}))
 
-    def magic_vars_receiver(node):
-        # A mapping can have been assigned directly, or selected from the
-        # query result before it was assigned.
+    def magic_vars_key(node):
+        # Keep literal local indexes even when controller values may change.
+        key = resolve_key(node, () if resolve_aliases else None, lexical_only=retain_mutable)
+        if key is _UNRESOLVED_SELECTOR_KEY or key is _MISSING_VARS_FILE_INPUT:
+            return computed_member
+        return key if isinstance(key, (str, int)) else None
+
+    def magic_vars_receiver(node, *, include_query=False):
+        if legacy_setup_vars is None:
+            return False
+        # The mapping can come directly from lookup or from selecting the
+        # only member of a query result through local bindings.
         pending = [(node, False)]
         seen = set()
         while pending:
             receiver, indexed = pending.pop()
             key = (id(receiver), indexed)
-            if key in seen:
+            if key in seen or id(receiver) in unreachable:
                 continue
             seen.add(key)
-            if magic_vars_lookup(receiver) and (indexed or receiver.node.name == "lookup"):
+            if magic_vars_lookup(receiver) and (indexed or include_query or receiver.node.name == "lookup"):
                 return True
             if isinstance(receiver, nodes.Name):
                 pending.extend((source, indexed) for source in bindings.get(id(receiver), {}).get(receiver.name, ()))
             elif (not indexed and isinstance(receiver, nodes.Getitem)
-                  and isinstance(receiver.arg, nodes.Const) and receiver.arg.value in (0, -1)):
+                  and magic_vars_key(receiver.arg) in (0, -1, computed_member)):
                 pending.append((receiver.node, True))
+            elif isinstance(receiver, nodes.CondExpr):
+                pending.extend(((receiver.expr1, indexed), (receiver.expr2, indexed)))
+            elif isinstance(receiver, (nodes.And, nodes.Or)):
+                pending.extend(((receiver.left, indexed), (receiver.right, indexed)))
         return False
+
+    def magic_vars_access(node):
+        if legacy_setup_vars is None:
+            return None
+        call = _setup_mapping_call(node)
+        if call is not None:
+            receiver, operation = call
+            method = node.node
+            if (isinstance(method, nodes.Name)
+                    and None not in bindings.get(id(node), {}).get(method.name, (None,))):
+                return None
+            if magic_vars_receiver(receiver):
+                return receiver, operation
+        return None
 
     pending = [(expression, ())]
     if remaining and len(expression.body) == 1 and isinstance(expression.body[0], nodes.Output):
@@ -686,12 +729,14 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             continue
         visited.add((id(node), suffix))
         if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
-                and node.target.name not in closure_reads
-                and isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem))):
-            # Resolving the assignment reads the binding. Members of a lazy
-            # mapping are read only where the alias is used.
-            pending.append((node.node, (None, "defined")))
-            continue
+                and node.target.name not in closure_reads):
+            access = magic_vars_access(node.node)
+            if (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem))
+                    or access is not None and access[1] in ("copy", "get")):
+                # Resolving the assignment reads the binding. Members of a
+                # lazy mapping are read only where the alias is used.
+                pending.append((node.node, (None, "defined")))
+                continue
         if isinstance(node, nodes.CondExpr):
             pending.append((node.test, ()))
             pending.extend((arm, suffix) for arm in (node.expr1, node.expr2) if arm is not None)
@@ -742,8 +787,19 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
                     elif unknown_lookup is not None:
                         unknown_lookup.add("vars")
             continue
+        access = magic_vars_access(node)
+        if access is not None:
+            receiver, operation = access
+            if operation == "get":
+                pending.append((receiver, (magic_vars_key(node.args[0]), *suffix)))
+            else:
+                pending.append((receiver, (all_values,)))
+                if operation == "copy" and suffix:
+                    pending.append((receiver, suffix))
+            pending.extend((child, ()) for child in node.iter_child_nodes()
+                           if child is not node.node and child is not receiver)
+            continue
         if isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr):
-            # Calling an attribute can read the receiver itself, as dict.keys() does.
             pending.append((node.node.node, ()))
             pending.extend((child, ()) for child in node.iter_child_nodes() if child is not node.node)
             continue
@@ -759,9 +815,8 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
                 if vars_access and computed is not None:
                     computed.add("vars")
                 pending.append((root.arg, ()))
-                if magic_vars_receiver(root.node):
-                    key = resolve_key(root.arg, () if resolve_aliases else None)
-                    path.append(computed_member if retain_mutable or not isinstance(key, str) else key)
+                if magic_vars_receiver(root.node, include_query=True):
+                    path.append(magic_vars_key(root.arg))
                     root = root.node
                     continue
                 if retain_mutable and not vars_access:
@@ -786,9 +841,15 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             local = bindings.get(id(root), {}).get(root.name, ())
             pending.extend((source, path) for source in local
                            if isinstance(source, (nodes.Name, nodes.Getattr, nodes.Getitem))
-                           or magic_vars_lookup(source))
+                           or magic_vars_lookup(source) or magic_vars_access(source) is not None)
             if local and None not in local:
                 continue
+            # A branch can also bind an ordinary mapping. Keep its original
+            # dependency scan without a magic-vars projection marker.
+            for index, member in enumerate(path):
+                if member is computed_member or member is all_values:
+                    path = path[:index]
+                    break
             if root.name == "vars" and path and isinstance(path[0], str):
                 yield path[0], path[1:]
             else:
@@ -797,18 +858,26 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             for argument in (*root.args[1:], *(kw.value for kw in root.kwargs)):
                 pending.append((argument, ()))
             path = tuple(reversed(path)) + suffix
-            if path and path[0] in (0, -1):
+            if path and (path[0] in (0, -1)
+                         or root.node.name != "lookup" and path[0] is computed_member):
+                # A successful index into this one-element result can only
+                # select the mapping.
                 path = path[1:]
             elif root.node.name != "lookup":
                 continue
-            if path and path[0] is computed_member:
+            if path and path[0] is all_values:
+                # These methods resolve each root value. Nested containers
+                # remain lazy until a member is read.
+                yield from ((name, (None,)) for name in legacy_setup_vars)
+            elif path and path[0] is computed_member:
                 if unknown_lookup is not None:
                     unknown_lookup.add("vars")
                 yield from ((name, path[1:]) for name in legacy_setup_vars)
             elif path and isinstance(path[0], str):
                 yield path[0], path[1:]
         elif path and (isinstance(root, (nodes.CondExpr, nodes.And, nodes.Or))
-                       or isinstance(root, nodes.Filter) and root.name in ("default", "d")):
+                       or isinstance(root, nodes.Filter) and root.name in ("default", "d")
+                       or magic_vars_access(root) is not None):
             pending.append((root, tuple(reversed(path)) + suffix))
         else:
             pending.extend((child, ()) for child in node.iter_child_nodes())

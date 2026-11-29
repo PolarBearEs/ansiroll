@@ -1268,6 +1268,15 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
     ("{% set vars_map = lookup('vars', 'vars') %}", "vars_map.label", {"selected.txt"}),
     ("{% set vars_list = query('vars', 'vars') %}{% set vars_map = vars_list[0] %}",
      "vars_map[selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
+    ("{% set rows = query('vars', 'vars') %}{% set i = 0 %}{% set index = i %}",
+     "rows[index].label", {"selected.txt"}),
+    ("{% if selected_key == 'nested' %}{% set rows = query('vars', 'vars') %}"
+     "{% else %}{% set rows = [] %}{% endif %}{% set i = 0 %}",
+     "rows[i].label", {"selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set chosen = mapping.get('nested') %}",
+     "chosen.text", {"nested.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set cloned = dict(mapping) %}",
+     "cloned.nested.text", {"nested.txt", "selected.txt"}),
 ])
 def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, assignment, member, captured):
     playbook = """
@@ -1288,6 +1297,46 @@ def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path,
     expression = assignment + "{{ 'kept' if " + member + " | int == 13 else missing | mandatory }}"
     path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
         "files/" + name: "inert fixture\n" for name in ("selected.txt", "nested.txt", "other.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == captured
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves the magic vars lookup")
+@pytest.mark.parametrize(("call", "captured"), [
+    pytest.param("mapping.values()", {"red.txt", "blue.txt"}, id="values"),
+    pytest.param("mapping.items()", {"red.txt", "blue.txt"}, id="items"),
+    pytest.param("rows[i].values()", {"red.txt", "blue.txt"}, id="query-values"),
+    pytest.param("mapping.copy()", {"red.txt", "blue.txt"}, id="copy"),
+    pytest.param("dict(mapping)", {"red.txt", "blue.txt"}, id="dict"),
+    pytest.param("mapping.get('red')", {"red.txt"}, id="get"),
+    pytest.param("mapping.get('nested').unseen", {"hidden.txt"}, id="get-member"),
+    pytest.param("mapping.keys()", set(), id="keys"),
+    pytest.param("mapping.values() if false else []", set(), id="unreachable-values"),
+])
+def test_legacy_setup_captures_file_lookups_from_magic_vars_iteration(tmp_path, call, captured):
+    assignment = ("{% set mapping = lookup('vars', 'vars') %}"
+                  "{% set rows = query('vars', 'vars') %}{% set i = 0 %}")
+    expression = assignment + "{% set unused = " + call + " %}ok"
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    red: "{{ lookup('file', 'red.txt') | length }}"
+    blue: "{{ lookup('file', 'blue.txt') | length }}"
+    nested:
+      unseen: "{{ lookup('file', 'hidden.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("red.txt", "blue.txt", "hidden.txt")
     })
     plays, _ = parse_playbook(str(path))
     files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
