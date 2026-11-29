@@ -1160,6 +1160,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
                              "DEFAULT_ALLOW_UNSAFE_LOOKUPS", "STRING_TYPE_FILTERS"))
     if core_version >= (2, 19):
         config_names.add("DISPLAY_TRACEBACK")
+    else:
+        config_names.add("DEFAULT_NULL_REPRESENTATION")
     controller_config = _controller_config_values(config_names)
     if core_version < (2, 19) and controller_config.get("DEFAULT_JINJA2_NATIVE") is True:
         from jinja2.nativetypes import NativeEnvironment
@@ -6242,6 +6244,11 @@ def _execution_keyword(task, keyword, *, node_key=None):
 
     key = node_key or keyword
     value = getattr(task, keyword, None)
+    if (keyword == "diff" and value is None and _core_version() >= (2, 17)
+            and task._get_parent_attribute(keyword) is None):
+        # Copy uses the task's diff flag directly starting in 2.17.
+        # An unset flag can also resolve to None when compiling outside the CLI.
+        value = False
     if isinstance(value, _AppliedExecutionFlag):
         binding = _execution_omit_fallback(value, keyword=keyword, task=task)
         result = {key: binding}
@@ -6255,13 +6262,14 @@ def _execution_keyword(task, keyword, *, node_key=None):
             return {key: None, "check_mode_null": True}
     value = _tag_untrusted(value)
     result = {key: value}
-    if keyword == "check_mode" and isinstance(value, str):
+    if keyword in ("check_mode", "diff") and isinstance(value, str):
         try:
             inherited = task._get_parent_attribute(keyword, omit=True)
         except TypeError:
             inherited = Sentinel
         if inherited is Sentinel:
-            result[key + "_on_omit"] = "invocation"
+            if keyword == "check_mode":
+                result[key + "_on_omit"] = "invocation"
         elif isinstance(inherited, _AppliedExecutionFlag):
             result[key + "_on_omit"] = _execution_omit_fallback(inherited)
         elif _core_version() < (2, 19):
