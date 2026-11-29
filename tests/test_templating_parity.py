@@ -100,6 +100,44 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+def test_ordinary_inline_blocks_preserve_output_types(tmp_path, monkeypatch, use_strategy, native):
+    if MODERN_TEMPLATING and not native:
+        pytest.skip("Core 2.19 and later always uses native templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ [sequence, mapping, flag, number, absent, converted, conditional,
+          captured, multiline, mixed_literal, suffix] | to_json }}
+      vars:
+        sequence: '{% set v = [1, 2] %}{{ v }}'
+        mapping: '{% set v = {"answer": 7} %}{{ v }}'
+        flag: '{% set v = true %}{{ v }}'
+        number: '{% set v = 7 %}{{ v }}'
+        absent: '{% set v = none %}{{ v }}'
+        converted: '{% set v = [1, 2] %}{{ v | string }}'
+        conditional: '{% if flag %}{{ [1, 2] }}{% endif %}'
+        captured: '{% set v %}{{ [1, 2] }}{% endset %}{{ v }}'
+        multiline: |
+          {% set v = [1, 2] %}
+          {{ v }}
+        mixed_literal: >-
+          {% set v = "['x', true]" %}{{ v }}
+        suffix: '{% set v = [1, 2] %}{{ v }}!'
+""", use_strategy=use_strategy)
+    assert [json.loads(message) for message in messages] == [[
+        [1, 2], {"answer": 7}, True, 7 if native else "7", None if native else "",
+        "[1, 2]", [1, 2], [1, 2], [1, 2], "['x', true]" if native else ["x", True], "[1, 2]!",
+    ]]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
 def test_now_alias_respects_native_templating(tmp_path, monkeypatch, use_strategy, native):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
     if not MODERN_TEMPLATING:

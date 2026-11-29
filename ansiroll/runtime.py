@@ -3630,6 +3630,64 @@ def _finalize_text_segment(context, value):
     return _concretize(value)
 
 
+def _finalize_inline_block_segment(context, value):
+    value = _finalize_text_segment(context, value) if _legacy_templating() else _concretize(value)
+    if context.eval_ctx.autoescape:
+        return str(jinja2.runtime.escape(value))
+    # Key-view output has its own compatibility rules.
+    return str(value) if isinstance(value, KeysView) else value
+
+
+def _legacy_inline_text_as_data(text):
+    if not (text.startswith(("{", "[")) or text in ("True", "False")):
+        return text
+
+    import ast
+
+    class JsonLiteralNames(ast.NodeTransformer):
+        values = {"true": True, "false": False, "null": None}
+
+        def visit_Name(self, node):
+            if node.id in self.values:
+                return ast.copy_location(ast.parse(repr(self.values[node.id]), mode="eval").body, node)
+            return node
+
+    try:
+        parsed = JsonLiteralNames().visit(ast.parse(text, mode="eval"))
+        value = ast.literal_eval(parsed)
+    except (TypeError, ValueError, SyntaxError, MemoryError, RecursionError):
+        return text
+    return _mark_unsafe(value, condition_text=isinstance(text, _UntrustedConditionValue))
+
+
+def _early_legacy_inline_text(ctx):
+    config = ctx.get("__ansiroll_controller_config") or {}
+    return not _core_at_least(2, 13) and config.get("DEFAULT_JINJA2_NATIVE") is not True
+
+
+def _concat_legacy_inline_block(nodes, native):
+    parts = list(nodes)
+    if not parts:
+        return None if native else ""
+    if len(parts) == 1:
+        value = parts[0]
+        if native:
+            return _finalize_legacy_native_text(value, "")
+        if isinstance(value, _LegacyNativeText):
+            return value
+    text = "".join(map(str, parts))
+    if any(isinstance(part, _UntrustedConditionValue) for part in parts):
+        text = _UntrustedConditionValue(text)
+    if native:
+        return _finalize_legacy_native_text(text, "")
+    return _legacy_inline_text_as_data(text)
+
+
+def _concat_modern_inline_block(nodes):
+    value = _concat_file_output(nodes)
+    return list(value) if isinstance(value, tuple) else value
+
+
 class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
@@ -4171,7 +4229,7 @@ def _finalize_file_value(value, *, preserve_omit=False):
     return _fail_on_undef(value)
 
 
-class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
+class _NativeOutputCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
         self.writeline("concat = environment.concat")
@@ -4182,7 +4240,7 @@ class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
         return super()._output_child_to_const(node, frame, finalize)
 
 
-class _ConditionalKeywordCodeGenerator(_ConditionalCodeGenerator, _KeywordCodeGenerator):
+class _ConditionalNativeOutputCodeGenerator(_ConditionalCodeGenerator, _NativeOutputCodeGenerator):
     pass
 
 
@@ -4344,6 +4402,7 @@ class _Templater:
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
+        self._inline_block_environments = {}
         self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
@@ -4900,6 +4959,31 @@ class _Templater:
                     pending.extend(value)
         return False
 
+    def _inline_block_environment(self, env, ctx, lazy_names):
+        legacy = _legacy_templating()
+        config = ctx.get("__ansiroll_controller_config") or {}
+        native = config.get("DEFAULT_JINJA2_NATIVE") is True
+        string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)) if legacy else None
+        key = (env, native, string_filters)
+        if key not in self._inline_block_environments:
+            inline_env = env.overlay()
+            inline_env.keep_trailing_newline = False
+            inline_env.trim_blocks = True
+            if legacy and _early_legacy_inline_text(ctx):
+                inline_env.concat = "".join
+            else:
+                pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                inline_env.finalize = pass_context(_finalize_inline_block_segment)
+                inline_env.code_generator_class = (
+                    _ConditionalNativeOutputCodeGenerator if lazy_names else _NativeOutputCodeGenerator)
+                if legacy:
+                    inline_env.filters = _LegacyNativeFilters(env.filters, string_filters)
+                    inline_env.concat = partial(_concat_legacy_inline_block, native=native)
+                else:
+                    inline_env.concat = _concat_modern_inline_block
+            self._inline_block_environments[key] = inline_env
+        return self._inline_block_environments[key]
+
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
@@ -4925,7 +5009,7 @@ class _Templater:
                 keyword_env.concat = _concat_keyword_segments
                 keyword_env.finalize = _concretize
                 keyword_env.code_generator_class = (
-                    _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
+                    _ConditionalNativeOutputCodeGenerator if lazy_names else _NativeOutputCodeGenerator)
                 self._keyword_environments[env] = keyword_env
             env = self._keyword_environments[env]
         if file_newline is not None:
@@ -4954,8 +5038,12 @@ class _Templater:
         if (not legacy_header and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
+        inline_block = (expr is None and file_newline is None and check_mode_template is None and not loop_control
+                        and not ctx.get(_TEMPLATE_FILE_TEXT) and _core_at_least(2, 10) and "{%" in text)
+        if inline_block:
+            env = self._inline_block_environment(env, ctx, lazy_names)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
-        template_key = (text, *template_options)
+        template_key = (text, env)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
@@ -5015,6 +5103,8 @@ class _Templater:
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
                     result = _concat_keyword_segments(tmpl.generate(ctx))
+                elif inline_block:
+                    result = env.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
@@ -5027,6 +5117,18 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if inline_block and isinstance(result, str) and not isinstance(result, _Omit):
+                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
+                if missing > 0:
+                    result = type(result)(result + "\n" * missing)
+                if _early_legacy_inline_text(ctx):
+                    config = ctx.get("__ansiroll_controller_config") or {}
+                    filters = "|".join(map(re.escape, config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)))
+                    # Through Core 2.12 the authored filter prevents parsing the
+                    # finished text. Later Core observes the rendered marker.
+                    explicit_text = filters and re.match(r".*?\|\s*(?:%s)(?:\([^|]*\))?\s*\)?\s*}}" % filters, text)
+                    if not explicit_text:
+                        result = _legacy_inline_text_as_data(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if native_bare or (legacy_loop_control and expr is None

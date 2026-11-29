@@ -561,7 +561,10 @@ def test_legacy_vars_copy_iteration_and_direct_reads_share_mutations(monkeypatch
                 "{% set entry = (copied.items() | selectattr('0', 'equalto', 'payload') | first)[1] %}"
                 "{% set changed = entry.update(added=2) %}{% set appended = entry.nested.append(3) %}"
                 "{{ [copied.payload.added, payload.nested, entry] | " + filter_name + " }}")
-    assert json.loads(runtime.template(template, runtime._task_ctx(task, {}))) == [
+    result = runtime.template(template, runtime._task_ctx(task, {}))
+    if filter_name == "to_json":
+        result = json.loads(result)
+    assert result == [
         2, [1, 3], {"added": 2, "child": literal, "nested": [1, 3]},
     ]
 
@@ -1209,7 +1212,7 @@ class FilterModule:
         "dict": "{{ {'values': hostvars.h.values()} | dump_hostvars }}",
         "hostvars_copy": ("{% set snapshot = hostvars.h.copy() %}"
                           "{% set unused = snapshot.update({'values': hostvars.h.values()}) %}"
-                          "{{ snapshot | dump_hostvars }}"),
+                          "{{ snapshot | dump_hostvars | string }}"),
     }
     result = json.loads(runtime.template(templates[container], ctx))
     values = result if container == "list" else result["values"]
@@ -1217,7 +1220,8 @@ class FilterModule:
     assert "value/tail" in values
 
 
-def test_custom_jinja_tests_receive_hostvars_lists_without_loading_other_bindings():
+def test_custom_jinja_tests_receive_hostvars_lists_without_loading_other_bindings(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     hostvars = {"h": {"original": 17}, "other": {"value": 23}}
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": hostvars})
     runtime.templater.register_plugins([{"kind": "test", "name": "python_list", "source": """
@@ -1238,10 +1242,11 @@ class TestModule:
     expression = ("{% set snapshot = hostvars.h.copy() %}"
                   "{% set unused = snapshot.update({'nested': hostvars.other.values()}) %}"
                   "{{ snapshot is nested_list }}")
-    assert runtime.template(expression, ctx) == "True"
+    assert runtime.template(expression, ctx) is True
 
 
-def test_custom_filter_leaves_unread_hostvars_entries_lazy():
+def test_custom_filter_leaves_unread_hostvars_entries_lazy(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": {"h": {"original": 17}}})
     runtime.templater.register_plugins([{"kind": "filter", "name": "original", "source": """
 class FilterModule:
@@ -1253,7 +1258,7 @@ class FilterModule:
     template = ("{% set snapshot = hostvars.h.copy() %}"
                 "{% set unused = snapshot.update({'nested': hostvars.h.values()}) %}"
                 "{{ snapshot | original_hostvar }}")
-    assert runtime.template(template, runtime._task_ctx(task, {})) == "17"
+    assert runtime.template(template, runtime._task_ctx(task, {})) == 17
 
 
 @pytest.mark.parametrize("method", ["values", "items"])
@@ -1310,7 +1315,8 @@ class FilterModule:
     ("{% if false %}{% block selected %}{{ hostvars.h.values()[0] }}{% endblock %}{% endif %}"
      "{{ self.selected | invoke_callback }}"),
 ], ids=["macro", "recursive_loop", "block"])
-def test_custom_filter_jinja_callback_keeps_hostvars_entries_lazy(template):
+def test_custom_filter_jinja_callback_keeps_hostvars_entries_lazy(monkeypatch, template):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": {"h": {"original": 17}}})
     runtime.templater.register_plugins([{"kind": "filter", "name": "invoke", "source": """
 class FilterModule:
@@ -1321,7 +1327,7 @@ class FilterModule:
     task = _task("1", "Invoke a Jinja callback from a filter", "debug", loop=["sample"],
                  vars={"unused": "{{ lookup('unused') }}/tail"})
     result = runtime.template(template, runtime._task_ctx(task, {"item": "sample"}))
-    assert result == "17"
+    assert result == 17
 
 
 def test_custom_filter_lookahead_keeps_filtered_loop_predicates_lazy():
@@ -1502,7 +1508,7 @@ def test_json_preserves_independently_mutated_list_views(filter_name):
     expression = ("{% set a = data['values'] %}{% set b = data['values'] %}"
                   "{% set unused = a.append(2) %}{{ [a, b] | " + filter_name + " }}")
     result = runtime.template(expression, {"data": {"values": [1]}})
-    assert json.loads(result) == [[1, 2], [1]]
+    assert (json.loads(result) if isinstance(result, str) else result) == [[1, 2], [1]]
 
 
 def test_template_writes_nested_hostvars_entries(monkeypatch):
