@@ -3529,6 +3529,8 @@ def _type_debug(value):
     if isinstance(value, _DeferredFileError):
         return ("CapturedExceptionMarker" if value._undefined_exception is _CapturedTemplateError
                 else "UndefinedMarker")
+    if type(value) is _CapturedUndefined:
+        return jinja2.StrictUndefined.__name__
     if (not isinstance(value, _LegacyNativeUnsafeText)
             and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):

@@ -1586,6 +1586,15 @@ def test_template_does_not_repeat_lookup_after_a_render_error(text):
     assert calls == ["source"]
 
 
+@pytest.mark.parametrize("version", ["2.18.20", "2.21.1"])
+def test_inline_undef_keeps_strict_undefined_type_name(monkeypatch, version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    templater = Runtime({}, "", {}).templater
+    assert templater.render_string("{{ undef() | type_debug }}", {}) == "StrictUndefined"
+
+
 @pytest.mark.parametrize("alias,format_expression,message", [
     ("{{ [missing] }}", "{'mode': nested_alias}.values().copy()", "missing"),
     ("{{ {'key': [missing]} }}", "{'mode': nested_alias}.items().copy()", "missing"),
