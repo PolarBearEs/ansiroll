@@ -4528,7 +4528,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     baked, meta = {}, {}
     alternate_meta = {}
     claimed = set()
-    skipped = []
+    skipped = {}
     deferred_duplicates = {}
     blockers, shadowed, source_roots = {}, {}, []
     contents = {}
@@ -4591,7 +4591,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
         root_blocks, root_files = {}, {}
         source_roots.append((root_dirs, root_aliases, root_blocks, root_files))
         if not prefix and not is_subdir:
-            skipped.append((base, root_index))
+            skipped[root_index] = base
             continue
         alias_candidates = set()
         if suffix and root_aliases:
@@ -4657,11 +4657,16 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                     blockers.setdefault(rel, set()).add(root_index)
                     continue
                 alternate = rel in claimed
-                if alternate and rel not in shadowed and rel not in traversal_duplicates:
-                    # Traversal can select this root via a different path than
-                    # the normalized path whose payload Ansible reads.
+                follows_skipped_source = any(
+                    stat.S_ISREG(_role_source_mode(os.path.join(earlier_base, rel)) or 0)
+                    for earlier_base in skipped.values()
+                )
+                if follows_skipped_source or (alternate and rel not in shadowed and rel not in traversal_duplicates):
+                    # A traversal route can reach a later root even when the
+                    # normalized name resolves in an earlier root.
+                    claimed.add(rel)
                     root_files[rel] = None
-                    deferred_duplicates.setdefault(rel, []).append((root_index, full))
+                    deferred_duplicates.setdefault(rel, []).append((root_index, full, follows_skipped_source))
                     continue
                 bake_source(full, rel, root_index, alternate)
     assets, metadata, direct, linked_payloads = _bake_linked_role_sources(task, basedir, subdir, src, meta, contents)
@@ -4695,7 +4700,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             checked_dirs.add((base, os.path.dirname(path)))
             bake_source(path, rel, root_index, alternate=True)
     wanted = {os.path.basename(rel) for rel in wanted_paths}
-    for base, root_index in skipped:
+    for root_index, base in skipped.items():
         if not wanted:
             break
         root_dirs, root_aliases, root_blocks, root_files = source_roots[root_index]
@@ -4748,12 +4753,13 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     directory_names = [{os.path.basename(path) for path in dirs | aliases.keys()}
                        for dirs, aliases, _, _ in source_roots] if literal_directories else []
     for rel, candidates in deferred_duplicates.items():
-        for root_index, full in candidates:
+        for root_index, full, follows_skipped_source in candidates:
             directories_here, aliases_here, blocks_here, files_here = source_roots[root_index]
             if literal_directories and not literal_directories <= directory_names[root_index]:
                 continue
             earlier_covers_route = any(
-                (rel in blocks_before or rel in files_before)
+                (rel in files_before if follows_skipped_source else rel in blocks_before or rel in files_before)
+                and (not follows_skipped_source or earlier_index in skipped)
                 and (not trees[earlier_index][-1] or trees[root_index][-1])
                 and directories_here <= directories_before
                 and aliases_here == aliases_before
@@ -4764,16 +4770,16 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 for earlier_index, (directories_before, aliases_before, blocks_before, files_before)
                 in enumerate(source_roots[:root_index])
             )
-            if rel in shadowed or not earlier_covers_route:
+            if not earlier_covers_route or (rel in shadowed and not follows_skipped_source):
                 bake_source(full, rel, root_index, alternate=True)
     baked.update(assets)
     meta.update(metadata)
-    if not baked and not direct:
+    if not baked and not direct and not shadowed:
         return False
     node["_baked"] = baked
     meta.update(alternate_meta)
     by_path = {details["fullpath"]: key for key, details in meta.items()}
-    for base, root_index in skipped:
+    for root_index, base in skipped.items():
         root_files = source_roots[root_index][3]
         for rel in root_files:
             root_files[rel] = by_path.get(os.path.abspath(os.path.join(base, rel)))

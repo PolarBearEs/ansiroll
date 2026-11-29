@@ -3575,7 +3575,7 @@ def test_dynamic_src_does_not_bake_a_file_shadowed_by_an_unbaked_dir(tmp_path):
         "roles/a/conf.j2": "role root",
         "templates/conf.j2": "playbook templates",
     })
-    assert "conf.j2" not in task["_baked"]
+    assert "playbook templates" not in task["_baked"].values()
     _ansible(playbook, tmp_path)
     assert dest.read_text() == "role root"
 
