@@ -4566,6 +4566,44 @@ def test_inherited_conditions_are_evaluated_at_each_task(tmp_path):
     assert recap == ("6", "0", "0", "2", "1", "1", "5")
 
 
+@pytest.mark.parametrize(("action", "use_strategy"), [
+    ("include_tasks: child.yml", False),
+    ("include_role: {name: child}", False),
+    ("include_tasks: child.yml", True),
+], ids=["standalone-tasks", "standalone-role", "strategy-tasks"])
+@pytest.mark.parametrize(("items", "count"), [
+    ("[]", 0),
+    pytest.param("[first, second]", 2, marks=pytest.mark.skipif(
+        Version(__version__) < Version("2.11"), reason="Ansible 2.10 register covered separately")),
+], ids=["empty", "all-skipped"])
+def test_skipped_include_loop_aggregate_failed_key(tmp_path, monkeypatch, action, use_strategy, items, count):
+    if use_strategy:
+        monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+    child = "- debug: {msg: unexpected included body}\n"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: ITEMS
+      when: false
+      register: selected
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ [selected.failed | default('absent'), selected.skipped, selected.changed,
+              selected.results | length] | join('/') | lower }}
+""".replace("ACTION", action).replace("ITEMS", items), {
+        "child.yml": child,
+        "roles/child/tasks/main.yml": child,
+    }, use_strategy=use_strategy)
+    failed = "false" if Version(__version__) >= Version("2.21") else "absent"
+    assert messages == [f"{failed}/true/false/{count}"]
+    assert recap == ("1", "0", "0", "0", "1", "0", "0")
+
+
 @pytest.mark.parametrize("action", [
     "include_tasks: included.yml", "include_role: {name: r}",
 ], ids=["tasks", "role"])
@@ -4638,6 +4676,41 @@ def test_dynamic_include_when_uses_loop_item(tmp_path, action):
         "roles/r/tasks/main.yml": '- debug: {msg: "{{ item }}"}\n',
     })
     assert messages == ["allowed", "second"]
+
+
+@pytest.mark.parametrize(("action", "use_strategy"), [
+    ("include_tasks: child.yml", False),
+    ("include_role: {name: child}", False),
+    ("include_tasks: child.yml", True),
+], ids=["standalone-tasks", "standalone-role", "strategy-tasks"])
+def test_mixed_include_loop_register_failed_keys(tmp_path, monkeypatch, action, use_strategy):
+    if use_strategy:
+        monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "1")
+    child = '- debug: {msg: "ran {{ item }}"}\n'
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: [first, filtered, last]
+      when: item != 'filtered'
+      register: selected
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          failed keys: {{ [selected.failed | default('absent'),
+                           selected.results[0].failed | default('absent'),
+                           selected.results[1].failed | default('absent'),
+                           selected.results[2].failed | default('absent')] | join('/') | lower }}
+""".replace("ACTION", action), {
+        "child.yml": child,
+        "roles/child/tasks/main.yml": child,
+    }, use_strategy=use_strategy)
+    failed = "false" if Version(__version__) >= Version("2.21") else "absent"
+    assert messages == ["ran first", "ran last", "failed keys: " + "/".join([failed] * 4)]
+    assert recap[3:5] == ("0", "0")
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.11"),
@@ -4727,6 +4800,36 @@ def test_outer_rescue_drops_partial_include_bodies_but_keeps_handlers(tmp_path):
         "roles/role_probe/handlers/main.yml": "- name: included handler\n  debug: {msg: handler ran}\n",
     })
     assert messages == ["handler ran"]
+
+
+@pytest.mark.parametrize("action", [
+    "include_tasks: included.yml", "include_role: {name: r}",
+], ids=["tasks", "role"])
+def test_include_loop_register_preserves_aggregate_skipped_key(tmp_path, action):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ACTION
+      loop: [first, skip, last]
+      when: item != 'skip'
+      register: mixed
+    - ACTION
+      loop: [first, last]
+      register: successful
+    - debug:
+        msg: "mixed skipped={{ mixed.skipped | default('missing') | lower }}"
+    - debug:
+        msg: "successful skipped={{ successful.skipped | default('missing') | lower }}"
+""".replace("ACTION", action), {
+        "included.yml": '- debug: {msg: "{{ item }}"}\n',
+        "roles/r/tasks/main.yml": '- debug: {msg: "{{ item }}"}\n',
+    })
+    skipped = "false" if Version("2.11") <= Version(__version__) < Version("2.21") else "missing"
+    assert messages == [
+        "first", "last", "first", "last",
+        f"mixed skipped={skipped}", f"successful skipped={skipped}",
+    ]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="older cores merge loop metadata into item status")
