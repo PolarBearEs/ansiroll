@@ -494,12 +494,12 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if position >= positional and name not in supplied:
                 binding.sources.add(value)
 
-    def bound_sources(sources, resolved):
+    def bound_sources(sources, resolved, *, follow_branches=False):
         pending = list(sources)
         seen = set()
         while pending:
             source = pending.pop()
-            if id(source) in seen:
+            if id(source) in seen or id(source) in unreachable:
                 continue
             seen.add(id(source))
             if isinstance(source, nodes.Name):
@@ -507,11 +507,17 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 pending.extend(bindings.get(id(source), {}).get(source.name, ()))
             elif source in resolved:
                 pending.extend(resolved[source])
+            elif follow_branches and isinstance(source, nodes.CondExpr):
+                pending.extend((source.expr1, source.expr2))
+            elif follow_branches and isinstance(source, (nodes.And, nodes.Or)):
+                selected = value_branches.get(id(source)) if value_branches is not None else None
+                pending.extend((source.left, source.right) if selected is None else (selected,))
             else:
                 yield source
 
     def macro_targets(sources, resolved):
-        return {source for source in bound_sources(sources, resolved) if isinstance(source, nodes.Macro)}
+        return {source for source in bound_sources(sources, resolved, follow_branches=True)
+                if isinstance(source, nodes.Macro)}
 
     def record_macro_call(call, names):
         if not isinstance(call.node, nodes.Name):

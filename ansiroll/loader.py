@@ -1256,7 +1256,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     from .runtime import (_FactKeyTemplate, _LateMacroLookupBinding, _UNRESOLVED_SELECTOR_KEY, _WHOLE_CONDITIONAL_TEMPLATE,
-                          _selector_local_values, _selector_scope, _setup_builtin_lookup,
+                          _selector_scope, _setup_builtin_lookup,
                           _template_file_options, _template_newline_sequence, _template_task_only_args)
 
     if trusted_only:
@@ -1291,27 +1291,50 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return _UNRESOLVED_SELECTOR_KEY
         return literal_scalar(node)
 
-    def literal_concatenation(node, bindings):
-        # Form only complete authored strings. A runtime operand could move
-        # a delimiter or quote, so its neighboring pieces are not templates.
-        pending = [node]
-        parts = []
-        while pending:
-            part = pending.pop()
-            if isinstance(part, nodes.Concat):
-                pending.extend(reversed(part.nodes))
-                continue
-            if isinstance(part, nodes.Name):
-                local = bindings.get(id(part), {})
-                value = _selector_local_values({part.name: local.get(part.name, ())}, bindings)[part.name]
-            else:
-                value = literal_scalar(part)
-            if value is _UNRESOLVED_SELECTOR_KEY:
-                return None
-            parts.append(str(value))
-        return "".join(parts)
+    def literal_concatenations(node, analysis, text_limit, macro_options):
+        # Reuse the finite value walk for each operand. Join only complete
+        # strings so runtime operands cannot change what counts as a template.
+        cached = {}
+        active = set()
 
-    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False, template_text=False):
+        def expand(concat):
+            if concat in cached:
+                return cached[concat]
+            if concat in active or len(active) >= 64:
+                return ()
+            active.add(concat)
+            try:
+                segments = []
+                for part in concat.nodes:
+                    choices = {}
+                    for candidate, required in values((part,), analysis, trace=True, macro_options=macro_options):
+                        scalar = literal_scalar(candidate)
+                        if scalar is not _UNRESOLVED_SELECTOR_KEY:
+                            alternatives = ((str(scalar), frozenset()),)
+                        elif isinstance(candidate, nodes.Concat):
+                            alternatives = expand(candidate)
+                        else:
+                            continue
+                        for text, decisions in alternatives:
+                            merged = merge_projection_decisions(required, decisions)
+                            if merged is not None:
+                                choices[text, merged] = None
+                                if len(choices) == 64:
+                                    break
+                        if len(choices) == 64:
+                            break
+                    if not choices:
+                        cached[concat] = ()
+                        return ()
+                    segments.append(tuple(choices))
+                cached[concat] = bounded_projections(segments, [], text_limit=text_limit)
+                return cached[concat]
+            finally:
+                active.remove(concat)
+
+        return expand(node)
+
+    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False, text_limit=None):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
         bindings, unreachable, value_branches = analysis
         empty = frozenset()
@@ -1376,12 +1399,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 for pair in node.items:
                     pending.extend(((pair.key, (), decisions), (pair.value, (), decisions)))
             else:
-                if template_text and isinstance(node, nodes.Concat):
-                    text = literal_concatenation(node, bindings)
-                    if text is None:
-                        continue
-                    node = nodes.Const(text)
-                yield (node, decisions) if trace else node
+                if text_limit is not None and isinstance(node, nodes.Concat):
+                    for text, required in literal_concatenations(node, analysis, text_limit, macro_options):
+                        merged = merge_projection_decisions(decisions, required)
+                        if merged is not None:
+                            result = nodes.Const(text)
+                            yield (result, merged) if trace else result
+                else:
+                    yield (node, decisions) if trace else node
 
     def merge_projection_decisions(first, second):
         if any((name, not value) in first for name, value in second):
@@ -1458,7 +1483,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 segments.append(((unknown, empty),))
         return combine(segments)
 
-    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False):
+    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False, text_limit=None):
         # Limit viable prefixes at each step. Filtering a Cartesian product
         # after generation would still visit exponentially many conflicts.
         outputs = [("", required)]
@@ -1472,6 +1497,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 candidates = product(outputs, choices)
             extended = {}
             for (prefix, decisions), (suffix, required) in candidates:
+                if text_limit is not None and len(prefix) + len(suffix) > text_limit:
+                    continue
                 merged = merge_projection_decisions(decisions, required)
                 if merged is not None:
                     extended[prefix + suffix, merged] = None
@@ -1508,13 +1535,17 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         false_guard = re.compile(r"\b(?:false|False)\b")
 
         def viable_conjunction(segments):
-            # When the entire prefix consists of literal conjunctions, leave
-            # the lookup reachable by selecting the non-blocking arms first.
+            # Keep fixed syntax intact. Of the arms that emit literal guards,
+            # prefer the ones that leave the authored call reachable. The
+            # parser still evaluates the entire resulting expression.
             result = []
             for choices in segments:
-                if any(not conjunction.fullmatch(text) for text, _ in choices):
+                if len(choices) == 1:
+                    result.append(choices)
+                elif all(conjunction.fullmatch(text) for text, _ in choices):
+                    result.append(tuple(choice for choice in choices if not false_guard.search(choice[0])))
+                else:
                     return None
-                result.append(tuple(choice for choice in choices if not false_guard.search(choice[0])))
             return result
 
         # Witness one compatible projection per authored call before spending
@@ -1537,13 +1568,12 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         def prefix_projections(index, seed):
             text, required = seed
-            spread = conjunctions[index] is None
-            prefixes = bounded_projections(segments[:index], [], required=required, spread=spread)
-            if spread:
-                # Give both ends a turn before other retries consume the cap.
-                order = (rank // 2 if rank % 2 == 0 else -1 - rank // 2 for rank in range(len(prefixes)))
-                prefixes = [prefixes[index] for index in order]
-            for prefix, decisions in prefixes:
+            prefixes = bounded_projections(segments[:index], [], required=required, spread=True)
+            # A witness may be blocked by the fixed syntax. Give both ends
+            # of the fallback sample a turn before other retries consume it.
+            for rank in range(len(prefixes)):
+                position = rank // 2 if rank % 2 == 0 else -1 - rank // 2
+                prefix, decisions = prefixes[position]
                 tail = complete(segments[index + 1:], decisions)
                 if tail is not None:
                     suffix, selected = tail
@@ -1690,7 +1720,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         if isinstance(expansion, nodes.Dict):
                             inputs.extend(pair.value for pair in expansion.items)
                 if allowed_terms is None:
-                    for arg in values(inputs, analysis, containers=True, macro_options=True, template_text=True):
+                    # Bound synthesized text as well as the number of
+                    # alternatives when a chain of aliases repeats an operand.
+                    for arg in values(inputs, analysis, containers=True, macro_options=True,
+                                      text_limit=64 * len(source)):
                         if isinstance(arg, nodes.Const) and _is_templated(arg.value):
                             templates.append((arg.value, env, False, first_term_only or rebound, None))
                 if (not call.args or not isinstance(call.args[0], nodes.Const)

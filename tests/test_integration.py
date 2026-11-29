@@ -478,6 +478,22 @@ def test_controller_lookup_names_finds_a_viable_conjunction_prefix(guard_count):
     assert names == {"env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set()}
 
 
+@pytest.mark.parametrize(("fixed", "reachable"), [("(1 == 1) and ", True), ("(1 == 0) and ", False)])
+def test_controller_lookup_names_keeps_fixed_text_when_selecting_viable_guards(fixed, reachable):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first_guard = "{% if pre_0 %}false and {% else %}true and {% endif %}"
+    mid_guard = "{% if pre_INDEX %}true and {% else %}(true) and {% endif %}"
+    last_guard = "{% if pre_6 %}true and {% else %}false and {% endif %}"
+    choice = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
+              "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
+    suffix = ("{% if tail_a %} and true{% else %} and (true){% endif %}"
+              "{% if tail_b %} and true{% else %} and (true){% endif %}")
+    source = fixed + first_guard + "".join(mid_guard.replace("INDEX", str(index)) for index in range(1, 6))
+    names = _controller_lookup_names(_lookup_expression_source(source + last_guard + choice + suffix))
+    assert names == {"env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"} if reachable else set(), "config": set()}
+
+
 @pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
 def test_controller_lookup_names_correlates_repeated_flags_in_an_overflow_projection(inline):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
@@ -682,17 +698,65 @@ def test_controller_lookup_names_uses_nested_macro_bindings_at_invocation(call, 
     assert _controller_lookup_names(source + call) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
 
 
+@pytest.mark.parametrize(("test", "expected"), [
+    ("flag", {"SYNTHETIC_READ", "SYNTHETIC_OTHER"}),
+    ("true", {"SYNTHETIC_READ"}),
+    ("false", {"SYNTHETIC_OTHER"}),
+], ids=["both-arms", "true-arm", "false-arm"])
+def test_controller_lookup_names_replays_conditional_aliases_inside_nested_macros(test, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% macro outer() %}
+      {% macro inner() %}{% set reader = read if CONDITION else other %}{{ reader() }}{% endmacro %}
+      {{ inner() }}
+    {% endmacro %}
+    {% macro read(fallback="{{ lookup('env', 'SYNTHETIC_READ') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}
+    {% macro other(fallback="{{ lookup('env', 'SYNTHETIC_OTHER') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}
+    {{ outer() }}"""
+    assert _controller_lookup_names(source.replace("CONDITION", test)) == {
+        "env": expected | {"SYNTHETIC_MISS"}, "config": set(),
+    }
+
+
 @pytest.mark.parametrize(("prefix", "default", "expected"), [
     ("", "SOURCE ~ '-suffix'", {"SYNTHETIC_SECONDARY"}),
     ("{% set alias = SOURCE %}", "'prefix-' ~ (alias ~ '-suffix')", {"SYNTHETIC_SECONDARY"}),
+    ("{% set fallback = SOURCE ~ '-suffix' %}", "fallback ~ '-tail'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set first = SOURCE ~ '-suffix' %}{% set second = first ~ '-middle' %}",
+     "second ~ '-tail'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set fallback = SOURCE ~ runtime_value %}", "fallback ~ '-tail'", set()),
     ("", "SOURCE ~ runtime_value", set()),
-], ids=["literal", "literal-alias", "unknown-operand"])
+], ids=["literal", "literal-alias", "assigned", "chained", "assigned-unknown", "unknown-operand"])
 def test_controller_lookup_names_joins_finite_concatenated_defaults(prefix, default, expected):
     from ansiroll.loader import _controller_lookup_names
 
     source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=" + default + ") }}"
     source = source.replace("SOURCE", '"{{ lookup(\'env\', \'SYNTHETIC_SECONDARY\') }}"')
     assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+def test_controller_lookup_names_correlates_concatenated_default_branches():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% set first = "{{ lookup('env', 'SYNTHETIC_LEFT" if choose else "{{ lookup('env', 'SYNTHETIC_RIGHT" %}
+       {% set last = "_ON') }}" if choose else "_OFF') }}" %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=first ~ last) }}"""
+    assert _controller_lookup_names(source) == {
+        "env": {"SYNTHETIC_MISS", "SYNTHETIC_LEFT_ON", "SYNTHETIC_RIGHT_OFF"}, "config": set(),
+    }
+
+
+def test_controller_lookup_names_bounds_growth_of_concatenated_aliases():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% set repeated = "{{ lookup('env', 'SYNTHETIC_REPEATED') }}" %}"""
+    source += "{% set repeated = repeated ~ repeated %}" * 40
+    source += "{{ lookup('env', 'SYNTHETIC_MISS', default=repeated ~ '-tail') }}"
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_MISS"}, "config": set()}
 
 
 @pytest.mark.parametrize(("prefix", "default", "expected"), [
