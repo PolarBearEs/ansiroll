@@ -29,6 +29,7 @@ import time
 import hashlib
 import re
 import shlex
+from collections import ChainMap
 from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
@@ -73,7 +74,15 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
+
+
+class _OmittedApplyBecome:
+    """Keep the inherited default while deferring inventory lookup to the task."""
+
+    def __init__(self, fallback):
+        self.fallback = fallback
 
 
 def _rendered_number(value, source, ctx):
@@ -91,7 +100,8 @@ def _vars_snapshot(ctx):
     excluded = {"vars", "__ansiroll_controller_config", "__ansiroll_controller_env",
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
-                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE}
+                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
+                _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -232,6 +242,7 @@ _LOCALHOST_NAMES = ("localhost", "127.0.0.1", "::1")
 _NO_CONDITIONAL_LIST = object()
 _MISSING_VARS_FILE_INPUT = object()
 _UNRESOLVED_SELECTOR_KEY = object()
+_NO_LOOP_LABEL = object()
 
 
 class _UnsafeTemplate(str):
@@ -244,6 +255,72 @@ class _UntrustedConditionValue(str):
 
 class _TrustedAsTemplateValue(str):
     """A string produced by set_fact and trusted for later templating."""
+
+
+class _AuthoredNativeFactText(_TrustedAsTemplateValue):
+    """A template member parsed from a literal in an authored set_fact argument."""
+
+
+class _LegacyNativeText(str):
+    """Legacy Core string filter output protected from native conversion."""
+
+
+class _LegacyNativeUnsafeText(_LegacyNativeText, _UntrustedConditionValue):
+    """String filter output retaining legacy unsafe provenance."""
+
+
+class _TypePreservingLegacyNativeUnsafeText(_LegacyNativeUnsafeText):
+    """Finalized unsafe output whose string operations retain the marker."""
+
+    def __str__(self):
+        return self
+
+    def __iter__(self):
+        return (type(self)(character) for character in str.__iter__(self))
+
+    def __reversed__(self):
+        return self[::-1]
+
+    def __radd__(self, other):
+        if not isinstance(other, str):
+            return NotImplemented
+        return type(self)(str.__add__(other, self))
+
+    def __rmod__(self, other):
+        if not isinstance(other, str):
+            return NotImplemented
+        return type(self)(str.__mod__(other, self))
+
+
+def _preserve_legacy_unsafe_string_type(method):
+    @wraps(method)
+    def call(value, *args, **kwargs):
+        result = method(value, *args, **kwargs)
+        if isinstance(result, str):
+            return type(value)(result)
+        if isinstance(result, (list, tuple)):
+            return type(result)(type(value)(part) for part in result)
+        return result
+    return call
+
+
+for _legacy_string_method in (
+        "__add__", "__format__", "__getitem__", "__mod__", "__mul__", "__repr__", "__rmul__",
+        "capitalize", "casefold", "center", "expandtabs", "format", "format_map", "join", "ljust",
+        "lower", "lstrip", "partition", "removeprefix", "removesuffix", "replace", "rjust", "rpartition",
+        "rsplit", "rstrip", "split", "splitlines", "strip", "swapcase", "title", "translate", "upper", "zfill",
+):
+    if hasattr(str, _legacy_string_method):
+        setattr(_TypePreservingLegacyNativeUnsafeText, _legacy_string_method,
+                _preserve_legacy_unsafe_string_type(getattr(str, _legacy_string_method)))
+
+
+def _legacy_native_text(value, unsafe=False):
+    if not unsafe:
+        return _LegacyNativeText(value)
+    if _legacy_unsafe_preserves_type():
+        return _TypePreservingLegacyNativeUnsafeText(value)
+    return (_LegacyNativeUnsafeText if _core_at_least(2, 11) else _UntrustedConditionValue)(value)
 
 
 class _UnsafeText(str):
@@ -281,8 +358,8 @@ def _decode_included_var(value):
     return value
 
 
-def _looks_templated(value):
-    return isinstance(value, str) and ("{{" in value or "{%" in value)
+def _looks_templated(value, *, comments=False):
+    return isinstance(value, str) and ("{{" in value or "{%" in value or comments and "{#" in value)
 
 
 def _selector_local_values(names, bindings, variables=None):
@@ -912,7 +989,8 @@ def _mark_unsafe_key(key, **options):
 
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
-                 preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False):
+                 preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False,
+                 preserve_native_text=False):
     """Deep-copy `value`, marking template-looking strings as never-templated."""
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
         return value
@@ -922,13 +1000,17 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         return value
     if reject_vault and isinstance(value, dict) and dict.keys(value) == {"__ansiroll_vault__"}:
         raise ValueError("The variable contains an undecryptable variable")
+    if isinstance(value, _LegacyNativeText):
+        return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
+    if isinstance(value, _AuthoredNativeFactText):
+        return value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
             return _UntrustedConditionValue(value)
-        if _looks_templated(value) and not isinstance(value, _NO_TEMPLATE):
+        if _looks_templated(value, comments=True) and not isinstance(value, _NO_TEMPLATE):
             return _UnsafeText(value)
         return value
-    if isinstance(value, (dict, list, tuple, _HostVarEntries, _RawSnapshotMapping, _RawSnapshotList)):
+    if isinstance(value, (dict, list, tuple, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList)):
         if _seen is None:
             _seen = {}
         # Keep source containers alive because lazy views create temporary
@@ -947,28 +1029,32 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
                 items = dict.items(value)
             for key, item in items:
                 marked_key = _mark_unsafe_key(
-                    key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views, reject_vault=reject_vault)
+                    key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views,
+                    reject_vault=reject_vault, preserve_native_text=preserve_native_text)
                 out[marked_key] = _mark_unsafe(item, _seen, preserve_included_vars, condition_text, preserve_views,
-                                               preserve_lookup_hostvars, reject_vault)
+                                               preserve_lookup_hostvars, reject_vault, preserve_native_text)
             return out
-        if isinstance(value, (list, _HostVarEntries, _RawSnapshotList)):
+        if isinstance(value, (list, _LazyMappingEntries, _RawSnapshotList)):
             out = []
             _seen[id(value)] = (value, out)
-            items = iter(value) if isinstance(value, (_LazyTplList, _HostVarEntries, _RawSnapshotList)) else list.__iter__(value)
+            items = iter(value) if isinstance(value, (_LazyTplList, _LazyMappingEntries, _RawSnapshotList)) else list.__iter__(value)
             out.extend(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                    preserve_lookup_hostvars, reject_vault) for v in items)
+                                    preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in items)
             return out
         return tuple(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                  preserve_lookup_hostvars, reject_vault) for v in value)
+                                  preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in value)
     return value
 
 
 def _registered_result(task, result, current=True):
     action = (task.get("action") or "").rsplit(".", 1)[-1]
+    result = _result_with_module_fields(result)
     if action == "synchronize":
         result = _without_delegated_metadata(result)
     return _RegisteredResult(
-        _mark_unsafe(result, preserve_included_vars=action == "include_vars", condition_text=True), current)
+        _mark_unsafe(result, preserve_included_vars=action == "include_vars", condition_text=True,
+                     preserve_native_text=action in ("set_fact", "include_vars", "include_tasks", "include_role")),
+        current)
 
 
 def _without_delegated_metadata(result):
@@ -982,6 +1068,8 @@ def _without_delegated_metadata(result):
 def _decode_frozen_value(value):
     """Decode a value from the compiler's frozen-vars section."""
     if isinstance(value, dict):
+        if "native_text" in value:
+            return _legacy_native_text(*value["native_text"])
         if "mapping" in value:
             return {_decode_frozen_value(k): _decode_frozen_value(v)
                     for k, v in value["mapping"]}
@@ -997,7 +1085,9 @@ def _decode_frozen_value(value):
 
 
 def _trust_set_fact_value(value):
-    if isinstance(value, (_FactKeyTemplate,) + _NO_TEMPLATE):
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return _legacy_native_text(value, unsafe=True)
+    if isinstance(value, (_FactKeyTemplate, _LegacyNativeText, _AuthoredNativeFactText) + _NO_TEMPLATE):
         return value
     if isinstance(value, str):
         return _TrustedAsTemplateValue(value)
@@ -1019,6 +1109,108 @@ def _trust_set_fact_value(value):
 _HIGH_VARS_KEY = "__ansiroll_high_vars__"
 _INCLUDE_PARAMS_KEY = "__ansiroll_include_params__"
 _RESCUE_FACT_NAMES = frozenset(("ansible_failed_task", "ansible_failed_result"))
+
+# Core 2.21 imports these fields from action output into its structured result.
+# Export-only fields become structured only when the executor writes them.
+_ACTION_RESULT_FIELDS = frozenset((
+    "changed", "failed", "unreachable", "skipped", "warnings", "deprecations",
+    "ansible_facts", "exception", "finished", "msg", "rc", "diff",
+    "ansible_job_id", "ansible_stats", "_ansible_no_log",
+    "_ansible_verbose_always", "_ansible_verbose_override",
+))
+
+
+class _ExecutorResult(dict):
+    def __init__(self, result, executor_fields=()):
+        super().__init__(result)
+        self.executor_fields = set(executor_fields)
+        self.module_fields = {}
+
+    def set_executor_field(self, key, value):
+        if key in self and key not in self.executor_fields and _core_at_least(2, 21):
+            self.module_fields[key] = self[key]
+        self[key] = value
+        self.executor_fields.add(key)
+
+
+def _result_with_module_fields(result):
+    module_fields = getattr(result, "module_fields", None)
+    return {**result, **module_fields} if module_fields else result
+
+
+def _public_loop_metadata(extended):
+    # Neighboring items can have a different no_log setting, including
+    # iterations whose no_log has yet to be evaluated.
+    return {key: value for key, value in extended.items()
+            if key not in ("allitems", "previtem", "nextitem")}
+
+
+class _LoopItem:
+    def __init__(self, name, value, index_name, index, extended):
+        self.name = name
+        self.value = value
+        self.index_name = index_name
+        self.index = index
+        self.extended = extended
+
+    def variables(self, *, for_result=False):
+        if _core_at_least(2, 21):
+            out = {"ansible_loop_var": self.name}
+            # UnifiedTaskResult exports the configured index name before the
+            # item binding. TaskContext adds it after the item binding.
+            if for_result and self.index_name:
+                out["ansible_index_var"] = self.index_name
+            if not for_result or self.value is not None:
+                out[self.name] = self.value
+            if self.index_name:
+                if not for_result:
+                    out["ansible_index_var"] = self.index_name
+                out[self.index_name] = self.index
+        else:
+            out = {self.name: self.value, "ansible_loop_var": self.name}
+            if self.index_name:
+                out[self.index_name] = self.index
+                out["ansible_index_var"] = self.index_name
+        if self.extended is not None:
+            out["ansible_loop"] = self.extended
+        return out
+
+    def public(self):
+        if self.extended is None:
+            return self
+        return _LoopItem(self.name, self.value, self.index_name, self.index,
+                         _public_loop_metadata(self.extended))
+
+
+class _LoopItemResult(dict):
+    def __init__(self, result, extended):
+        super().__init__(result)
+        self.extended = extended if self.get("ansible_loop") is extended else None
+
+
+def _loop_item_result(result, item):
+    bindings = item.variables(for_result=True)
+    executor_fields = getattr(result, "executor_fields", ())
+    if not _core_at_least(2, 21):
+        projected = {**result, **bindings}
+        projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
+        if "_ansible_item_label" in result:
+            projected["_ansible_item_label"] = result["_ansible_item_label"]
+    else:
+        projected = {**result, **{key: value for key, value in bindings.items()
+                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
+        projected.update(getattr(result, "module_fields", {}))
+    return _LoopItemResult(projected, item.extended)
+
+
+def _public_loop_result(result):
+    entries = result.get("results")
+    if not isinstance(entries, list) or not any(getattr(entry, "extended", None) for entry in entries):
+        return result
+    return {**result, "results": [
+        {**entry, "ansible_loop": _public_loop_metadata(entry.extended)}
+        if getattr(entry, "extended", None) else entry for entry in entries
+    ]}
 
 
 def _with_high_vars(overlay, values):
@@ -1103,17 +1295,20 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
-def _fail_on_undef(value):
-    """Raise the captured error of any Undefined nested in a value."""
+def _fail_on_undef(value, *, allow_missing=False):
+    """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
         for k, v in value.items():
-            _fail_on_undef(k)
-            _fail_on_undef(v)
-    elif isinstance(value, (list, tuple, _HostVarEntries)):
+            _fail_on_undef(k, allow_missing=allow_missing)
+            _fail_on_undef(v, allow_missing=allow_missing)
+    elif isinstance(value, (list, tuple, _LazyMappingEntries)):
         for v in value:
-            _fail_on_undef(v)
+            _fail_on_undef(v, allow_missing=allow_missing)
     elif _is_undef(value):
-        value._fail_with_undefined_error()
+        if allow_missing:
+            _raise_captured_template_error(value)
+        else:
+            value._fail_with_undefined_error()
     return value
 
 
@@ -1136,7 +1331,7 @@ def _debug_var_value(value):
                 return "<< error %d - %s >>" % (error_count, ex)
         if isinstance(v, dict):
             return {k: replace(x) for k, x in v.items()}
-        if isinstance(v, (list, tuple, _HostVarEntries)):
+        if isinstance(v, (list, tuple, _LazyMappingEntries)):
             return [replace(x) for x in v]
         return v
 
@@ -1386,6 +1581,94 @@ def _f_to_uuid(v, namespace="361E6D51-FAEC-444A-9079-341386DA8E2E"):
     return str(uuid.uuid5(uuid.UUID(namespace), _to_text_str(v)))
 
 
+_STRPTIME_OFFSET_PATTERN = r"(?P<z>[+-]\d\d:?[0-5]\d(?::?[0-5]\d(?:\.\d{1,6})?)?|Z)"
+
+
+def _f_to_datetime(string, format="%Y-%m-%d %H:%M:%S"):
+    if (_is_undef(string) or _is_undef(format)) and _core_at_least(2, 19):
+        return string if _is_undef(string) else format
+    names = globals().get("_INJECTED_TIMEZONE_NAMES")
+    zone = re.search(r"(?<!%)(?:%%)*%Z", format) if names else None
+    if zone is not None:
+        from _strptime import TimeRE
+
+        time_re = TimeRE()
+        time_re["Z"] = "(?P<Z>%s)" % "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+        if sys.version_info < (3, 7):
+            time_re["z"] = _STRPTIME_OFFSET_PATTERN
+        match = time_re.compile(format).match(string)
+        if match is None or match.end() != len(string):
+            raise ValueError("time data %r does not match format %r" % (string, format))
+        # UTC is accepted by every agent. %Z is informational unless the
+        # format also contains a numeric offset, in which case it names it.
+        start, end = match.span("Z")
+        value = _strptime_on_agent(string[:start] + "UTC" + string[end:], format)
+        if value.tzinfo is not None:
+            value = value.replace(tzinfo=_dt.timezone(value.utcoffset(), match.group("Z")))
+        return value
+    return _strptime_on_agent(string, format)
+
+
+def _strptime_on_agent(string, format):
+    # Python < 3.7 recognizes only a compact numeric offset for %z.
+    if sys.version_info < (3, 7):
+        directive = re.search(r"(?<!%)(?:%%)*%z", format)
+        if directive is not None:
+            result = _strptime_with_legacy_offset(string, format, directive)
+            if result is not None:
+                return result
+            raise ValueError("time data %r does not match format %r" % (string, format))
+    return _dt.datetime.strptime(string, format)
+
+
+def _strptime_with_legacy_offset(string, format, directive):
+    from _strptime import TimeRE
+
+    # Match the complete format with modern %z width before validating the
+    # selected spelling. Locale-sensitive directives use the local parser.
+    time_re = TimeRE()
+    time_re["z"] = _STRPTIME_OFFSET_PATTERN
+    match = time_re.compile(format).match(string)
+    if match is None or match.end() != len(string):
+        return None
+    token = match.group("z")
+    if token == "z":
+        return None
+    if token == "Z":
+        compact, seconds, micros = "+0000", 0, 0
+    else:
+        offset_fields, _, fraction = token.partition(".")
+        colon = offset_fields[3] == ":"
+        digits = offset_fields.replace(":", "")
+        if len(digits) == 7 and (colon and len(offset_fields) != 9 or not colon and ":" in offset_fields):
+            return None
+        compact = digits[:5]
+        seconds = int(digits[5:] or "0")
+        micros = int(fraction.ljust(6, "0"))
+
+    marker = "\0"
+    while marker in string or marker in format:
+        marker += "\0"
+    pattern = format[:directive.end() - 2] + marker + format[directive.end():] + " %z"
+    start, end = match.span("z")
+    value = _dt.datetime.strptime(string[:start] + marker + string[end:] + " " + compact, pattern)
+    if seconds or micros:
+        raise ValueError("Python before 3.7 cannot represent a UTC offset with seconds or fractions")
+    return value
+
+
+def _initialize_time_locale(name=""):
+    if not _core_at_least(2, 14):
+        return
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_TIME, name)
+    except locale.Error:
+        # The target may not have the locale installed.
+        pass
+
+
 def _f_unique(seq):
     out = []
     for x in seq or []:
@@ -1397,7 +1680,7 @@ def _f_unique(seq):
 def _f_flatten(seq, levels=None):
     out = []
     for x in seq or []:
-        if isinstance(x, (list, tuple, _HostVarEntries, _RawSnapshotList)):
+        if isinstance(x, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
             if levels is None or levels > 0:
                 out.extend(_f_flatten(x, None if levels is None else levels - 1))
             else:
@@ -1448,7 +1731,7 @@ def _yaml_plain(v, memo=None, key_memo=None):
         memo, key_memo = {}, {}
     if isinstance(v, str):
         return "".join([v]) if type(v) is not str else v
-    if not isinstance(v, (dict, list, tuple, _HostVarEntries, _RawSnapshotMapping, _RawSnapshotList)):
+    if not isinstance(v, (dict, list, tuple, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList)):
         return v
     # Lazy wrappers are rebuilt on every access; key them by the raw
     # container they wrap so recursion through them is still detected, plus
@@ -1522,7 +1805,7 @@ def _view_json_options(options):
     options = dict(options)
 
     def expand(value, fallback):
-        if isinstance(value, (_HostVarEntries, _RawSnapshotList)):
+        if isinstance(value, (_LazyMappingEntries, _RawSnapshotList)):
             return list(value)
         if isinstance(value, _RawSnapshotMapping):
             return dict(value)
@@ -1616,6 +1899,8 @@ _ANSIBLE_FILTERS = {
     "hash": _f_hash,
     "checksum": lambda v: _f_hash(v, "sha1"),
     "to_uuid": _f_to_uuid,
+    "to_datetime": _f_to_datetime,
+    "ansible.builtin.to_datetime": _f_to_datetime,
     "unique": _f_unique,
     "union": _f_union,
     "intersect": _f_intersect,
@@ -1865,20 +2150,23 @@ def _query(name, *args, **kwargs):
 
 def _lazy_container(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
     if isinstance(value, dict):
-        return _LazyTplDict(value, rt, ctx, dynamic, origin, task_vars)
+        return _LazyTplDict(value, rt, ctx, dynamic, origin, task_vars, delegated=delegated)
     if isinstance(value, list):
         return _LazyTplList(value, rt, ctx, dynamic, origin, task_vars, delegated=delegated)
     return value
 
 
-def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False):
+def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, cache_block_members=False):
     if isinstance(value, _DelegatedTemplateValue):
         return value.resolve()
     if isinstance(value, _TaskHostVars) and isinstance(ctx, _PlayVarScope):
         return _TaskHostVarView(value, ctx)
+    if isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member:
+        return value
     if isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic:
         # Dynamic containers resolve their members in the task's context.
-        return _lazy_wrap(value._raw, rt, ctx, task_vars=value._task_vars)
+        return _lazy_wrap(value._raw, rt, ctx, task_vars=value._task_vars,
+                          cache_block_members=_is_deferred_block_var(value) and _core_at_least(2, 19))
     if isinstance(value, _UntrustedConditionValue):
         return rt.templater._observe_untrusted(value)
     if task_vars and type(value) is str and _looks_templated(value):
@@ -1898,7 +2186,11 @@ def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False):
     if task_vars and isinstance(ctx, _PlayVarScope) and isinstance(value, (dict, list)):
         key = id(value)
         if key not in ctx.task_containers:
-            ctx.task_containers[key] = _lazy_container(value, rt, ctx, dynamic, origin, task_vars)
+            container = _lazy_container(value, rt, ctx, dynamic, origin, task_vars)
+            if cache_block_members:
+                container = _container_snapshot(container, inventory=False)
+                container._cache_block_members = True
+            ctx.task_containers[key] = container
         return ctx.task_containers[key]
     return _lazy_container(value, rt, ctx, dynamic, origin, task_vars)
 
@@ -1913,13 +2205,18 @@ def _observe_container_value(value, rt, render_ctx):
 
 
 def _read_lazy_member(container, value):
+    if container._lookup_member:
+        if isinstance(value, _DelegatedTemplateValue):
+            value = value.resolve()
+        return container._rt.templater._observe_untrusted(value)
     ctx = container._render_ctx()
     binding = getattr(container, "_task_binding", None)
     if binding is not None:
         ctx.active_task_bindings.append(binding)
     try:
         resolved = _lazy_wrap(value, container._rt, ctx, container._dynamic,
-                              container._origin, container._task_vars)
+                              container._origin, container._task_vars,
+                              cache_block_members=getattr(container, "_cache_block_members", False))
     finally:
         if binding is not None:
             ctx.active_task_bindings.pop()
@@ -1935,7 +2232,9 @@ def _read_lazy_member(container, value):
 class _LazyTplDict(dict):
     """A vars container whose values render only when accessed."""
 
-    def __init__(self, raw, rt, ctx, dynamic=False, origin=None, task_vars=False):
+    _lookup_member = False
+
+    def __init__(self, raw, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
         dict.__init__(self, raw)
         self._raw = raw
         self._rt = rt
@@ -1944,6 +2243,8 @@ class _LazyTplDict(dict):
         self._origin = ctx if origin is None else origin
         self._dynamic = dynamic
         self._task_vars = task_vars
+        self._written_keys = set()
+        self._check_materialized_members = delegated and _core_at_least(2, 19)
 
     def _render_ctx(self):
         if not self._dynamic:
@@ -1954,7 +2255,10 @@ class _LazyTplDict(dict):
         return ctx
 
     def __getitem__(self, k):
-        return self._read_member(dict.__getitem__(self, k))
+        return self._resolve(k, dict.__getitem__(self, k))
+
+    def _resolve(self, key, value):
+        return self._read_member(value)
 
     def _read_member(self, value):
         return _read_lazy_member(self, value)
@@ -1966,21 +2270,50 @@ class _LazyTplDict(dict):
             return default
 
     def pop(self, key, *default):
-        if key in self:
-            return self._mutation_value(key, dict.pop(self, key, *default))
-        return dict.pop(self, key, *default)
+        if len(default) > 1 or key not in self:
+            return dict.pop(self, key, *default)
+        original = dict.__getitem__(self, key)
+        value = self._mutation_value(key, original)
+        if key in self and dict.__getitem__(self, key) is original:
+            del self[key]
+        return value
 
     def popitem(self):
-        key, value = dict.popitem(self)
-        return self._rt.templater._observe_untrusted(key), self._mutation_value(key, value)
+        if not self:
+            return dict.popitem(self)
+        keys = dict.keys(self)
+        key = next(reversed(keys)) if sys.version_info >= (3, 8) else tuple(keys)[-1]
+        return self._rt.templater._observe_untrusted(key), self.pop(key)
+
+    def __delitem__(self, key):
+        dict.__delitem__(self, key)
+        self._written_keys.discard(key)
+
+    def clear(self):
+        dict.clear(self)
+        self._written_keys.clear()
+
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, key, value)
+        self._written_keys.add(key)
+
+    def update(self, *args, **kwargs):
+        writes = dict(*args, **kwargs)
+        dict.update(self, writes)
+        self._written_keys.update(writes)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
 
     def setdefault(self, key, default=None):
         if key in self:
             return self._mutation_value(key, dict.__getitem__(self, key))
-        return dict.setdefault(self, key, default)
+        self[key] = default
+        return default
 
     def _mutation_value(self, key, value):
-        if self._task_vars:
+        if key not in self._written_keys:
             return self._read_member(value)
         return _observe_container_value(value, self._rt, self._render_ctx)
 
@@ -1990,10 +2323,29 @@ class _LazyTplDict(dict):
         return KeysView(self)
 
     def items(self):
-        return [(k, self[k]) for k in self]
+        return self._entries(include_keys=True)
 
     def values(self):
-        return [self[k] for k in dict.keys(self)]
+        return self._entries(include_keys=False)
+
+    def _entries(self, *, include_keys):
+        if (not isinstance(self, _HostVarView)
+                and (self._check_materialized_members or self._rt.templater._resolving_delegated_file_value)):
+            keys = self if include_keys else dict.keys(self)
+            return self._delegated_entries(keys, include_keys=include_keys)
+        entries = _LazyMappingEntries(self, include_keys=include_keys)
+        converted = self._rt.templater._custom_plugin_args
+        return _custom_plugin_arg(entries, converted) if converted is not None else entries
+
+    def _delegated_entries(self, keys, *, include_keys):
+        entries = []
+        for key in keys:
+            value = self[key]
+            if _is_undef(value):
+                # Keep the failure at the call result so default can recover.
+                return value
+            entries.append((key, value) if include_keys else value)
+        return entries
 
     def copy(self):
         raw_items = dict.items(self)
@@ -2012,7 +2364,8 @@ class _LazyTplDict(dict):
 
     def __repr__(self):
         # str()/repr() inside a template shows the rendered values.
-        return repr({k: self[k] for k in self})
+        value = {key: self[key] for key in self}
+        return repr(_finalize_file_value(value, preserve_omit=True) if self._check_materialized_members else value)
 
     __str__ = __repr__
 
@@ -2049,12 +2402,13 @@ class _SnapshotBinding:
         return self.source
 
 
-def _inventory_snapshot(value):
+def _container_snapshot(value, *, inventory):
     if type(value) is _LazyTplDict:
         bindings = {key: _SnapshotBinding(source) for key, source in dict.items(value)}
-        return _LazyMappingSnapshot(value, bindings, inventory=True)
+        return _LazyMappingSnapshot(value, bindings, inventory=inventory)
     if type(value) is _LazyTplList:
-        return _LazyListSnapshot(value, [_SnapshotBinding(source) for source in list.__iter__(value)], inventory=True)
+        return _LazyListSnapshot(value, [_SnapshotBinding(source) for source in list.__iter__(value)],
+                                 inventory=inventory)
     return value
 
 
@@ -2063,7 +2417,7 @@ def _read_snapshot_member(container, value):
         def read(source):
             member = _read_lazy_member(container, source)
             if container._inventory_snapshot and type(source) in (dict, list):
-                member = _inventory_snapshot(member)
+                member = _container_snapshot(member, inventory=True)
             return member
 
         value = value.resolve(read)
@@ -2218,7 +2572,10 @@ class _LazyMappingSnapshot(_LazyTplDict):
 
     def __init__(self, source, bindings, *, inventory=False):
         super().__init__(bindings, source._rt, source._render_ctx(), origin=source._origin, task_vars=source._task_vars)
+        self._check_materialized_members = source._check_materialized_members
         self._task_binding = getattr(source, "_task_binding", None)
+        self._cache_block_members = getattr(source, "_cache_block_members", False)
+        self._lookup_member = source._lookup_member
         self._inventory_snapshot = inventory
         if inventory:
             self._raw_view = _RawSnapshotMapping(self)
@@ -2240,12 +2597,12 @@ class _HandlerNameVars(_LazyTplDict):
         _LazyTplDict.__init__(self, raw, rt, ctx)
         self._resolving = set()
 
-    def __getitem__(self, key):
+    def _resolve(self, key, value):
         if key in self._resolving:
             return _captured("Recursive loop detected in handler name variable: %s" % key)
         self._resolving.add(key)
         try:
-            return _LazyTplDict.__getitem__(self, key)
+            return super()._resolve(key, value)
         finally:
             self._resolving.remove(key)
 
@@ -2270,14 +2627,31 @@ def _is_deferred_block_var(value):
 class _DelegatedTemplateValue:
     """Read an agent variable or container member once, on demand."""
 
-    def __init__(self, load):
+    def __init__(self, load, *, legacy_source=None):
         self._load = load
+        self.legacy_source = legacy_source
 
     def resolve(self):
         if self._load is not None:
             self._value = self._load()
             self._load = None
         return self._value
+
+
+_CONTROLLER_VAULT_ERROR = "could not serialize selected vars file value: Vault value is undecryptable"
+
+
+class _UnavailableControllerVaultError(VarsFilesError):
+    pass
+
+
+class _UnavailableControllerVault(_DelegatedTemplateValue):
+    def __init__(self):
+        super().__init__(self._unavailable)
+
+    @staticmethod
+    def _unavailable():
+        raise _UnavailableControllerVaultError(_CONTROLLER_VAULT_ERROR)
 
 
 class _LoopVarsSnapshot(dict):
@@ -2395,7 +2769,7 @@ class _PlayVarView(dict):
         if self._preserve_legacy_sources and not _core_at_least(2, 19):
             for key, value in snapshot.items():
                 if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)):
-                    if self._loop_snapshot:
+                    if self._loop_snapshot or isinstance(value, _PlayVarTemplate):
                         self._templates[key] = value
                     self[key] = str(value)
         if "vars" in snapshot and not isinstance(snapshot["vars"], _PlayVarView):
@@ -2407,6 +2781,9 @@ class _PlayVarView(dict):
     def _read_variable(self, key, value):
         if key == "vars":
             return value
+        source = self._templates.get(key, value)
+        if isinstance(source, _PlayVarTemplate) and _legacy_templating():
+            return _UnsafeText(source)
         if not self._loop_snapshot:
             return self.scope.templater.resolve_variable(key, self.scope[key], self.scope, strict=self.scope.strict)
         value = self._templates.get(key, value)
@@ -2470,11 +2847,45 @@ class _LookupHostVars(_LazyTplDict):
                 view = value.copy()
                 view._resolved_values = {}
                 view._mark_lookup_data = True
+                view._lookup_seen = {}
                 return view
-            return _mark_unsafe(value)
+            return _mark_lookup_member(value, hostvars._rt, hostvars._ctx, {})
 
         sources = {host: _DelegatedTemplateValue(lambda host=host: read(host)) for host in hostvars}
         super().__init__(sources, hostvars._rt, hostvars._render_ctx())
+
+
+def _mark_lookup_member(value, rt, ctx, seen):
+    """Mark hostvars data as each member is read by the template."""
+    if id(value) in seen:
+        return seen[id(value)][1]
+
+    if isinstance(value, dict):
+        def defer(key, binding):
+            def read():
+                member = value._resolve(key, binding) if isinstance(value, _LazyTplDict) else binding
+                return _mark_lookup_member(member, rt, ctx, seen)
+
+            return _DelegatedTemplateValue(read)
+
+        result = _LazyTplDict({_mark_unsafe(key): defer(key, binding)
+                              for key, binding in dict.items(value)}, rt, ctx)
+    elif isinstance(value, list):
+        def defer(binding):
+            def read():
+                member = value._read_member(binding) if isinstance(value, _LazyTplList) else binding
+                return _mark_lookup_member(member, rt, ctx, seen)
+
+            return _DelegatedTemplateValue(read)
+
+        result = _LazyTplList([defer(binding) for binding in list.__iter__(value)], rt, ctx, delegated=True)
+    elif isinstance(value, tuple):
+        return tuple(_mark_lookup_member(member, rt, ctx, seen) for member in value)
+    else:
+        return _mark_unsafe(value)
+    result._lookup_member = True
+    seen[id(value)] = value, result
+    return result
 
 
 class _HostVarView(_LazyTplDict):
@@ -2487,6 +2898,7 @@ class _HostVarView(_LazyTplDict):
                {key: _SnapshotBinding(value) for key, value in dict.items(self)})
         view = dict.__new__(type(self))
         view.__dict__.update(self.__dict__)
+        view._written_keys = self._written_keys.copy()
         view._raw = raw
         if view._resolved_values is None:
             view._resolved_values = {}
@@ -2511,7 +2923,7 @@ class _HostVarView(_LazyTplDict):
             if binding not in self._resolved_values:
                 result = self._read_host_value(key, source)
                 if self._mark_lookup_data:
-                    result = _mark_unsafe(result)
+                    result = _mark_lookup_member(result, self._rt, self._ctx, self._lookup_seen)
                 self._resolved_values[binding] = source, result
             result = templater._observe_untrusted(self._resolved_values[binding][1])
         converted = templater._custom_plugin_args
@@ -2524,17 +2936,6 @@ class _HostVarView(_LazyTplDict):
 
     def _read_host_value(self, key, value):
         return _read_lazy_member(self, value)
-
-    def items(self):
-        entries = _HostVarEntries(self, include_keys=True)
-        converted = self._rt.templater._custom_plugin_args
-        return _custom_plugin_arg(entries, converted) if converted is not None else entries
-
-    def values(self):
-        entries = _HostVarEntries(self, include_keys=False)
-        converted = self._rt.templater._custom_plugin_args
-        return _custom_plugin_arg(entries, converted) if converted is not None else entries
-
 
 class _TaskHostVarView(_HostVarView):
     """Resolve current-host bindings with hostvars' rendered iteration rules."""
@@ -2565,8 +2966,8 @@ class _TaskHostVarView(_HostVarView):
         return self._resolve(key, value)
 
 
-class _HostVarEntries(MutableSequence):
-    """Keep hostvars entries indexable while rendering only the values read."""
+class _LazyMappingEntries(MutableSequence):
+    """Keep mapping entries indexable while rendering only the values read."""
 
     def __init__(self, mapping, *, include_keys):
         self._mapping = mapping
@@ -2580,7 +2981,16 @@ class _HostVarEntries(MutableSequence):
         if key not in self._entries:
             value = self._mapping._resolve(key, self._sources[key])
             self._entries[key] = (key, value) if self._include_keys else value
-        return self._entries[key]
+        return self._observe_entry(self._entries[key])
+
+    def _observe_entry(self, value):
+        observe = self._mapping._rt.templater._observe_untrusted
+        if self._include_keys and isinstance(value, tuple):
+            for member in value:
+                observe(member)
+        else:
+            observe(value)
+        return value
 
     def _materialize(self):
         if self._values is None:
@@ -2591,13 +3001,22 @@ class _HostVarEntries(MutableSequence):
         return len(self._keys if self._values is None else self._values)
 
     def __iter__(self):
-        if self._values is not None:
-            return iter(self._values)
-        return (self._entry(key) for key in self._keys)
+        index = 0
+        while index < len(self):
+            yield self[index]
+            index += 1
+
+    def __reversed__(self):
+        def iterate(index):
+            while 0 <= index < len(self):
+                yield self[index]
+                index -= 1
+
+        return iterate(len(self) - 1)
 
     def __contains__(self, item):
         if self._values is not None:
-            return item in self._values
+            return super().__contains__(item)
         if not self._include_keys:
             return super().__contains__(item)
         if not isinstance(item, tuple) or len(item) != 2:
@@ -2614,7 +3033,10 @@ class _HostVarEntries(MutableSequence):
 
     def __getitem__(self, index):
         if self._values is not None:
-            return self._values[index]
+            value = self._values[index]
+            if isinstance(index, slice):
+                return [self._observe_entry(entry) for entry in value]
+            return self._observe_entry(value)
         if isinstance(index, slice):
             return [self._entry(key) for key in self._keys[index]]
         return self._entry(self._keys[index])
@@ -2635,7 +3057,7 @@ class _HostVarEntries(MutableSequence):
         self._materialize().sort(key=key, reverse=reverse)
 
     def __add__(self, other):
-        return list(self) + (list(other) if isinstance(other, _HostVarEntries) else other)
+        return list(self) + (list(other) if isinstance(other, _LazyMappingEntries) else other)
 
     def __radd__(self, other):
         return other + list(self)
@@ -2651,12 +3073,12 @@ class _HostVarEntries(MutableSequence):
         return self
 
     def __eq__(self, other):
-        if not isinstance(other, (list, _HostVarEntries)):
+        if not isinstance(other, (list, _LazyMappingEntries)):
             return NotImplemented
         return len(self) == len(other) and _compare_list_members(self, other, operator.eq)
 
     def _compare_order(self, other, compare):
-        if not isinstance(other, (list, _HostVarEntries)):
+        if not isinstance(other, (list, _LazyMappingEntries)):
             return NotImplemented
         return _compare_list_members(self, other, compare)
 
@@ -2718,7 +3140,7 @@ class _DeferredPlayVarView(_ModernPlayVarView):
             if isinstance(value, _SnapshotBinding):
                 def read(source):
                     member = self._resolve_inherited(key, source)
-                    return _inventory_snapshot(member) if type(source) in (dict, list) else member
+                    return _container_snapshot(member, inventory=True) if type(source) in (dict, list) else member
 
                 value = value.resolve(read)
             return self.scope.templater._observe_untrusted(value)
@@ -2729,6 +3151,8 @@ class _DeferredPlayVarView(_ModernPlayVarView):
             return self._read_variable(key, value)
         if key == "vars":
             return value
+        if isinstance(value, _PlayVarTemplate) and _legacy_templating():
+            return _UnsafeText(value)
         if isinstance(value, _PlayVarTemplate) and value is dict.get(self.scope, key):
             return self.scope[key]
         return self.scope.templater.resolve_variable(key, value, self.scope, strict=self.scope.strict)
@@ -2749,6 +3173,8 @@ class _DeferredPlayVarView(_ModernPlayVarView):
         # containers retain their mutations in the snapshot.
         if isinstance(source, (_PlayVarTemplate, _BlockVarTemplate)):
             return str(source)
+        if isinstance(source, _DelegatedTemplateValue) and source.legacy_source is not None:
+            return source.legacy_source
         if isinstance(source, (_TaskVarTemplate, _DelegatedTemplateValue)) or (
                 isinstance(source, (_LazyTplDict, _LazyTplList)) and source._task_vars):
             return self[key]
@@ -2801,6 +3227,8 @@ def _compare_list_members(left, right, compare):
 class _LazyTplList(list):
     """A vars list whose items render only when accessed."""
 
+    _lookup_member = False
+
     def __init__(self, raw, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
         list.__init__(self, raw)
         self._raw = raw
@@ -2834,7 +3262,7 @@ class _LazyTplList(list):
 
     def pop(self, index=-1):
         value = list.pop(self, index)
-        if self._task_vars:
+        if self._task_vars or self._lookup_member:
             return self._read_member(value)
         return _observe_container_value(value, self._rt, self._render_ctx)
 
@@ -2883,7 +3311,7 @@ class _LazyTplList(list):
         return self._compare_order(other, operator.ge, list.__ge__)
 
     def __eq__(self, other):
-        if isinstance(other, _HostVarEntries):
+        if isinstance(other, _LazyMappingEntries):
             return NotImplemented
         if self._compares_resolved_items(other):
             return len(self) == len(other) and _compare_list_members(self, other, operator.eq)
@@ -2913,13 +3341,29 @@ class _LazyTplList(list):
     __rmul__ = __mul__
 
     def index(self, *args):
-        return list(iter(self)).index(*args)
+        if not 1 <= len(args) <= 3:
+            return [].index(*args)
+        value = args[0]
+        start = operator.index(args[1]) if len(args) > 1 else 0
+        stop = operator.index(args[2]) if len(args) > 2 else None
+        initial_length = len(self)
+        index = max(0, initial_length + start) if start < 0 else start
+        if stop is not None and stop < 0:
+            stop += initial_length
+        while index < len(self) and (stop is None or index < stop):
+            member = self[index]
+            if member is value or member == value:
+                return index
+            index += 1
+        raise ValueError("%r is not in list" % (value,))
 
     def count(self, item):
         return list(iter(self)).count(item)
 
     def __repr__(self):
-        return repr(list(iter(self)))
+        value = list(self)
+        return repr(_finalize_file_value(value, preserve_omit=True)
+                    if self._delegated and _core_at_least(2, 19) else value)
 
     __str__ = __repr__
 
@@ -2937,6 +3381,8 @@ class _LazyListSnapshot(_LazyTplList):
         super().__init__(bindings, source._rt, source._render_ctx(), origin=source._origin,
                          task_vars=source._task_vars, delegated=source._delegated)
         self._task_binding = getattr(source, "_task_binding", None)
+        self._cache_block_members = getattr(source, "_cache_block_members", False)
+        self._lookup_member = source._lookup_member
         self._inventory_snapshot = inventory
         if inventory:
             self._raw_view = _RawSnapshotList(self)
@@ -2951,8 +3397,11 @@ class _LazyListSnapshot(_LazyTplList):
         return True
 
     def sort(self, *, key=None, reverse=False):
+        bindings = list.copy(self)
+        resolved = {id(value): self._read_member(value) for value in bindings}
+
         def resolved_key(value):
-            member = self._read_member(value)
+            member = resolved[id(value)] if id(value) in resolved else self._read_member(value)
             return key(member) if key is not None else member
 
         list.sort(self, key=resolved_key, reverse=reverse)
@@ -3041,19 +3490,24 @@ def _jinja_dict(*args, **kwargs):
 def _type_name(value):
     """type_debug: internal wrappers report the builtin type they stand for."""
     for internal, name in ((_LazyTplDict, "dict"), (_PlayVarView, "dict"), (_RawSnapshotMapping, "dict"),
-                           (_LazyTplList, "list"), (_HostVarEntries, "list"), (_RawSnapshotList, "list"),
+                           (_LazyTplList, "list"), (_LazyMappingEntries, "list"), (_RawSnapshotList, "list"),
                            (_LazyTplTuple, "tuple"),
                            (_DeferredVarItems, "ItemsView"), (_DeferredVarValues, "ValuesView")):
         if isinstance(value, internal):
             return name
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return "NativeJinjaUnsafeText"
+    if isinstance(value, _LegacyNativeText):
+        return "NativeJinjaText"
     if type(value) in (_FactKeyTemplate, _UnsafeText, _UnsafeTemplate, _UntrustedConditionValue,
-                       _TrustedAsTemplateValue):
+                       _TrustedAsTemplateValue, _AuthoredNativeFactText):
         return "str"
     return type(value).__name__
 
 
 def _type_debug(value):
-    if (isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
+    if (not isinstance(value, _LegacyNativeUnsafeText)
+            and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
         return "AnsibleUnsafeText"
     return _type_name(value)
@@ -3064,8 +3518,63 @@ def _concretize(value):
     template time, like Ansible's templar does."""
     import types
     if isinstance(value, (types.GeneratorType, map, filter)) or type(value) in (
-            ItemsView, ValuesView, _DeferredVarItems, _DeferredVarValues, _HostVarEntries):
+            ItemsView, ValuesView, _DeferredVarItems, _DeferredVarValues, _LazyMappingEntries):
         return list(value)
+    return value
+
+
+def _contains_datetime_value(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (_dt.date, _dt.time, _dt.timedelta)):
+            return True
+        if type(item) in (dict, list, tuple) and id(item) not in seen:
+            seen.add(id(item))
+            if type(item) is dict:
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            else:
+                pending.extend(item)
+    return False
+
+
+def _legacy_unsafe_preserves_type():
+    # These releases made unsafe text retain its type across string operations.
+    return (_core_at_least(2, 16, 1)
+            or (_core_at_least(2, 15, 7) and not _core_at_least(2, 16))
+            or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
+
+
+def _finalize_legacy_native_text(value, source):
+    import ast
+
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
+    if not isinstance(value, _LegacyNativeText):
+        try:
+            parsed = ast.literal_eval(ast.parse(value, mode="eval"))
+        except (TypeError, ValueError, SyntaxError, MemoryError):
+            pass
+        else:
+            if not isinstance(parsed, str):
+                return _mark_unsafe(parsed, condition_text=isinstance(value, _UntrustedConditionValue))
+            # Starting with Core 2.14.1, native concatenation restores quotes
+            # when a Python literal evaluates to text.
+            if _core_at_least(2, 14, 1):
+                parsed = value[0] + parsed + value[0]
+            value = type(value)(parsed)
+    missing = (len(source) - len(source.rstrip("\n"))) - (len(value) - len(value.rstrip("\n")))
+    if missing > 0:
+        padded = value + "\n" * missing
+        if isinstance(value, _LegacyNativeUnsafeText):
+            if _legacy_unsafe_preserves_type():
+                return _TypePreservingLegacyNativeUnsafeText(padded)
+            return _UntrustedConditionValue(padded)
+        return type(value)(padded) if isinstance(value, _NO_TEMPLATE) else padded
+    if isinstance(value, _LegacyNativeUnsafeText):
+        return _legacy_native_text(value, unsafe=True)
     return value
 
 
@@ -3081,13 +3590,48 @@ def _keyword_omit_value(value, ctx):
     return _KEYWORD_OMIT if isinstance(value, _Omit) and ctx.get(_CHECK_MODE_TEMPLATE) is True else value
 
 
+def _string_filter(value):
+    if isinstance(value, _Omit):
+        # Jinja's string filter preserves str subclasses, but Core's modern
+        # omit sentinel becomes ordinary text when explicitly converted.
+        return "<<Omit>>"
+    return jinja2.filters.FILTERS["string"](value)
+
+
 def _concat_keyword_segments(nodes):
     preserve_none = not _core_at_least(2, 19, 1)
     parts = [_KEYWORD_OMIT if isinstance(part, _Omit) else part
              for part in nodes if preserve_none or part is not None]
     if len(parts) < 2:
         return parts[0] if parts else None
-    return "".join(str(_setup_omit(part)) for part in parts if part is not _KEYWORD_OMIT)
+    return "".join(map(str, _native_output_value(parts)))
+
+
+def _native_output_value(value, plain_strings=False, seen=None):
+    """Materialize the members of a native template segment before stringification."""
+    if seen is None:
+        seen = {}
+    original = value
+    if id(original) in seen:
+        return seen[id(original)][1]
+    value = _concretize(value)
+    if isinstance(value, (KeysView, type({}.keys()))):
+        value = list(value)
+    if isinstance(value, (dict, _RawSnapshotMapping)):
+        result = {
+            (str(key) if plain_strings and isinstance(key, str) else _fail_on_undef(key)):
+            _native_output_value(member, plain_strings, seen)
+            for key, member in value.items()
+            if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT
+        }
+    elif isinstance(value, (list, tuple, _RawSnapshotList)):
+        result = [_native_output_value(member, plain_strings, seen) for member in value
+                  if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT]
+    else:
+        return str(value) if plain_strings and isinstance(value, str) else _fail_on_undef(value)
+    # Lazy containers can create temporary wrappers while materializing members.
+    seen[id(original)] = (original, result)
+    return result
 
 
 def _finalize_text_segment(context, value):
@@ -3141,36 +3685,51 @@ def _jinja_undef(hint=None):
     return _captured(hint or "Mandatory variable has not been overridden", missing=True)
 
 
+def _plugin_list_sorting(value):
+    # CPython hides the contents and sets allocated to -1 during sort.
+    # A callback must see the previous bindings, and refreshing the
+    # temporary list would make Python report a mutation during the sort.
+    return (type(value) is list and sys.implementation.name == "cpython"
+            and value.__sizeof__() < [].__sizeof__())
+
+
 class _PluginInventoryArgument:
-    """Give Python plugins a built-in container and retain its snapshot bindings."""
+    """Give Python plugins a built-in container and retain its lazy bindings."""
 
     def __init__(self, view):
         self.view = view
-        self.value = {} if isinstance(view, _RawSnapshotMapping) else []
+        self.owner = view._owner if isinstance(view, (_RawSnapshotMapping, _RawSnapshotList)) else view
+        self.value = {} if isinstance(self.owner, dict) else []
         self.previous = None
         self.previous_bindings = None
+        self.populating = False
 
-    def populate(self, converted, inventory):
-        if isinstance(self.view, _RawSnapshotMapping):
-            self.value.clear()
-            self.value.update(
-                (key, _custom_plugin_arg(item, converted, inventory)) for key, item in self.view.items()
-            )
-        else:
-            self.value[:] = [_custom_plugin_arg(item, converted, inventory) for item in self.view]
-            self.previous_bindings = list.copy(self.view._owner)
-        self.previous = self.value.copy()
-
-    def write_back(self, sources, restored):
-        if self.previous is None:
+    def populate(self, converted, previous):
+        if self.populating or _plugin_list_sorting(self.value):
             return
-        owner = self.view._owner
-        if isinstance(self.view, _RawSnapshotMapping):
+        self.populating = True
+        try:
+            if isinstance(self.owner, dict):
+                members = {key: _custom_plugin_arg(self.view[key], converted, previous) for key in self.view}
+                self.value.clear()
+                self.value.update(members)
+            else:
+                self.value[:] = [_custom_plugin_arg(item, converted, previous) for item in self.view]
+                self.previous_bindings = list.copy(self.owner)
+            self.previous = self.value.copy()
+        finally:
+            self.populating = False
+
+    def write_back(self, restore):
+        if self.populating or self.previous is None or _plugin_list_sorting(self.value):
+            return
+        owner = self.owner
+        if isinstance(owner, dict):
             if (tuple(self.previous) != tuple(self.value)
                     or any(self.previous[key] is not value for key, value in self.value.items())):
                 members = {
                     key: (dict.__getitem__(owner, key) if key in self.previous and self.previous[key] is value
-                          else _restore_plugin_argument(value, sources, restored))
+                          else restore(value))
                     for key, value in self.value.items()
                 }
                 dict.clear(owner)
@@ -3182,68 +3741,105 @@ class _PluginInventoryArgument:
             members = []
             for value in self.value:
                 retained = bindings.get(id(value))
-                members.append(retained.pop() if retained else _restore_plugin_argument(value, sources, restored))
+                members.append(retained.pop() if retained else restore(value))
             list.__setitem__(owner, slice(None), members)
 
 
-def _restore_plugin_argument(value, sources, restored, *, copies=None):
+def _restore_plugin_argument(value, sources, restored, *, copies=None, previous=None):
     if id(value) in sources:
         return sources[id(value)]
     if copies is not None and id(value) not in copies:
         return value
     if id(value) in restored:
         return restored[id(value)][1]
+    prior = previous.get(id(value)) if previous is not None else None
     if type(value) is dict:
-        result = {} if copies is not None else value
+        result = value
+        if copies is not None:
+            result = prior[1] if prior is not None else {}
         restored[id(value)] = value, result
+        if result is not value:
+            result.clear()
         for key, item in dict.items(value):
-            result[key] = _restore_plugin_argument(item, sources, restored, copies=copies)
+            result[key] = _restore_plugin_argument(item, sources, restored, copies=copies, previous=previous)
         return result
     elif type(value) is list:
-        result = [] if copies is not None else value
+        result = value
+        if copies is not None:
+            result = prior[1] if prior is not None else []
         restored[id(value)] = value, result
-        result[:] = [_restore_plugin_argument(item, sources, restored, copies=copies)
+        result[:] = [_restore_plugin_argument(item, sources, restored, copies=copies, previous=previous)
                      for item in value]
         return result
     elif type(value) is tuple:
-        items = tuple(_restore_plugin_argument(item, sources, restored, copies=copies)
+        items = tuple(_restore_plugin_argument(item, sources, restored, copies=copies, previous=previous)
                       for item in value)
-        if all(item is original for item, original in zip(items, value)):
-            items = value
+        reference = prior[1] if prior is not None else value
+        if all(item is original for item, original in zip(items, reference)):
+            items = reference
         return restored.setdefault(id(value), (value, items))[1]
     return value
 
 
-def _restore_plugin_arguments(converted):
+def _plugin_argument_sources(converted):
+    sources = {id(entry[1]): entry[0] for entry in converted.values()
+               if (len(entry) == 3 and entry[2] is not None)
+               or (len(entry) == 2 and entry[0] is not entry[1] and type(entry[0]) in (dict, list))}
+    sources.update((id(entry[1]), entry[0]) for entry in converted.values()
+                   if isinstance(entry[0], _LazyMappingEntries))
+    return sources
+
+
+def _restore_plugin_arguments(converted, restored, previous=None):
     if converted:
-        entries = [entry[2] for entry in converted.values() if len(entry) == 3]
-        sources = {id(entry.value): entry.view for entry in entries}
+        entries = [entry[2] for entry in converted.values() if len(entry) == 3 and entry[2] is not None]
+        sources = _plugin_argument_sources(converted)
         if sources:
-            restored = {}
+            def restore(value):
+                return _restore_plugin_copy(value, sources, restored, previous)
+
             for entry in entries:
-                entry.write_back(sources, restored)
+                entry.write_back(restore)
             for entry in converted.values():
                 if len(entry) == 2:
-                    _restore_plugin_argument(entry[1], sources, restored)
+                    original, builtin = entry
+                    if _plugin_list_sorting(builtin):
+                        continue
+                    if type(original) is dict and original is not builtin:
+                        original.clear()
+                        original.update((key, restore(item)) for key, item in builtin.items())
+                    elif type(original) is list and original is not builtin:
+                        original[:] = [restore(item) for item in builtin]
+                    else:
+                        _restore_plugin_argument(builtin, sources, restored)
 
 
-def _plugin_result_copies(result, sources):
-    # Find the containers that reach a converted argument, including cycles.
+def _plugin_container_copies(result, needs_conversion, previous=None, *, isolate=False):
+    # Find the containers that reach a value to convert, including cycles.
     parents = {}
     visited = set()
     pending = [result]
+    affected = []
+    mutable = set()
     while pending:
         value = pending.pop()
         identity = id(value)
-        if identity in sources or identity in visited or type(value) not in (dict, list, tuple):
+        if identity in visited:
             continue
         visited.add(identity)
+        if needs_conversion(value):
+            affected.append(identity)
+        if isolate and type(value) in (dict, list):
+            mutable.add(identity)
+        if type(value) not in (dict, list, tuple):
+            continue
         for item in value.values() if type(value) is dict else value:
-            if id(item) in sources or type(item) in (dict, list, tuple):
+            if type(item) in (dict, list, tuple) or needs_conversion(item):
                 parents.setdefault(id(item), set()).add(identity)
                 pending.append(item)
-    copies = set()
-    affected = list(sources.keys() & parents.keys())
+    if isolate and affected:
+        return mutable
+    copies = set() if previous is None else {identity for identity in affected if identity in previous}
     while affected:
         for parent in parents.get(affected.pop(), ()):
             if parent not in copies:
@@ -3252,73 +3848,146 @@ def _plugin_result_copies(result, sources):
     return copies
 
 
-def _restore_plugin_result(result, converted):
+def _restore_plugin_copy(value, sources, restored, previous=None):
+    copies = _plugin_container_copies(
+        value, lambda member: id(member) in sources or previous is not None and id(member) in previous, previous)
+    return _restore_plugin_argument(value, sources, restored, copies=copies, previous=previous)
+
+
+def _restore_plugin_result(result, converted, restored, previous=None):
     if converted:
-        sources = {id(builtin): original for original, builtin, *_ in converted.values()
-                   if isinstance(original, (_RawSnapshotMapping, _RawSnapshotList))}
+        sources = _plugin_argument_sources(converted)
         if sources:
-            return _restore_plugin_argument(result, sources, {}, copies=_plugin_result_copies(result, sources))
+            if restored is None:
+                restored = {}
+            result = _restore_plugin_copy(result, sources, restored, previous)
+            if previous is not None:
+                previous.update(restored)
     return result
 
 
-def _refresh_plugin_arguments(converted):
+def _refresh_plugin_arguments(converted, restored=None):
     # Reuse the containers held by suspended Python code, but read their new
     # contents and bindings from the snapshots after Jinja has run.
-    if converted:
-        inventory = {key: entry[2] for key, entry in converted.items() if len(entry) == 3}
-        if inventory:
-            originals = [entry[0] for entry in converted.values()]
-            converted.clear()
-            for value in originals:
-                _custom_plugin_arg(value, converted, inventory)
+    temporary = set()
+    if converted and (restored or any(len(entry) == 3 and entry[2] is not None for entry in converted.values())):
+        previous = dict(converted)
+        if restored:
+            for builtin, value in restored.values():
+                if builtin is not value and type(value) in (dict, list) and id(value) not in previous:
+                    previous[id(value)] = value, builtin
+                    temporary.add(id(value))
+        converted.clear()
+        # Reading a lazy member can enter Jinja before its containing
+        # argument is fully normalized. Keep its unfinished copy intact.
+        converted.update((key, entry) for key, entry in previous.items()
+                         if len(entry) == 3 and entry[2] is None)
+        for entry in previous.values():
+            _custom_plugin_arg(entry[0], converted, previous)
+    return temporary
 
 
-def _custom_plugin_arg(value, converted, inventory=None):
+def _needs_plugin_container(value):
+    return (isinstance(value, (_RawSnapshotMapping, _RawSnapshotList, _LazyMappingEntries))
+            or isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member)
+
+
+def _custom_plugin_arg(value, converted, previous=None, copies=None):
     if id(value) in converted:
         return converted[id(value)][1]
-    if isinstance(value, _HostVarEntries):
+    prior = previous.get(id(value)) if previous is not None else None
+    if isinstance(value, _LazyMappingEntries):
         entries = value._materialize()
-        converted[id(value)] = value, entries
-        return _custom_plugin_arg(entries, converted, inventory)
-    if isinstance(value, (_RawSnapshotMapping, _RawSnapshotList)):
-        entry = inventory.get(id(value)) if inventory else None
-        if entry is None:
-            entry = _PluginInventoryArgument(value)
+        normalized = prior[1] if prior is not None else []
+        converted[id(value)] = value, normalized
+        converted[id(entries)] = entries, normalized
+        if not _plugin_list_sorting(normalized):
+            normalized[:] = [_custom_plugin_arg(member, converted, previous, copies) for member in entries]
+        return normalized
+    if _needs_plugin_container(value):
+        entry = prior[2] if prior is not None else _PluginInventoryArgument(value)
         converted[id(value)] = value, entry.value, entry
-        entry.populate(converted, inventory)
+        entry.populate(converted, previous)
         return entry.value
     # Hostvars wrappers normalize members when the plugin reads them.
-    if type(value) is dict:
-        converted[id(value)] = value, value
-        for key, item in dict.items(value):
-            normalized = _custom_plugin_arg(item, converted, inventory)
-            if normalized is not item:
-                dict.__setitem__(value, key, normalized)
-    elif type(value) is list:
-        converted[id(value)] = value, value
-        for index, item in enumerate(value):
-            value[index] = _custom_plugin_arg(item, converted, inventory)
-    elif type(value) is tuple:
-        items = tuple(_custom_plugin_arg(item, converted, inventory) for item in value)
+    if type(value) not in (dict, list, tuple):
+        return value
+    if copies is None:
+        copies = _plugin_container_copies(value, _needs_plugin_container)
+    if type(value) is tuple:
+        items = tuple(_custom_plugin_arg(item, converted, previous, copies) for item in value)
         if all(item is original for item, original in zip(items, value)):
             items = value
         # A mutable member can lead back to this tuple during conversion.
         return converted.setdefault(id(value), (value, items))[1]
-    return value
+    if prior is not None and prior[1] is not value:
+        normalized = prior[1]
+    else:
+        normalized = type(value)() if id(value) in copies else value
+    if _plugin_list_sorting(normalized):
+        converted[id(value)] = value, normalized
+        return normalized
+    converted[id(value)] = (value, normalized, None) if normalized is not value else (value, value)
+    if type(value) is dict:
+        if normalized is not value:
+            normalized.clear()
+        for key, item in value.items():
+            normalized[key] = _custom_plugin_arg(item, converted, previous, copies)
+    else:
+        normalized[:] = [_custom_plugin_arg(item, converted, previous, copies) for item in value]
+    converted[id(value)] = value, normalized
+    return normalized
 
 
 def _wrap_custom_plugin(fn, templater):
     @wraps(fn)
     def wrapped(*args, **kwargs):
         converted = {}
-        with templater._plugin_arg_scope(converted):
-            args = tuple(_custom_plugin_arg(value, converted) for value in args)
-            kwargs = {key: _custom_plugin_arg(value, converted) for key, value in kwargs.items()}
+        with templater._plugin_arg_scope(converted) as restored:
+            copies = _plugin_container_copies((args, kwargs), _needs_plugin_container, isolate=True)
+            args = tuple(_custom_plugin_arg(value, converted, copies=copies) for value in args)
+            kwargs = {key: _custom_plugin_arg(value, converted, copies=copies) for key, value in kwargs.items()}
             result = fn(*args, **kwargs)
         if isinstance(result, Generator):
             return _resume_scoped_generator(result, templater, converted)
-        return _restore_plugin_result(result, converted)
+        return _restore_plugin_result(result, converted, restored)
     return wrapped
+
+
+def _release_unobserved_plugin_results(restored):
+    """Keep identity pairs only when a caller can still refer to the restored value."""
+    import gc
+
+    # Built-in lists and dictionaries cannot be weakly referenced. On CPython
+    # count references outside this memo, including cycles among restored rows.
+    if not restored or sys.implementation.name != "cpython":
+        return
+    gil_enabled = getattr(sys, "_is_gil_enabled", None)
+    if gil_enabled is not None and not gil_enabled():
+        return
+    owned = {id(pair[1]): 0 for pair in restored.values()}
+    edges = {}
+    for builtin, value in restored.values():
+        identity = id(value)
+        owned[identity] += 1
+        if id(builtin) in owned:
+            owned[id(builtin)] += 1
+        if identity not in edges:
+            children = tuple(id(child) for child in gc.get_referents(value) if id(child) in owned)
+            edges[identity] = children
+            for child in children:
+                owned[child] += 1
+    del builtin, value
+    pending = [id(pair[1]) for pair in restored.values() if sys.getrefcount(pair[1]) > owned[id(pair[1])] + 1]
+    live = set()
+    while pending:
+        identity = pending.pop()
+        if identity not in live:
+            live.add(identity)
+            pending.extend(edges[identity])
+    for key in tuple(restored):
+        if id(restored[key][1]) not in live:
+            del restored[key]
 
 
 class _ScopedGenerator(Generator):
@@ -3328,19 +3997,23 @@ class _ScopedGenerator(Generator):
         self._generator = generator
         self._templater = templater
         self._converted = converted
+        self._restored = {}
 
     def send(self, value):
-        with self._templater._plugin_arg_scope(self._converted):
+        _release_unobserved_plugin_results(self._restored)
+        with self._templater._plugin_arg_scope(self._converted, self._restored) as restored:
             result = self._generator.send(value)
-        return _restore_plugin_result(result, self._converted)
+        return _restore_plugin_result(result, self._converted, restored, self._restored)
 
     def throw(self, *args):
-        with self._templater._plugin_arg_scope(self._converted):
+        _release_unobserved_plugin_results(self._restored)
+        with self._templater._plugin_arg_scope(self._converted, self._restored) as restored:
             result = self._generator.throw(*args)
-        return _restore_plugin_result(result, self._converted)
+        return _restore_plugin_result(result, self._converted, restored, self._restored)
 
     def close(self):
-        with self._templater._plugin_arg_scope(self._converted):
+        _release_unobserved_plugin_results(self._restored)
+        with self._templater._plugin_arg_scope(self._converted, self._restored):
             return self._generator.close()
 
 
@@ -3390,11 +4063,17 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
     def __contains__(self, item):
         self._fail_with_undefined_error()
 
+    def __repr__(self):
+        if _core_at_least(2, 10) and not _core_at_least(2, 13):
+            return "AnsibleUndefined"
+        return jinja2.Undefined.__repr__(self)
+
 
 class _StrictAnsirollUndefined(jinja2.StrictUndefined):
     # Keep nested default filters working while rejecting undefined output.
     __getattr__ = _AnsirollUndefined.__getattr__
     __getitem__ = _AnsirollUndefined.__getitem__
+    __repr__ = _AnsirollUndefined.__repr__
 
     def __init__(self, hint=None, obj=jinja2.utils.missing, name=None,
                  exc=jinja2.exceptions.UndefinedError):
@@ -3456,6 +4135,13 @@ class _FileCodeGenerator(_AnsirollCodeGenerator):
         if finalize.src is not None:
             self.write(")")
 
+    def visit_Concat(self, node, frame):
+        self.write("environment._ansiroll_concat_expression(" + self.get_context_ref() + ".eval_ctx, (")
+        for operand in node.nodes:
+            self.visit(operand, frame)
+            self.write(", ")
+        self.write("))")
+
 
 class _ConditionalFileCodeGenerator(_ConditionalCodeGenerator, _FileCodeGenerator):
     pass
@@ -3466,14 +4152,39 @@ def _concat_file_output(nodes):
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
-    return "".join("None" if value is None else _native_file_text(value)
-                   for value in values if not isinstance(value, _Omit))
+    return "".join(map(str, _native_output_value(values)))
 
 
 def _native_file_text(value):
     if value is None:
         return ""
-    return str(_fail_on_undef(_mark_unsafe(value)))
+    return str(_native_output_value(value, plain_strings=True))
+
+
+def _file_string_filter(value):
+    return _string_filter(_finalize_file_value(value, preserve_omit=True))
+
+
+def _concat_file_expression(eval_ctx, values):
+    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
+    return join(_finalize_file_value(value, preserve_omit=True) for value in values)
+
+
+def _finalize_file_value(value, *, preserve_omit=False):
+    if isinstance(value, dict):
+        out = {}
+        for key, member in value.items():
+            if preserve_omit or not isinstance(member, _Omit):
+                key = _KEYWORD_OMIT if preserve_omit and isinstance(key, _Omit) else _fail_on_undef(key)
+                out[key] = _finalize_file_value(member, preserve_omit=preserve_omit)
+        return out
+    if isinstance(value, (list, tuple)):
+        members = [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
+                   if preserve_omit or not isinstance(member, _Omit)]
+        return tuple(members) if preserve_omit and isinstance(value, tuple) else members
+    if preserve_omit and isinstance(value, _Omit):
+        return _KEYWORD_OMIT
+    return _fail_on_undef(value)
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -3563,6 +4274,31 @@ class _PluginDict(dict):
         return dict.__getitem__(self, name)
 
 
+_LEGACY_STRING_FILTERS = ("string", "to_json", "to_nice_json", "to_yaml", "to_nice_yaml", "ppretty", "json")
+
+
+class _LegacyNativeFilters(ChainMap):
+    def __init__(self, filters, string_filters):
+        super().__init__(filters)
+        self._string_filters = string_filters
+
+    def __getitem__(self, name):
+        fn = self.maps[0][name]
+        if name not in self._string_filters:
+            return fn
+
+        @wraps(fn)
+        def preserve_text(*args, **kwargs):
+            result = fn(*args, **kwargs)
+            if isinstance(result, _Omit) or _is_undef(result):
+                return result
+            unsafe = isinstance(result, _NO_TEMPLATE) or any(
+                isinstance(arg, _NO_TEMPLATE) for arg in (*args, *kwargs.values()))
+            return (_LegacyNativeUnsafeText if unsafe else _LegacyNativeText)(result)
+
+        return preserve_text
+
+
 def _captured_jinja_error(error, syntax=False):
     """Return an Ansible-shaped lazy error for a Jinja compile/render failure."""
     message = str(error)
@@ -3601,6 +4337,17 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+class _AnsirollTemplate(jinja2.Template):
+    def new_context(self, vars=None, shared=False, locals=None):
+        # Ansible through 2.14 can bind a typed loop index. Jinja's
+        # default context constructor unpacks the mapping as keywords.
+        if (not shared and vars and not _core_at_least(2, 15)
+                and any(not isinstance(key, str) for key in vars)):
+            vars = {**self.globals, **vars}
+            shared = True
+        return super().new_context(vars, shared, locals)
+
+
 class _Templater:
     """Thin wrapper over the Jinja2 runtime."""
 
@@ -3609,14 +4356,17 @@ class _Templater:
 
     def __init__(self):
         self._expr_cache = {}
+        self._legacy_native_expression_environments = {}
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
+        self._resolving_delegated_file_value = False
         self._keyword_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
+        self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
@@ -3629,6 +4379,7 @@ class _Templater:
         )
         self.env.context_class = _AnsirollContext
         self.env.code_generator_class = _AnsirollCodeGenerator
+        self.env.template_class = _AnsirollTemplate
         self.env._ansiroll_templater = self
         self._resolving = []        # variable templates being rendered (cycles)
         self._runtime = None        # bound by Runtime for lazy containers
@@ -3637,6 +4388,12 @@ class _Templater:
         self.env.filters = filters
         eval_context_filter = getattr(jinja2, "pass_eval_context", None) or jinja2.evalcontextfilter
         self.env.filters["tojson"] = eval_context_filter(_jinja_tojson)
+        if _core_at_least(2, 19):
+            self.env.filters["string"] = _string_filter
+            self.env.filters["ansible.builtin.string"] = _string_filter
+            pprint_filter = self.env.filters["pprint"]
+            self.env.filters["pprint"] = _wrap_filter(
+                lambda value: pprint_filter(_fail_on_undef(_mark_unsafe(_concretize(value)))))
         tests = _PluginDict("test", self._plugin_errors["test"])
         tests.update(self.env.tests)
         self.env.tests = tests
@@ -3663,22 +4420,27 @@ class _Templater:
         self._strict_conditional_env = self._conditional_env.overlay(undefined=_StrictAnsirollUndefined)
 
     @contextmanager
-    def _plugin_arg_scope(self, converted):
+    def _plugin_arg_scope(self, converted, previous_results=None):
         previous = self._custom_plugin_args
         if converted is previous:
-            yield
+            yield None
             return
-        _restore_plugin_arguments(previous)
+        restored = {} if converted is not None else None
+        suspended = {}
+        _restore_plugin_arguments(previous, suspended)
         self._custom_plugin_args = converted
+        temporary = set()
         try:
-            _refresh_plugin_arguments(converted)
-            yield
+            temporary = _refresh_plugin_arguments(converted, previous_results)
+            yield restored
         finally:
             try:
-                _restore_plugin_arguments(converted)
+                _restore_plugin_arguments(converted, restored, previous_results)
             finally:
+                for key in temporary:
+                    converted.pop(key, None)
                 self._custom_plugin_args = previous
-                _refresh_plugin_arguments(previous)
+                _refresh_plugin_arguments(previous, suspended)
 
     def _wrap_jinja_callback(self, body):
         @wraps(body)
@@ -3756,13 +4518,13 @@ class _Templater:
         if isinstance(value, (dict, _RawSnapshotMapping)):
             return {self._template_lookup_arg(k): self._template_lookup_arg(v)
                     for k, v in value.items()}
-        if isinstance(value, (list, _HostVarEntries, _RawSnapshotList)):
+        if isinstance(value, (list, _LazyMappingEntries, _RawSnapshotList)):
             return [self._template_lookup_arg(v) for v in value]
         if isinstance(value, tuple):
             return tuple(self._template_lookup_arg(v) for v in value)
         if isinstance(value, str):
             value = self.render_string(value, self._current_ctx)
-            if isinstance(value, (dict, list, tuple, _HostVarEntries, _RawSnapshotMapping, _RawSnapshotList)):
+            if isinstance(value, (dict, list, tuple, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList)):
                 return self._template_lookup_arg(value)
         _raise_captured_template_error(value)
         return value
@@ -3802,11 +4564,11 @@ class _Templater:
             try:
                 variables = _LookupVars(self._current_ctx or {}, self)
                 converted = {}
-                with self._plugin_arg_scope(converted):
+                with self._plugin_arg_scope(converted) as restored:
                     terms = _custom_plugin_arg(list(args), converted)
                     options = _custom_plugin_arg(kwargs, converted)
                     result = list(self._lookup_loaded[name](terms, variables, **options))
-                return _restore_plugin_result(result, converted)
+                return _restore_plugin_result(result, converted, restored)
             except Exception as e:
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
         if name in self._lookup_errors:
@@ -3834,7 +4596,8 @@ class _Templater:
         if isinstance(value, _DelegatedTemplateValue):
             return value.resolve()
         self._observe_untrusted(value)
-        if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and _looks_templated(value):
+        if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and _looks_templated(
+                value, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None):
             cache = None
             if isinstance(ctx, _PlayVarScope) and isinstance(value, _TaskVarTemplate):
                 cache = ctx.resolved_task
@@ -3865,8 +4628,11 @@ class _Templater:
         return value
 
     def _observe_untrusted(self, value):
-        if self._untrusted_task_interpolation is not None and isinstance(value, _UntrustedConditionValue):
-            self._untrusted_task_interpolation = True
+        if isinstance(value, _UntrustedConditionValue):
+            if self._untrusted_task_interpolation is not None:
+                self._untrusted_task_interpolation = True
+            if self._native_inline_unsafe is not None:
+                self._native_inline_unsafe = True
         return value
 
     def render_conditional_template(self, text, ctx, strict=False):
@@ -3889,17 +4655,23 @@ class _Templater:
     def _play_var_scope(self, ctx, strict):
         if isinstance(ctx, _PlayVarScope):
             return ctx
-        if (ctx.get(_DEFER_LOOKUP_NAMES) or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
+        hostvars = ctx.get("hostvars")
+        task_host = (dict.get(hostvars, self._runtime.host)
+                     if self._runtime is not None and isinstance(hostvars, dict) else None)
+        if (isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
+                or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
                 or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
                        for value in ctx.values())):
             return _PlayVarScope(ctx, self, strict)
         return ctx
 
-    def render_string(self, text, ctx, _depth=0, strict=False, *, file_newline=None, file_options=(), file_header=False):
-        if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE):
+    def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
+                      file_newline=None, file_options=(), file_header=False):
+        if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
-            templated = _looks_templated(text) or (ctx.get(_CHECK_MODE_TEMPLATE) is not None and "{#" in text)
+            templated = _looks_templated(
+                text, comments=comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None)
         else:
             settings = dict(file_options)
             starts = [
@@ -3944,12 +4716,12 @@ class _Templater:
             # A nested render (a lazily templated variable, a lookup term)
             # must not leave its context behind for the outer template.
             self._current_ctx = previous
-        if isinstance(result, _UntrustedConditionValue):
+        if isinstance(result, (_UntrustedConditionValue, _LegacyNativeText)):
             return result
         if isinstance(result, str):
             # Rendered output is data: like Ansible, it is never templated
             # again (trusted variable values are templated when looked up).
-            return (_UnsafeText(result) if _looks_templated(result)
+            return (_UnsafeText(result) if _looks_templated(result, comments=True)
                     else str(result) if isinstance(result, _UnsafeTemplate)
                     else result)
         return _rendered_number(result, text, ctx)
@@ -3967,7 +4739,7 @@ class _Templater:
             previous = self._untrusted_task_interpolation
             self._untrusted_task_interpolation = False
             try:
-                value = _concretize(expression(**ctx))
+                value = _concretize(expression(ctx))
                 if self._untrusted_task_interpolation and isinstance(value, (str, dict, list, tuple)):
                     value = self._observe_derived_value(_mark_unsafe(value, condition_text=True), ctx)
                 return value
@@ -4032,7 +4804,7 @@ class _Templater:
         return evaluate
 
     def _conditional_list(self, text, env, ctx, strict):
-        key = (text, strict)
+        key = (text, env, strict)
         if key not in self._condition_list_cache:
             nodes = jinja2.nodes
             parsed = env.parse(text)
@@ -4079,7 +4851,8 @@ class _Templater:
                         if _looks_templated(node.value) or (composed and "{" in node.value):
                             defer_lookup = True
                             break
-                    composed = composed or (in_lookup and isinstance(node, (nodes.Concat, nodes.Add)))
+                    composed = composed or (in_lookup and (isinstance(node, (nodes.Concat, nodes.Add))
+                                                            or isinstance(node, nodes.Filter) and node.name == "join"))
                     pending.extend((child, in_lookup, composed) for child in node.iter_child_nodes())
             except RecursionError:
                 # The parser may succeed later with a shallower call stack.
@@ -4146,6 +4919,9 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
+        legacy_loop_control = loop_control and _legacy_templating()
+        non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
@@ -4179,6 +4955,14 @@ class _Templater:
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
+                    file_filters = {name: _wrap_filter(_file_string_filter)
+                                    for name in ("string", "ansible.builtin.string")
+                                    if env.filters.get(name) is _string_filter}
+                    first = jinja2.filters.FILTERS["first"]
+                    if env.filters.get("first") is first:
+                        file_filters["first"] = wraps(first)(_wrap_filter(first))
+                    file_env.filters = ChainMap(file_filters, env.filters)
+                    file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
         expr = None
@@ -4190,18 +4974,48 @@ class _Templater:
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
+        legacy_bare = native_bare = False
         if expr is not None:
-            expr_key = (expr, *template_options)
             try:
+                legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
+                               and _legacy_templating())
+                if legacy_bare and text != stripped:
+                    tokens = list(env.lex(text))
+                    # Core's lexer drops one final newline before concatenation.
+                    if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
+                        tokens.pop()
+                    legacy_bare = all(kind != "data" for _, kind, _ in tokens)
+                config = ctx.get("__ansiroll_controller_config") or {}
+                native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
+                if native_bare or non_native_loop_control:
+                    string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+                    key = (env, string_filters)
+                    if key not in self._legacy_native_expression_environments:
+                        native_env = env.overlay()
+                        native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
+                        self._legacy_native_expression_environments[key] = native_env
+                    env = self._legacy_native_expression_environments[key]
                 if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
                     sequence = self._conditional_list(text.strip(), env, ctx, strict)
                     if sequence is not _NO_CONDITIONAL_LIST:
                         return sequence
+                expr_key = (expr, env, *template_options)
                 compiled = self._expr_cache.get(expr_key)
                 if compiled is None:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
                     self._expr_cache[expr_key] = compiled
-                result = compiled(**ctx)
+                if native_bare:
+                    previous_unsafe = self._native_inline_unsafe
+                    self._native_inline_unsafe = False
+                    try:
+                        result = compiled(ctx)
+                        if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
+                            result = _LegacyNativeUnsafeText(result)
+                    finally:
+                        self._native_inline_unsafe = (None if previous_unsafe is None
+                                                     else previous_unsafe or self._native_inline_unsafe)
+                else:
+                    result = compiled(ctx)
             except Exception as e:
                 # Capture evaluation errors without replaying lookups.
                 return _captured_jinja_error(e, syntax=isinstance(e, jinja2.TemplateSyntaxError))
@@ -4216,9 +5030,9 @@ class _Templater:
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
-                    result = _concat_keyword_segments(tmpl.generate(**ctx))
+                    result = _concat_keyword_segments(tmpl.generate(ctx))
                 else:
-                    result = tmpl.render(**ctx)
+                    result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
                 return _captured_jinja_error(
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
@@ -4229,6 +5043,20 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if legacy_bare and isinstance(result, range):
+                result = list(result)
+            if native_bare or (legacy_loop_control and expr is None
+                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
+                result = _finalize_legacy_native_text(result, text)
+            if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
+                if result in ("True", "False"):
+                    result = result == "True"
+            if loop_control and isinstance(result, str) and not isinstance(result, _Omit):
+                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
+                if missing > 0:
+                    result = type(result)(result + "\n" * missing)
+            if _legacy_non_native(ctx) and _contains_datetime_value(result):
+                result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
                 # The lexer applies whitespace controls before deciding whether
                 # a native result needs text conversion.
@@ -4238,11 +5066,13 @@ class _Templater:
                 prefix = prefix.replace("\n", env.newline_sequence)
                 suffix = suffix.replace("\n", env.newline_sequence)
                 legacy = _legacy_templating()
-                if prefix or suffix:
-                    value = "" if not legacy and isinstance(result, _Omit) else result
+                if (prefix or suffix) and not legacy:
+                    result = _concat_file_output(part for part in (prefix, result, suffix)
+                                                 if not isinstance(part, str) or part)
+                elif prefix or suffix:
                     if _core_at_least(2, 13):
-                        _fail_on_undef(value)
-                    result = prefix + str(_finalize_text_segment(ctx, value)) + suffix
+                        _fail_on_undef(result)
+                    result = prefix + str(_finalize_text_segment(ctx, result)) + suffix
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
@@ -4284,7 +5114,7 @@ class _Templater:
                     env = self._strict_env if strict else self.env
                 compiled = env.compile_expression(expr, undefined_to_none=False)
                 self._expr_cache[expr_key] = compiled
-            return compiled(**ctx)
+            return compiled(ctx)
         finally:
             self._current_ctx = previous
 
@@ -4302,7 +5132,7 @@ def _as_text(v):
         v._fail_with_undefined_error()
     if v is None:
         return ""
-    if isinstance(v, (dict, list, _HostVarEntries, _RawSnapshotMapping, _RawSnapshotList)):
+    if isinstance(v, (dict, list, _LazyMappingEntries, _RawSnapshotMapping, _RawSnapshotList)):
         return json.dumps(v, **_view_json_options({}))
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -4452,6 +5282,7 @@ class Runtime:
         self._module_source_bytes = None  # baked unarchive input for the next worker call
         self._errors_cleared = False  # set by `meta: clear_host_errors`
         self.delegate_fn = None      # agent mode: run delegated/controller tasks via the channel
+        self.unarchive_fallback_fn = None  # resolve a missing controller archive through the native action
         self.gather_setup_fn = None  # resolve implicit setup options using controller task scope
         self.delegate_on_target = False
         self.controller_source_fn = None  # fetch runtime-created controller files in agent mode
@@ -4529,7 +5360,7 @@ class Runtime:
             # set_fact: they outrank play/role/block/task vars.
             self._set_fact_overrides[name] = self.vars[name]
 
-    def template(self, value, ctx, _seen=None, strict=False):
+    def template(self, value, ctx, _seen=None, strict=False, *, comment_only=False):
         if isinstance(value, (dict, list, tuple)):
             if _seen is None:
                 _seen = set()
@@ -4551,7 +5382,7 @@ class Runtime:
         if isinstance(value, tuple):
             return tuple(self.template(v, ctx, _seen, strict) for v in value)
         if isinstance(value, str):
-            out = self.templater.render_string(value, ctx, strict=strict)
+            out = self.templater.render_string(value, ctx, strict=strict, comment_only=comment_only)
             if isinstance(out, (dict, list, tuple, _RawSnapshotMapping, _RawSnapshotList)) and out is not value:
                 # A bare expression returned a container that may hold lazy
                 # variable views -- resolve them now that it is used.  The
@@ -4768,13 +5599,22 @@ class Runtime:
     def _tally(self, bucket):
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
-    def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None):
+    def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
+             *, loop_item=None, loop_label=_NO_LOOP_LABEL):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
-        emitted_result = result
+        emitted_result = _result_with_module_fields(result)
         include_register = None
+        native_text = (_LegacyNativeText if _legacy_templating()
+                       and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                       else None)
+        native_values = native_text is not None and _contains_wire_types(
+            result, (native_text,) + _WIRE_SCALAR_TYPES + _NO_TEMPLATE)
         private_result = None
         include = node.get("type") == "include"
+        controller_transport = getattr(self, "_controller_result_transport", False)
+        public_loop_item = None
+        executor_fields = None
         send_register = self.on_result and include and node.get("register") and not is_item
         if no_log is None:
             no_log = bool(node.get("no_log"))
@@ -4787,20 +5627,60 @@ class Runtime:
                 item = "(censored due to no_log)"
                 emitted_result["_ansible_item_label"] = item
             if send_register:
-                include_register = _pack_include_value(result, preserve_unsafe=True)
-            if getattr(self, "_controller_result_transport", False) and not include:
-                if node.get("register") and not is_item:
-                    private_result = _pack_include_value(result, preserve_unsafe=True)
-                elif isinstance(result.get("ansible_facts"), dict):
-                    state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
-                    private_result = _pack_include_value(state, preserve_unsafe=True)
-        elif include and _contains_typed_mapping_keys((result, item)):
-            # Leave presentation JSON-safe and keep the original keys for register.
-            packed = _pack_include_value(result, preserve_unsafe=bool(send_register))
-            emitted_result = packed["value"]
-            item = _pack_include_value(item)["value"] if item is not None else None
-            if send_register:
-                include_register = packed
+                include_register = _pack_include_value(
+                    result, preserve_scalars=native_text is not None, preserve_unsafe=True,
+                    native_text_type=native_text)
+        elif include:
+            if node.get("loop") is not None:
+                if is_item:
+                    extended = getattr(result, "extended", None)
+                    if extended is not None:
+                        emitted_result = {**result, "ansible_loop": _public_loop_metadata(extended)}
+                else:
+                    emitted_result = _public_loop_result(result)
+            if _contains_typed_mapping_keys((emitted_result, item)):
+                emitted_result = _public_loop_payload(emitted_result)
+                item = _public_loop_payload(item) if item is not None else None
+            if send_register and (emitted_result is not result or native_values):
+                include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True,
+                                                       native_text_type=native_text)
+        if not no_log and not include:
+            if loop_item is not None:
+                public_loop_item = loop_item.public()
+                if not controller_transport:
+                    emitted_result = _loop_item_result(result, public_loop_item)
+                    if loop_label is not _NO_LOOP_LABEL:
+                        emitted_result.setdefault("_ansible_item_label", loop_label)
+                elif getattr(result, "executor_fields", None):
+                    fields = result.executor_fields
+                    if not _core_at_least(2, 21):
+                        fields = fields & {"failed", "msg"}
+                    executor_fields = {key: result[key] for key in sorted(fields)}
+                    emitted_result = {key: value for key, value in result.items() if key not in executor_fields}
+                    emitted_result.update(result.module_fields)
+            elif node.get("loop") is not None:
+                emitted_result = _public_loop_result(result)
+        if controller_transport and not include:
+            state = None
+            if node.get("register") and not is_item:
+                if (no_log or node.get("loop") is not None or emitted_result is not result
+                        or _contains_typed_mapping_keys(result) or native_values):
+                    state = _result_with_module_fields(result)
+            elif isinstance(result.get("ansible_facts"), dict) and (
+                    no_log or node.get("loop") is not None
+                    or node.get("action", "").rsplit(".", 1)[-1] == "set_fact"):
+                state = {key: result[key] for key in ("ansible_facts", "_ansible_facts_cacheable") if key in result}
+                if not no_log and not native_values and not _contains_typed_mapping_keys(state):
+                    state = None
+            if state is not None:
+                private_result = _pack_loop_result(
+                    state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
+                    on_unsupported=self.on_warning if native_text is not None and not no_log else None)
+        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
+            if _contains_typed_mapping_keys(emitted_result):
+                emitted_result = _public_loop_payload(emitted_result)
+            if _contains_typed_mapping_keys(item):
+                item = _public_loop_payload(item)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -4823,7 +5703,19 @@ class Runtime:
         }
         if item is not None:
             frame["item"] = item
+        if not no_log and loop_label is not _NO_LOOP_LABEL:
+            frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
+                                   else loop_label)
         if self.on_result:
+            if public_loop_item is not None and controller_transport:
+                frame["loop"] = {
+                    "name": public_loop_item.name,
+                    "index_name": public_loop_item.index_name, "index": public_loop_item.index,
+                    "extended": public_loop_item.extended,
+                }
+                if executor_fields:
+                    frame["executor_fields"] = (_public_loop_payload(executor_fields)
+                                                if _contains_typed_mapping_keys(executor_fields) else executor_fields)
             if (node.get("no_log") and status == "ok" and node.get("runtime_id") == "__gather_facts__"
                     and self.controller_vars_files_fn is not None and isinstance(result.get("ansible_facts"), dict)):
                 frame["gathered_facts"] = result["ansible_facts"]
@@ -4866,7 +5758,7 @@ class Runtime:
         res = frame.get("result") if isinstance(frame.get("result"), dict) else {}
         suffix = ""
         if frame.get("is_item"):
-            label = res.get("_ansible_item_label", frame.get("item"))
+            label = frame.get("item_label", res.get("_ansible_item_label", frame.get("item")))
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
@@ -4881,7 +5773,7 @@ class Runtime:
             if res.get("msg") in ("No items in the list", "All items skipped"):
                 line += " => %s" % json.dumps({"msg": res["msg"]})
         else:
-            verb = "changed" if status == "changed" or res.get("changed") else "ok"
+            verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
             if frame.get("action") == "debug":
                 shown = {k: v for k, v in res.items()
@@ -4931,7 +5823,9 @@ class Runtime:
         gather_cached = (play.get("smart_gathering") and isinstance(saved_facts, dict)
                          and saved_facts.get("_ansible_facts_gathered"))
         timeout_template = play.get("gather_timeout_template") or {}
-        play_vars = dict(play.get("vars") or {})
+        controller_files = play.get("controller_vars_files") and self.controller_vars_files_fn is not None
+        # The controller snapshot already applies vars-file precedence for setup.
+        play_vars = {} if controller_files else dict(play.get("vars") or {})
         deferred_files = play.get("deferred_vars_files") or ()
         ordered_files = play.get("ordered_vars_files", timeout_template.get("vars_files"))
         vars_files = ordered_files if ordered_files is not None else deferred_files
@@ -5028,7 +5922,7 @@ class Runtime:
                 self.check_mode = invocation_check_mode
                 return
         # Play templates resolve when consumed, after task precedence is applied.
-        if vars_files and self.controller_vars_files_fn is not None:
+        if controller_files or (vars_files and self.controller_vars_files_fn is not None):
             state = self.controller_vars_files_fn()
             for key in state["missing"]:
                 self.vars.pop(key, None)
@@ -5212,7 +6106,8 @@ class Runtime:
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
-                loop_vars = self._loop_item_vars(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_item = self._loop_item(node, items, i, base_ctx, metadata_flags=metadata_flags)
+                loop_vars = loop_item.variables()
             except (jinja2.UndefinedError, TypeError) as ex:
                 legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)},
                                   self._ignore_before_validation(node))
@@ -5258,7 +6153,7 @@ class Runtime:
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
                 failed_items_ignored = failed_items_ignored and ignored
-            reported = {**result, **loop_vars}
+            reported = _LoopItemResult({**result, **loop_vars}, loop_item.extended)
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, reported, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars))
@@ -5349,7 +6244,10 @@ class Runtime:
             for key, value in flags.items():
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
-                    flags[key] = self._bound_apply_flag(inherited, ctx)
+                    inherited = self._bound_apply_flag(inherited, ctx)
+                    if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
+                        inherited = _OmittedApplyBecome(inherited)
+                    flags[key] = inherited
             applied_vars = _setup_omit(self.template(authored_vars, self._check_mode_template_context(ctx)))
         except Exception as ex:
             return no_log or "no_log" in authored_flags, {}, {}, {
@@ -5707,8 +6605,9 @@ class Runtime:
         # Inherited lookups can be reached through aliases in task vars.
         mixed_lookup = self.templater._contains_mixed_lookup(
             {**ctx, **higher_vars}, task_vars, (role_defaults, role_vars))
-        block_template = (task.get("delegate_to") and task.get("special") == "template"
-                          and any(_is_deferred_block_var(value) for value in ctx.values()))
+        delegated_template = task.get("delegate_to") and task.get("special") == "template"
+        block_template = delegated_template and any(_is_deferred_block_var(value) for value in ctx.values())
+        lazy_template_vars = delegated_template and self.delegate_fn is not None and _core_at_least(2, 19)
         # Keep child aliases lazy when an include parameter still needs the
         # complete child context, including the native check-mode omit value.
         include_aliases = bool(task_vars) and any(
@@ -5718,7 +6617,8 @@ class Runtime:
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or include_aliases or check_mode_aliases))
+                                      or lazy_template_vars or include_aliases or check_mode_aliases
+                                      or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -5753,7 +6653,7 @@ class Runtime:
                 continue
             if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)) or (
                     isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
-                if (mixed_lookup or block_template) and key in task_vars:
+                if (mixed_lookup or block_template or lazy_template_vars) and key in task_vars:
                     host_task_bindings[key] = value
                 # An alias can refer back to the host value it shadows.
                 if key in self._initial_host_vars:
@@ -5841,14 +6741,16 @@ class Runtime:
 
         notifications = []
         no_log = bool(task.get("no_log"))
+        loop_failed = None
         rescue_overrides = ([] if self.on_rescue_overrides is not None
                             and task["action"].rsplit(".", 1)[-1] == "set_fact" else None)
         if task.get("loop") is not None:
             items, res, ignore = self._resolve_task_loop(task, base_ctx)
             if res is None:
                 try:
-                    res, ignore = self._run_loop(task, items, base_ctx, effective_become, notifications,
-                                                 rescue_overrides=rescue_overrides)
+                    res, ignore, loop_failed = self._run_loop(
+                        task, items, base_ctx, effective_become, notifications, rescue_overrides=rescue_overrides
+                    )
                 except TaskFailed:
                     raise
                 except Exception as ex:
@@ -5870,9 +6772,9 @@ class Runtime:
             self._store_register(task, res)
 
         tally_changed = res.pop("_ansiroll_tally_changed", res.get("changed", False))
-        if res.get("changed") and not (_result_failed(res) or res.get("unreachable")):
+        status = _status_of(res, failed=loop_failed)
+        if res.get("changed") and status not in ("failed", "unreachable"):
             self._queue_notify(notifications)
-        status = _status_of(res)
         if rescue_overrides:
             if status not in ("ok", "changed"):
                 # Public item facts are visible even when a later item fails.
@@ -5894,7 +6796,7 @@ class Runtime:
             else:
                 self._tally("skipped")
                 self._tally("unreachable")
-        elif _result_failed(res):
+        elif status == "failed":
             if ignore:
                 self._tally("changed" if tally_changed else "ok")
                 self._tally("ignored")
@@ -5914,8 +6816,8 @@ class Runtime:
             self._tally("changed" if res.get("changed") else "ok")
 
     def _conditional_skip(self):
-        return {"changed": False, "skipped": True,
-                "skip_reason": "Conditional result was False"}
+        return _ExecutorResult({"changed": False, "skipped": True,
+                                "skip_reason": "Conditional result was False"}, ("skip_reason",))
 
     def _ignores_unreachable(self, task, ctx):
         value = task.get("ignore_unreachable", False)
@@ -5962,14 +6864,18 @@ class Runtime:
         return result, self._ignore_before_validation(task)
 
     def _loop_item_vars(self, task, items, i, ctx=None, *, metadata_flags=None):
-        """Per-item loop variables: loop_var, index_var and ansible_loop."""
+        return self._loop_item(task, items, i, ctx, metadata_flags=metadata_flags).variables()
+
+    def _loop_var_name(self, task, ctx):
         loop_var = task.get("loop_var") or "item"
         if "{{" in loop_var and ctx is not None:
             loop_var = _as_text(self.template(loop_var, ctx))
-        out = {loop_var: items[i], "ansible_loop_var": loop_var}
-        if task.get("index_var"):
-            out[task["index_var"]] = i
-            out["ansible_index_var"] = task["index_var"]
+        return loop_var
+
+    def _loop_item(self, task, items, i, ctx, *, metadata_flags, loop_var=None):
+        if loop_var is None:
+            loop_var = self._loop_var_name(task, ctx)
+        loop_info = None
         extended, allitems = metadata_flags or self._loop_metadata_flags(task, ctx)
         if extended:
             n = len(items)
@@ -5985,8 +6891,7 @@ class Runtime:
                 loop_info["nextitem"] = items[i + 1]
             if allitems:
                 loop_info["allitems"] = items
-            out["ansible_loop"] = loop_info
-        return out
+        return _LoopItem(loop_var, items[i], task.get("index_var"), i, loop_info)
 
     def _loop_control_bool(self, task, key, default, ctx):
         value = _fail_on_undef(self.template(task.get(key, default), ctx or {}))
@@ -5996,22 +6901,78 @@ class Runtime:
         return (self._loop_control_bool(task, "loop_extended", False, ctx),
                 self._loop_control_bool(task, "loop_extended_allitems", True, ctx))
 
+    def _resolve_loop_index_var(self, source, ctx):
+        try:
+            name = _fail_on_undef(self.template(source, self._loop_control_template_context(ctx), strict=True))
+        except jinja2.UndefinedError as ex:
+            if _core_at_least(2, 19):
+                raise ValueError("Error processing keyword 'index_var': %s" % ex)
+            raise
+        if name is None or not _core_at_least(2, 14):
+            return name
+        if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
+                or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
+            return None
+        if not _core_at_least(2, 15):
+            return name
+        if not isinstance(name, str):
+            if _core_at_least(2, 19) and isinstance(name, range):
+                raise ValueError("Error processing keyword 'index_var': Type 'range' is unsupported for variable storage.")
+            name = str(_setup_omit(name) if _core_at_least(2, 19) else name)
+        if _core_at_least(2, 21) and (
+            name in {"true", "false", "none", "True", "False", "None", "not"}
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+        ):
+            raise ValueError("Invalid 'index_var': Invalid variable name %r." % name)
+        return name
+
+    def _loop_control_template_context(self, ctx):
+        ctx = self._check_mode_template_context(ctx)
+        ctx[_LOOP_CONTROL_TEMPLATE] = True
+        return ctx
+
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
-        agg = {"results": [], "changed": False, "failed": False, "msg": "All items completed"}
+        agg = {"changed": False, "failed": False, "msg": "All items completed"}
+        item_results = []
+        all_items_skipped = True
         ignore_loop = False
         failed_items_ignored = True
+        loop_task = task
+        if items and task.get("index_var") is not None:
+            loop_task = dict(task, index_var=self._resolve_loop_index_var(task["index_var"], base_ctx))
+        loop_var = self._loop_var_name(task, base_ctx) if items else None
+        index_var = loop_task.get("index_var") if items else None
+        if index_var and _core_at_least(2, 21) and self.on_warning and not task.get("no_log"):
+            if index_var in base_ctx:
+                conflict = "already in use"
+            elif index_var in ("ansible_index_var", "ansible_loop", "ansible_loop_var"):
+                conflict = "reserved"
+            elif index_var == loop_var:
+                conflict = "used more than once"
+            else:
+                conflict = None
+            if conflict:
+                self.on_warning("The variable %r is %s. Set loop_control.index_var to a different name."
+                                % (index_var, conflict))
         metadata_flags = self._loop_metadata_flags(task, base_ctx) if items else None
+        label_source = task.get("loop_label")
+        modern_labels = _core_at_least(2, 21)
         commits_delegated_facts = task.get("delegate_to") and (
             task.get("action", "").rsplit(".", 1)[-1] == "set_fact"
         )
         pending_facts = []
         loop_succeeded = False
+        legacy_label_failed = False
         aggregate_no_log = False
         try:
             for i, it in enumerate(items):
                 fact_host = None
                 ctx = dict(base_ctx)
-                ctx.update(self._loop_item_vars(task, items, i, base_ctx, metadata_flags=metadata_flags))
+                loop_item = self._loop_item(
+                    loop_task, items, i, base_ctx, metadata_flags=metadata_flags, loop_var=loop_var
+                )
+                loop_vars = loop_item.variables()
+                ctx.update(loop_vars)
                 if i > 0 and task.get("loop_pause"):
                     time.sleep(float(self.template(task["loop_pause"], ctx) or 0))
                 res, ignore = self._task_gate(task, ctx)
@@ -6038,25 +6999,46 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
-                res["item"] = it
-                if task.get("loop_label") is not None:
-                    label_ctx = dict(ctx)
+                loop_label = (loop_vars[loop_var] if label_source is None and loop_var == index_var else _NO_LOOP_LABEL)
+                if label_source is not None:
+                    label_ctx = self._loop_control_template_context(ctx)
                     if task.get("register"):
-                        label_ctx[task["register"]] = res
+                        label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
-                        label = self.template(task["loop_label"], label_ctx)
-                        if _is_undef(label):
-                            label._fail_with_undefined_error()
-                        res["_ansible_item_label"] = label
+                        loop_label = _fail_on_undef(self.template(
+                            label_source, label_ctx, strict=modern_labels, comment_only=True
+                        ))
+                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
+                            raise ValueError("A template was resolved to an Omit scalar.")
+                        if _core_at_least(2, 19):
+                            loop_label = _setup_omit(loop_label)
+                        if not modern_labels:
+                            res["_ansible_item_label"] = loop_label
                     except Exception as ex:
-                        res = {"failed": True, "changed": False, "item": it,
-                               "msg": "Failed to template loop_control.label: %s" % ex}
+                        if modern_labels:
+                            loop_label = loop_vars[loop_var]
+                            message = "Failed to template loop_control label: %s" % ex
+                            warnings = res.get("warnings")
+                            res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            agg.setdefault("warnings", []).append(message)
+                            if not no_log:
+                                self.on_warning(message)
+                        elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("failed", True)
+                            res.set_executor_field("msg", "Failed to template loop_control.label: %s" % ex)
+                            legacy_label_failed = True
+                            agg["failed"] = True
+                            failed_items_ignored = failed_items_ignored and ignore
+                        else:
+                            raise
                 stop = False
                 bw = task.get("loop_break_when")
                 if bw:
                     bctx = dict(ctx)
                     if task.get("register"):
-                        bctx[task["register"]] = _registered_result(task, res)
+                        bctx[task["register"]] = _registered_result(task, _loop_item_result(res, loop_item))
                     try:
                         stop = self.when(bw, bctx, keyword="break_when")
                     except ConditionalError as ex:
@@ -6064,16 +7046,25 @@ class Runtime:
                             # Older executors emitted the item before evaluating
                             # break_when, then returned the task-level error.
                             self.emit(task, _status_of(res), res, item=it,
-                                      ignored=ignore, is_item=True, no_log=no_log)
+                                      ignored=ignore, is_item=True, no_log=no_log, loop_item=loop_item,
+                                      loop_label=loop_label)
                             return {"failed": True, "changed": False, "msg": str(ex),
-                                    "_ansiroll_no_log": aggregate_no_log}, ignore
+                                    "_ansiroll_no_log": aggregate_no_log}, ignore, True
                         res["failed"] = True
-                        res["break_when_result"] = str(ex)
+                        if not isinstance(res, _ExecutorResult):
+                            res = _ExecutorResult(res)
+                        res.set_executor_field("break_when_result", str(ex))
                         stop = True
+                    else:
+                        if _core_at_least(2, 21):
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("break_when_result", stop)
                 tally_changed = res.pop(
                     "_ansiroll_tally_changed", res.get("changed", False)
                 )
-                agg["results"].append(res)
+                item_results.append((res, loop_item))
+                all_items_skipped = all_items_skipped and res.get("skipped", False)
                 agg["changed"] = agg["changed"] or res.get("changed", False)
                 if tally_changed:
                     agg["_ansiroll_tally_changed"] = True
@@ -6090,18 +7081,30 @@ class Runtime:
                 ignore_loop = ignore_loop or ignore
                 if fact_host is not None:
                     pending_facts.append((fact_host, res, no_log))
-                self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log)
+                self.emit(task, _status_of(res), res, item=it, ignored=ignore, is_item=True, no_log=no_log,
+                          loop_item=loop_item, loop_label=loop_label)
                 if stop:
                     break
-            loop_succeeded = not (agg["failed"] or agg.get("unreachable"))
+            loop_failed = agg["failed"]
+            if legacy_label_failed:
+                # Core exposes the raw failure fields but uses a nested
+                # failed_when_result, when present, for the task outcome.
+                decisions = [result["failed_when_result"] for result, _ in item_results
+                             if "failed_when_result" in result]
+                if decisions:
+                    loop_failed = any(decisions)
+            loop_succeeded = not (loop_failed or agg.get("unreachable"))
         finally:
             for fact_host, result, no_log in pending_facts:
                 if fact_host is None or loop_succeeded:
                     self._absorb_facts(task, result, fact_host, rescue_overrides=rescue_overrides, no_log=no_log)
+        # Export bindings for registration and rescue after fact processing.
+        # Accounting above uses the raw result, independent of binding names.
+        agg["results"] = [_loop_item_result(result, loop_item) for result, loop_item in item_results]
         if not items:
             agg["skipped"] = True
             agg["msg"] = "No items in the list"
-        elif all(res.get("skipped") for res in agg["results"]):
+        elif all_items_skipped:
             agg["skipped"] = True
             agg["msg"] = "All items skipped"
         elif agg["failed"]:
@@ -6110,7 +7113,7 @@ class Runtime:
             agg["msg"] = "One or more items were unreachable"
         if items:
             agg["_ansiroll_no_log"] = aggregate_no_log
-        return agg, ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+        return agg, ignore_loop if modern_labels else failed_items_ignored, loop_failed
 
     def _resolve_task_loop(self, task, ctx):
         loop = task.get("loop")
@@ -6258,6 +7261,7 @@ class Runtime:
         if attempts <= 1 and not (until and not _core_at_least(2, 16)):
             result = self._exec_one(task, ctx, become)
             result.pop("_ansiroll_unknown_outcome", None)
+            result.pop("_ansiroll_action_skipped", None)
             return result
 
         delay = float(self.template(task.get("delay"), ctx) or 0)
@@ -6267,7 +7271,8 @@ class Runtime:
         attempt_ctx = dict(ctx)
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
-            if res.pop("_ansiroll_unknown_outcome", False) or res.get("unreachable") or attempts <= 1:
+            if (res.pop("_ansiroll_action_skipped", False) or res.pop("_ansiroll_unknown_outcome", False)
+                    or res.get("unreachable") or attempts <= 1):
                 return res
             if task.get("register"):
                 attempt_ctx[task["register"]] = _registered_result(task, res)
@@ -6291,7 +7296,9 @@ class Runtime:
         # Out of attempts: TaskExecutor reports attempts = retries - 1 and
         # marks the result failed. From 2.21 an evaluated failed_when result
         # still decides `failed` (UnifiedTaskResult.failed).
-        res["attempts"] = attempts - 1
+        if not isinstance(res, _ExecutorResult):
+            res = _ExecutorResult(res)
+        res.set_executor_field("attempts", attempts - 1)
         fw_result = res.get("failed_when_result")
         modern_result = _core_at_least(2, 21)
         action_failed = res.get("failed")
@@ -6345,19 +7352,30 @@ class Runtime:
         authored = task.get(key)
         check_mode = key == "check_mode"
         omit_token = ctx.get("omit")
-        value = self._execution_flag_value(authored, ctx, check_mode=check_mode)
+        applied = self._bound_apply_flag(authored, ctx)
+        applied_omit = isinstance(applied, _OmittedApplyBecome)
+        value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, check_mode=check_mode)
         legacy_omit = (check_mode and _legacy_templating() and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
         omitted = isinstance(value, _Omit) or value is _KEYWORD_OMIT or legacy_omit
         if omitted:
-            fallback = task.get(key + "_on_omit", default)
+            fallback = applied.fallback if applied_omit else self._bound_apply_flag(
+                task.get(key + "_on_omit", default), ctx)
+            if isinstance(fallback, _OmittedApplyBecome):
+                fallback = fallback.fallback
             if check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
             if check_mode and fallback == "invalid":
                 raise ValueError("invalid inherited check_mode value")
             value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
+            if key == "become_override" and not (self.delegate_fn and task.get("delegate_to")):
+                inventory_become = ctx.get("ansible_become")
+                if inventory_become is not None:
+                    value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
+                    return _boolean(value, strict=True), omitted
         if value is None:
-            return (False if check_mode and authored is not None else default), omitted
+            explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
+            return (False if explicit_check_mode else default), omitted
         return _boolean(value, strict=True), omitted
 
     def _execution_flag_value(self, value, ctx, *, check_mode=False, on_omit=False):
@@ -6429,11 +7447,12 @@ class Runtime:
             if modes is None:
                 check_mode, check_omitted = self._execution_flag(task, "check_mode", ctx, inherited_check_mode)
                 diff_mode, _ = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
-                become, _ = self._execution_flag(task, "become_override", ctx, become)
+                become, become_omitted = self._execution_flag(task, "become_override", ctx, become)
                 # Older copy actions gate transfer on PlayContext.
-                transfer_mode = (self._invocation_check_mode if check_omitted and not _core_at_least(2, 17)
+                keep_transfer_mode = check_omitted or task.get("check_mode_null")
+                transfer_mode = (self._invocation_check_mode if keep_transfer_mode and not _core_at_least(2, 17)
                                  else inherited_transfer_check_mode)
-                modes = check_mode, diff_mode, become, transfer_mode
+                modes = check_mode, diff_mode, become, transfer_mode, become_omitted
                 if args_cache is not None:
                     args_cache["execution_modes"] = modes
         except Exception as ex:
@@ -6441,15 +7460,19 @@ class Runtime:
                     "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex),
                     "_ansiroll_unknown_outcome": True}
         try:
-            self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode = modes
+            self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode, become_omitted = modes
             self._task_diff_modes[id(task)] = self.diff_mode
             become_user = task.get("become_user")
+            if become and become_omitted and not (self.delegate_fn and task.get("delegate_to")):
+                become_user = ctx.get("ansible_become_user", become_user)
             if become_user:
                 if isinstance(become_user, str):
                     become_user = self.template(become_user, ctx)
                 self.become_user = _as_text(become_user)
-            delegated = self.delegate_fn and (task.get("delegate_to") or task.get("fallback"))
-            if delegated and task["action"].rsplit(".", 1)[-1] == "synchronize":
+            missing_archive = task.get("_missing_literal_unarchive_source")
+            delegate_fn = self.unarchive_fallback_fn if missing_archive else self.delegate_fn
+            delegated = delegate_fn and (task.get("delegate_to") or task.get("fallback"))
+            if delegated and (missing_archive or task["action"].rsplit(".", 1)[-1] == "synchronize"):
                 self._module_env = None  # TaskExecutor has the delegated inventory context.
             else:
                 self._module_env = self._task_environment(task, ctx)
@@ -6458,8 +7481,7 @@ class Runtime:
                             or not (self.delegate_fn and task.get("delegate_to"))):
                 res = self._run_special(special, task, ctx, become, args_cache)
             elif delegated:
-                # Run on the controller (or delegated host): template args here where
-                # the vars live, then hand the concrete call to the controller.
+                # Forward the call to the controller or delegated host.
                 reason = (
                     "delegate_to %s" % task.get("delegate_to")
                     if task.get("delegate_to")
@@ -6479,13 +7501,18 @@ class Runtime:
                         ),
                     }
                 else:
-                    args = _fail_on_undef(_strip_omit(
-                        self._render_action_args(task.get("args") or {}, ctx, args_cache)
-                    ))
-                    if self._is_builtin_unarchive(task):
-                        self._normalize_unarchive_options(args)
-                    self._executed_task_args = args
-                    res = self.delegate_fn(task, args, become, ctx)
+                    # Native unarchive needs its original arguments so Ansible can
+                    # resolve delegated vars and apply defaults before removing omit.
+                    args = None
+                    if not missing_archive:
+                        args = _fail_on_undef(_strip_omit(
+                            self._render_action_args(task.get("args") or {}, ctx, args_cache)
+                        ))
+                        if self._is_builtin_unarchive(task):
+                            self._normalize_unarchive_options(args)
+                        self._executed_task_args = args
+                    delegate_task = dict(task, become_omitted=True) if become_omitted else task
+                    res = delegate_fn(delegate_task, args, become, ctx)
                     action = task["action"].rsplit(".", 1)[-1]
                     if action == "group_by":
                         # Preserve trust only for controller inventory metadata.
@@ -6499,32 +7526,36 @@ class Runtime:
                 provenance = {"mode": "real-ansiballz"}
                 args = _fail_on_undef(_strip_omit(
                     self._render_action_args(task.get("args") or {}, ctx, args_cache, source_task=task)))
-                if self._is_builtin_unarchive(task):
-                    self._normalize_unarchive_options(args)
                 self._executed_task_args = args
-                self._module_source_bytes = self._baked_module_source(task, args)
-                if task.get("async_val") and int(task.get("poll") or 0) == 0:
-                    res = self._run_async_module(
-                        task["action"], args, become=become,
-                        async_val=int(task.get("async_val") or 0), ctx=ctx,
-                        options=task.get("async_options"))
-                elif task.get("action") in ("async_status", "ansible.builtin.async_status",
-                                            "ansible.legacy.async_status"):
-                    res = self._run_async_status(task["action"], args, become, ctx,
-                                                 task.get("async_options"))
-                elif task.get("accelerator") and (
-                        self.accelerated_modules
-                        or task.get("accelerator") == "required"):
-                    res = self._run_accelerated_action(task, args, become)
-                    if res is not None:
-                        provenance = {
-                            "mode": "native-agent",
-                            "reason": "accelerated action",
-                        }
-                else:
-                    res = None
+                res = None
+                if self._is_builtin_unarchive(task):
+                    if task.get("async_val"):
+                        res = self._async_check_mode_error(task.get("async_options"))
+                    if res is None:
+                        self._normalize_unarchive_options(args)
+                        res = self._unarchive_creates_skip(args, become)
                 if res is None:
-                    res = self.run_module(task["action"], args, become=become)
+                    self._module_source_bytes = self._baked_module_source(task, args)
+                    if task.get("async_val") and int(task.get("poll") or 0) == 0:
+                        res = self._run_async_module(
+                            task["action"], args, become=become,
+                            async_val=int(task.get("async_val") or 0), ctx=ctx,
+                            options=task.get("async_options"))
+                    elif task.get("action") in ("async_status", "ansible.builtin.async_status",
+                                                "ansible.legacy.async_status"):
+                        res = self._run_async_status(task["action"], args, become, ctx,
+                                                     task.get("async_options"))
+                    elif task.get("accelerator") and (
+                            self.accelerated_modules
+                            or task.get("accelerator") == "required"):
+                        res = self._run_accelerated_action(task, args, become)
+                        if res is not None:
+                            provenance = {
+                                "mode": "native-agent",
+                                "reason": "accelerated action",
+                            }
+                    if res is None:
+                        res = self.run_module(task["action"], args, become=become)
         except Exception as ex:
             res = {"failed": True, "changed": False,
                    "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex)}
@@ -6537,7 +7568,10 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _mark_unsafe(res)
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        if res.get("_ansiroll_action_skipped"):
+            # Core 2.19+ catches an action skip outside its attempt loop.
+            attempt = None
         if isinstance(included_vars, dict):
             # Only the include_vars controller reply carries authored definitions.
             res["ansible_facts"] = _IncludedVars(
@@ -6547,11 +7581,11 @@ class Runtime:
             res["ansible_facts"].controller_reference = included_vars_reference
         if attempt is not None:
             # Available early so changed_when/failed_when can use it.
-            res["attempts"] = attempt
+            res.set_executor_field("attempts", attempt)
         if "rc" in res:
             res.setdefault("failed", res["rc"] not in (0, "0"))
         ectx = ctx
-        if (not (res.get("_ansiroll_unknown_outcome") or res.get("unreachable")) and
+        if (not (res.get("_ansiroll_action_skipped") or res.get("_ansiroll_unknown_outcome") or res.get("unreachable")) and
                 (attempt is not None or task.get("changed_when") is not None or task.get("failed_when") is not None)):
             res.setdefault("failed", False)
             res.setdefault("changed", False)
@@ -6687,8 +7721,27 @@ class Runtime:
                 raise ValueError("parameters are mutually exclusive: ('copy', 'remote_src')")
             args["remote_src"] = not _ansible_boolean(args.pop("copy"))
 
+    def _unarchive_creates_skip(self, args, become):
+        creates = args.get("creates")
+        if not creates:
+            return None
+        if args.get("src") is None or args.get("dest") is None:
+            return {"failed": True, "changed": False, "msg": "src (or content) and dest are required"}
+        creates = self._remote_expand_user(creates, become)
+        if self._needs_become(become):
+            result = self._run_worker_operation("path_exists", {"path": creates}, become=become, raise_on_error=True)
+            exists = result["exists"]
+        else:
+            exists = os.path.exists(creates)
+        if exists:
+            result = {"skipped": True, "changed": False, "msg": "skipped, since %s exists" % creates}
+            if _core_at_least(2, 19):
+                result["_ansiroll_action_skipped"] = True
+            return result
+        return None
+
     def _baked_module_source(self, task, args):
-        """Return baked controller-side input for worker-local memory transport."""
+        """Return controller-side archive bytes for worker-local memory transport."""
         if not self._is_builtin_unarchive(task):
             return None
         decrypt = args.pop("decrypt", True)
@@ -6698,6 +7751,12 @@ class Runtime:
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
         if marker is None:
+            lookup_task_id = task.get("runtime_id")
+            if (self.controller_source_fn and task.get("_live_archive_source") and lookup_task_id
+                    and isinstance(src, str) and src and key != "\0blocked"):
+                if self.native_only:
+                    raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+                return self.controller_source_fn(src, lookup_task_id, archive_decrypt=bool(decrypt))["data"]
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)
         if not task.get("_vault_plaintext") and decrypt and data.startswith(b"$ANSIBLE_VAULT;"):
@@ -6747,7 +7806,7 @@ class Runtime:
                     changed_when_failed = True
                     original_changed = bool(res.get("changed"))
                     res["failed"] = True
-                    res["changed_when_result"] = str(ex)
+                    res.set_executor_field("changed_when_result", str(ex))
                     # Current 2.20+, linear retains a successful module's changed
                     # tally when changed_when itself errors, while displaying
                     # the final failed result as changed=false.
@@ -6756,8 +7815,8 @@ class Runtime:
                         if original_changed:
                             res["_ansiroll_tally_changed"] = True
                     if module_failed:
-                        res["changed_when_suppressed_exception"] = (
-                            module_exception or "module failed before changed_when"
+                        res.set_executor_field(
+                            "changed_when_suppressed_exception", module_exception or "module failed before changed_when",
                         )
                         res["msg"] = (
                             "Task failed. Module failed. A 'changed_when' expression "
@@ -6777,18 +7836,18 @@ class Runtime:
                     # An error while evaluating failed_when fails the task and
                     # is reported through failed_when_result (like Ansible).
                     res["failed"] = True
-                    res["failed_when_result"] = str(ex)
+                    res.set_executor_field("failed_when_result", str(ex))
                     if module_failed:
-                        res["failed_when_suppressed_exception"] = (
-                            module_exception or "module failed before failed_when"
+                        res.set_executor_field(
+                            "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
                 else:
                     res["failed"] = fw_result
-                    res["failed_when_result"] = fw_result
+                    res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
-                        res["failed_when_suppressed_exception"] = (
-                            module_exception or "suppressed by failed_when"
+                        res.set_executor_field(
+                            "failed_when_suppressed_exception", module_exception or "suppressed by failed_when",
                         )
                         if not fw_result:
                             res.pop("exception", None)
@@ -6843,6 +7902,8 @@ class Runtime:
                 # `var:` takes an expression (often dotted), evaluated against vars.
                 try:
                     val = self.templater.evaluate(key, ctx)
+                except VarsFilesError:
+                    raise
                 except jinja2.UndefinedError as ex:
                     val = _captured(str(ex))
                 except Exception:
@@ -6905,6 +7966,13 @@ class Runtime:
             if is_reserved or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", key):
                 return {"failed": True, "changed": False, "msg": "Invalid variable name '%s'" % key}
             facts[_trust_set_fact_value(key)] = _trust_set_fact_value(value)
+        if not facts and _core_at_least(2, 11):
+            return {"failed": True, "changed": False,
+                    "msg": "No key/value pairs provided, at least one is required for this action to succeed"}
+        if task.get("register") and not _core_at_least(2, 12) and _contains_wire_types(facts, _LegacyNativeText):
+            # Core 2.10 and 2.11 wrap a registered set_fact result before
+            # publishing both the register and the fact values.
+            facts = _mark_unsafe(facts, condition_text=True)
         return {"changed": False, "ansible_facts": facts, "_ansible_facts_cacheable": cacheable}
 
     def _set_fact_args(self, task, ctx):
@@ -6969,8 +8037,52 @@ class Runtime:
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)
             if normalized is not _OMIT:
+                if (type(value) is str
+                        and _legacy_templating()
+                        and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
+                        and ((type(normalized) is _LegacyNativeText and _looks_templated(normalized))
+                             or (isinstance(normalized, (dict, list, tuple))
+                                 and _contains_wire_types(normalized, _UnsafeText)))):
+                    normalized = self._preserve_authored_native_fact(value, normalized)
                 args[_FactKeyTemplate(key) if key in explicit_templates else key] = normalized
         return _mark_unsafe(args)
+
+    def _preserve_authored_native_fact(self, source, value):
+        # Only the text in an authored Jinja literal can be restored as
+        # template source. Never infer trust from the rendered value alone.
+        try:
+            parsed = self.templater.env.parse(source)
+        except jinja2.TemplateSyntaxError:
+            return value
+        nodes = jinja2.nodes
+        if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
+            return value
+        output = parsed.body[0].nodes
+        if len(output) != 1:
+            return value
+        expression = output[0]
+        if type(value) is _LegacyNativeText:
+            if (isinstance(expression, nodes.Filter) and expression.name == "string"
+                    and not expression.args and not expression.kwargs
+                    and expression.dyn_args is None and expression.dyn_kwargs is None
+                    and isinstance(expression.node, nodes.Const) and expression.node.value == value):
+                return _AuthoredNativeFactText(value)
+            return value
+        if not isinstance(expression, nodes.Const) or not isinstance(expression.value, str):
+            return value
+
+        def restore(member):
+            if isinstance(member, dict):
+                return {key: restore(item) for key, item in member.items()}
+            if isinstance(member, list):
+                return [restore(item) for item in member]
+            if isinstance(member, tuple):
+                return tuple(map(restore, member))
+            if type(member) is _UnsafeText:
+                return _AuthoredNativeFactText(member)
+            return member
+
+        return restore(value)
 
     def _run_accelerated_action(self, task, args, become=False):
         name = str(task.get("action") or "").split(".")[-1]
@@ -7069,8 +8181,8 @@ class Runtime:
             self._close_workers()
             return None
 
-    def _run_worker_operation(self, op, args, become=False):
-        """Run an internal worker operation used by baked file writes."""
+    def _run_worker_operation(self, op, args, become=False, *, raise_on_error=False):
+        """Run an internal worker operation on the target filesystem."""
         try:
             w = self._get_worker(bool(become))
             self._frame_send(w["proc"], {
@@ -7081,8 +8193,13 @@ class Runtime:
             if response is None:
                 raise RuntimeError("worker closed unexpectedly")
             return response
-        except Exception:
+        except Exception as ex:
+            detail = self._worker_stderr(bool(become)) if raise_on_error else ""
             self._close_workers()
+            if raise_on_error:
+                if detail:
+                    raise RuntimeError("%s: %s" % (ex, detail)) from ex
+                raise
             return None
 
     def _async_dir_option(self, ctx, options, version):
@@ -7156,6 +8273,12 @@ class Runtime:
                 results[convert] = bool(results[convert])
         return results
 
+    def _async_check_mode_error(self, options):
+        if self.check_mode and tuple((options or {}).get("version", (2, 21))) < (2, 17):
+            return {"failed": True, "changed": False,
+                    "msg": "check mode and async cannot be used on same task."}
+        return None
+
     def _run_async_module(self, action, args, become=False, async_val=0, ctx=None,
                           options=None):
         meta = self.modules.get(action)
@@ -7163,9 +8286,9 @@ class Runtime:
             return None
         options = options or {}
         version = tuple(options.get("version", (2, 21)))
-        if self.check_mode and version < (2, 17):
-            return {"failed": True, "changed": False,
-                    "msg": "check mode and async cannot be used on same task."}
+        error = self._async_check_mode_error(options)
+        if error is not None:
+            return error
         params = self._module_params(args)
         # The wrapper and its module receive the same task environment.
         env = dict(self._module_env or {})
@@ -7178,14 +8301,14 @@ class Runtime:
         except Exception as ex:
             detail = self._worker_stderr(bool(become))
             self._close_workers()
-            return {
+            return _ExecutorResult({
                 "failed": True,
                 "changed": False,
                 "msg": "ansiroll: async worker failed for %s (%s); launch outcome is unknown%s"
                        % (meta["module_fqn"], ex, (": " + detail) if detail else ""),
                 "module_stderr": detail,
                 "_ansiroll_unknown_outcome": True,
-            }
+            }, ("module_stderr",))
         if not ack.get("failed"):
             ack["changed"] = True
         return ack
@@ -8092,14 +9215,14 @@ class Runtime:
         except Exception as ex:
             detail = self._worker_stderr(bool(become))
             self._close_workers()
-            return {
+            return _ExecutorResult({
                 "failed": True, "changed": False,
                 "msg": ("ansiroll: module execution worker died before returning a "
                         "result for %s (%s); task outcome is unknown%s"
                         % (meta["module_fqn"], ex, (": " + detail) if detail else "")),
                 "module_stderr": detail,
                 "_ansiroll_unknown_outcome": True,
-            }
+            }, ("module_stderr",))
 
     # ---- persistent worker -------------------------------------------------
     def _run_via_worker(self, meta, params, become, action):
@@ -8373,21 +9496,25 @@ def _template_file_options(source, args, warn):
 
     options = {"trim_blocks": _boolean(args.get("trim_blocks", True)),
                "lstrip_blocks": _boolean(args.get("lstrip_blocks", False))}
+    modern = _core_at_least(2, 19)
     for key in _template_task_only_args():
-        if key.endswith(("_start_string", "_end_string")) and args.get(key) is not None:
+        if key.endswith(("_start_string", "_end_string")) and key in args:
             value = args[key]
+            if value is None and not modern:
+                continue
             if not isinstance(value, (str, int, float, bool)):
                 raise ValueError("%s is expected to be a string" % key)
             options[key] = str(value)
-    if _core_at_least(2, 15) and not _core_at_least(2, 19):
+    if _core_at_least(2, 15):
         # Legacy Core validates task overrides when creating the Jinja overlay.
         # Inline headers are applied afterward and bypass that check.
         variable = options.get("variable_start_string", "{{")
-        if variable in (options.get("block_start_string", "{%"), options.get("comment_start_string", "{#")):
+        block = options.get("block_start_string", "{%")
+        comment = options.get("comment_start_string", "{#")
+        if variable in (block, comment) or modern and block == comment:
             raise ValueError("block, variable and comment start strings must be different")
     has_header = source.startswith("#jinja2:")
     if has_header:
-        modern = _core_at_least(2, 19)
         header, delimiter, source = source.partition("\n")
         if not delimiter:
             raise ValueError("missing newline after #jinja2 override")
@@ -8453,14 +9580,14 @@ def _parse_output(out, err, rc):
             return _normalize_module_result(json.loads(out[start:end + 1]))
         except Exception:
             pass
-    return {
+    return _ExecutorResult({
         "failed": True,
         "changed": False,
         "rc": rc,
         "msg": "ansiroll: could not parse module output",
         "module_stdout": out,
         "module_stderr": err,
-    }
+    }, ("module_stdout", "module_stderr"))
 
 
 def _normalize_module_result(result):
@@ -8483,8 +9610,10 @@ def _result_failed(res):
     return bool(res.get("failed"))
 
 
-def _status_of(res):
-    if _result_failed(res):
+def _status_of(res, *, failed=None):
+    if failed is None:
+        failed = _result_failed(res)
+    if failed:
         return "failed"
     if res.get("unreachable"):
         return "unreachable"
@@ -8521,6 +9650,7 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
          extra_vars=None, pretty=False, profile=False, module_bundle=None,
          resource_reader=None, engine_bootstrap=None, native_only=False):
     runtime_started = time.monotonic()
+    _initialize_time_locale()
     host_vars = dict(host_vars or {})
     host = host_vars.get("inventory_hostname") or _hostname()
     inventory_defaults = {
@@ -8644,9 +9774,13 @@ def main(plays, modules, ansiballz_code, host_vars=None, check_mode=False, diff_
     if not pretty:
         # Emit the accumulated var state + pending handler notifications so a controller
         # can carry them into the next segment (segment-driven delegation).
-        sys.stdout.write("%s %s\n" % (STATE_MARKER, json.dumps(
-            {"vars": (rt.vars if rt else host_vars), "notified": (rt.notified if rt else [])},
-            default=_state_json_default)))
+        state = {"vars": rt.vars if rt else host_vars, "notified": rt.notified if rt else []}
+        if _contains_typed_mapping_keys(state["vars"]):
+            packed = _pack_include_value(state["vars"])
+            state["vars"] = packed["value"]
+            if "mapping_keys" in packed:
+                state["mapping_keys"] = packed["mapping_keys"]
+        sys.stdout.write("%s %s\n" % (STATE_MARKER, json.dumps(state, default=_state_json_default)))
         # Authoritative recap line for controllers (the strategy parses this).
         sys.stdout.write("%s %s\n" % (STATS_MARKER, json.dumps({"host": host, "stats": total})))
         sys.stdout.flush()
@@ -8783,11 +9917,11 @@ def _chan_send(out_fd, obj):
 
 
 def _delegate_template_value(value):
-    if isinstance(value, _NO_TEMPLATE) and _looks_templated(value):
+    if isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
         return {"__ansiroll_unsafe__": str(value)}
     if isinstance(value, (dict, _RawSnapshotMapping)):
         return {key: _delegate_template_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, _HostVarEntries, _RawSnapshotList)):
+    if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
         return [_delegate_template_value(item) for item in value]
     return value
 
@@ -8809,10 +9943,11 @@ _SYNCHRONIZE_VARS = frozenset((
 ))
 
 
-def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths):
+def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths, on_bad_key):
     try:
-        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths)
-    except _CapturedTemplateError as error:
+        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
+                                        on_bad_key)
+    except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
         errors.append((path, str(error)))
     except jinja2.UndefinedError as error:
         if error.__cause__ is None:
@@ -8825,29 +9960,54 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
     return None
 
 
-def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None):
+def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
+                             on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
+    if isinstance(value, _UnavailableControllerVault):
+        errors.append((path, _CONTROLLER_VAULT_ERROR))
+        return None
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate) for key in keys):
+        native_text_type = scalars[2] if scalars is not None else None
+        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+               and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
             wire_keys = keys
         else:
             # Index this mapping on the wire so 8080 and '8080' never collide.
+            encoded_keys = []
+            supported_keys = []
+            for key in keys:
+                try:
+                    encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
+                except (TypeError, ValueError):
+                    if on_bad_key is None:
+                        raise
+                    on_bad_key()
+                    continue
+                encoded_keys.append(encoded)
+                supported_keys.append(key)
+            keys = supported_keys
             wire_keys = [str(index) for index in range(len(keys))]
-            mapping_keys.append((path, [{"fact_template": str(key)} if isinstance(key, _FactKeyTemplate)
-                                        else key for key in keys]))
+            if keys:
+                mapping_keys.append((path, encoded_keys))
         return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
-                                                    (*path, wire_key), scalars, unsafe_paths)
+                                                    (*path, wire_key), scalars, unsafe_paths, on_bad_key)
                 for wire_key, key in zip(wire_keys, keys)}
-    if isinstance(value, (list, tuple, _HostVarEntries, _RawSnapshotList)):
+    if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
         return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
-                                          (*path, index), scalars, unsafe_paths)
+                                          (*path, index), scalars, unsafe_paths, on_bad_key)
                 for index in range(len(value))]
     value = _fail_on_undef(value)
-    if scalars is not None and isinstance(value, (_dt.date, bytes, range)):
-        scalars.append((path, _encode_delegated_key(value)))
-        return None
-    if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value):
+    if scalars is not None:
+        paths, scalar_types, native_text_type = scalars
+        if native_text_type is not None and isinstance(value, native_text_type):
+            marker = _wire_mapping_key(value, native_text_type)
+            paths.append((path, marker))
+            return marker["native_text"][0]
+        if isinstance(value, scalar_types):
+            paths.append((path, _encode_delegated_key(value)))
+            return None
+    if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
         unsafe_paths.append(path)
     return value
 
@@ -8886,14 +10046,38 @@ def _encode_delegated_key(key):
         return {"bytes": base64.b64encode(key).decode("ascii")}
     if isinstance(key, range):
         return {"range": [key.start, key.stop, key.step]}
+    if isinstance(key, complex):
+        return {"complex": [key.real, key.imag]}
+    if key is Ellipsis:
+        return {"ellipsis": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
-def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False):
+_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis))
+
+
+def _wire_mapping_key(key, native_text_type, *, encode=False):
+    if isinstance(key, tuple):
+        return [_wire_mapping_key(part, native_text_type, encode=encode) for part in key]
+    if isinstance(key, _FactKeyTemplate):
+        return {"fact_template": str(key)}
+    if native_text_type is not None and isinstance(key, native_text_type):
+        unsafe = isinstance(key, _LegacyNativeUnsafeText) or getattr(key, "__UNSAFE__", False)
+        return {"native_text": [str.__str__(key), unsafe]}
+    if encode and key is not None and not isinstance(key, (str, int, float)):
+        return _encode_delegated_key(key)
+    return key
+
+
+def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                          on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
-    scalars = [] if preserve_scalars else None
+    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
+    scalars = []
     unsafe_paths = [] if preserve_unsafe else None
-    value = _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=scalars, unsafe_paths=unsafe_paths)
+    scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
+    value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
+                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -8922,56 +10106,133 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False):
+def _contains_wire_types(value, scalar_types):
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if isinstance(member, scalar_types):
+            return True
+        if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
+            seen.add(id(member))
+            if isinstance(member, dict):
+                pending.extend(dict.keys(member))
+                pending.extend(dict.values(member))
+            elif isinstance(member, list):
+                pending.extend(list.__iter__(member))
+            else:
+                pending.extend(member)
+    return False
+
+
+def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                        on_unsupported=None):
+    skipped_key = False
+
+    def skip_key():
+        nonlocal skipped_key
+        skipped_key = True
+
     try:
-        return _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe)
+        packed = _pack_delegated_value(value, preserve_scalars=preserve_scalars, preserve_unsafe=preserve_unsafe,
+                                       native_text_type=native_text_type, on_bad_key=skip_key)
     except (TypeError, ValueError):
-        # A plugin can return arbitrary hashable objects. Such keys cannot
-        # cross the wire, but should not abort callbacks for an include.
-        return {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+        skip_key()
+        packed = {"value": json.loads(json.dumps(value, default=str, skipkeys=True)), "undefined": []}
+    if skipped_key and on_unsupported is not None:
+        on_unsupported("ansiroll: result contains unsupported mapping keys. Some entries may be omitted.")
+    return packed
 
 
-def _decode_delegated_key(key, *, mapping_key=True):
+def _pack_loop_result(result, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
+                      on_unsupported=None):
+    """Encode the loop's generated allitems list once, with references by result index."""
+    entries = result.get("results")
+    shared = None
+    indices = []
+    if isinstance(entries, list):
+        for i, entry in enumerate(entries):
+            extended = getattr(entry, "extended", None)
+            if extended and "allitems" in extended:
+                items = extended["allitems"]
+                if shared is None:
+                    shared = items
+                if items is shared:
+                    indices.append(i)
+    pack_options = {"preserve_scalars": preserve_scalars, "preserve_unsafe": preserve_unsafe,
+                    "native_text_type": native_text_type, "on_unsupported": on_unsupported}
+    if not indices:
+        return _pack_include_value(result, **pack_options)
+    compact = list(entries)
+    for i in indices:
+        entry = entries[i]
+        compact[i] = {**entry, "ansible_loop": {
+            key: value for key, value in entry.extended.items() if key != "allitems"
+        }}
+    packed = _pack_include_value({**result, "results": compact}, **pack_options)
+    packed["loop_allitems"] = _pack_include_value(shared, **pack_options)
+    packed["loop_allitems_indices"] = indices
+    return packed
+
+
+def _restore_loop_allitems(result, packed, restore):
+    if "loop_allitems" in packed:
+        shared = restore(packed["loop_allitems"])
+        for i in packed["loop_allitems_indices"]:
+            result["results"][i]["ansible_loop"]["allitems"] = shared
+    return result
+
+
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part) for part in key)
+        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
-            return _FactKeyTemplate(key["fact_template"])
+            return fact_template(key["fact_template"])
         if "bytes" in key:
             return base64.b64decode(key["bytes"], validate=True)
         if "date" in key:
             return _dt.date(*map(int, key["date"].split("-")))
         if "range" in key:
             return range(*key["range"])
-        timestamp = key["datetime"]
-        sub_minute = re.search(r"([+-])(\d\d):(\d\d):(\d\d)(?:\.(\d{6}))?$", timestamp)
-        fromisoformat = getattr(_dt.datetime, "fromisoformat", None)
-        if fromisoformat is not None and not sub_minute:
-            return fromisoformat(timestamp)
-        # Python 3.5 and 3.6 accept %z offsets without a colon.
-        format_string = "%Y-%m-%dT%H:%M:%S"
-        if sub_minute:
-            timestamp = timestamp[:sub_minute.start()]
-        elif re.search(r"[+-]\d\d:\d\d$", timestamp):
-            timestamp = timestamp[:-3] + timestamp[-2:]
-            format_string += "%z"
-        if "." in timestamp:
-            format_string = format_string.replace("%S", "%S.%f")
-        value = fromisoformat(timestamp) if fromisoformat is not None else _dt.datetime.strptime(timestamp, format_string)
-        if sub_minute:
-            sign, hours, minutes, seconds, micros = sub_minute.groups()
-            offset = _dt.timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds),
-                                   microseconds=int(micros or 0))
-            if sign == "-":
-                offset = -offset
-            if fromisoformat is not None:
-                # fromisoformat can discard offsets smaller than one second.
-                return value.replace(tzinfo=_dt.timezone(offset))
-            # Older interpreters require offsets aligned to a whole minute.
-            key_text = key["datetime"] if mapping_key else None
-            return _legacy_offset_datetime(value, offset, key_text)
-        return value
+        if "complex" in key:
+            return complex(*key["complex"])
+        if "ellipsis" in key:
+            return Ellipsis
+        if "native_text" in key:
+            return native_text(*key["native_text"])
+        return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
     return key
+
+
+def _decode_iso_datetime(timestamp, *, mapping_key=False):
+    key_text = timestamp if mapping_key else None
+    sub_minute = re.search(r"([+-])(\d\d):(\d\d):(\d\d)(?:\.(\d{6}))?$", timestamp)
+    fromisoformat = getattr(_dt.datetime, "fromisoformat", None)
+    if fromisoformat is not None and not sub_minute:
+        return fromisoformat(timestamp)
+    # Python 3.5 and 3.6 accept %z offsets without a colon.
+    format_string = "%Y-%m-%dT%H:%M:%S"
+    if sub_minute:
+        timestamp = timestamp[:sub_minute.start()]
+    elif re.search(r"[+-]\d\d:\d\d$", timestamp):
+        timestamp = timestamp[:-3] + timestamp[-2:]
+        format_string += "%z"
+    if "." in timestamp:
+        format_string = format_string.replace("%S", "%S.%f")
+    value = fromisoformat(timestamp) if fromisoformat is not None else _dt.datetime.strptime(timestamp, format_string)
+    if sub_minute:
+        sign, hours, minutes, seconds, micros = sub_minute.groups()
+        offset = _dt.timedelta(hours=int(hours), minutes=int(minutes), seconds=int(seconds),
+                               microseconds=int(micros or 0))
+        if sign == "-":
+            offset = -offset
+        if fromisoformat is not None:
+            # fromisoformat can discard offsets smaller than one second.
+            return value.replace(tzinfo=_dt.timezone(offset))
+        # Older interpreters require offsets aligned to a whole minute.
+        return _legacy_offset_datetime(value, offset, key_text)
+    return value
 
 
 def _legacy_offset_datetime(value, offset, key_text):
@@ -9007,26 +10268,88 @@ def _replace_delegated_values(value, replacements):
     return value
 
 
-def _restore_rescue_scalars(packed):
+def _restore_wire_scalars(value, scalars, *, native_text=_legacy_native_text):
     return _replace_delegated_values(
-        packed["value"], ((path, _decode_delegated_key(scalar, mapping_key=False))
-                          for path, scalar in packed.get("scalars", ())))
+        value, ((path, _decode_delegated_key(scalar, mapping_key=False, native_text=native_text))
+                for path, scalar in scalars))
 
 
-def _restore_delegated_mapping_keys(value, mapping_keys):
+def _restore_rescue_scalars(packed):
+    return _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
+
+
+def _restore_agent_rescue_value(packed):
+    restored = _restore_rescue_scalars(packed)
+    missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
+    replacements = [(path, missing) for path in packed.get("undefined", ())]
+    replacements.extend((path, _captured(message)) for path, message in packed.get("errors", ()))
+    restored = _replace_delegated_values(restored, replacements)
+    _restore_delegated_mapping_keys(restored, packed.get("mapping_keys", ()))
+    return _mark_unsafe(restored)
+
+
+def _restore_startup_loop_items(wire, snapshots):
+    if wire is None:
+        return
+    table, references = wire
+    values = []
+    for private, packed in table:
+        if private:
+            items = _restore_agent_rescue_value(packed)
+        else:
+            items = _restore_rescue_scalars(packed)
+            _restore_delegated_mapping_keys(items, packed.get("mapping_keys", ()))
+        values.append(items)
+    for scope, entries in references.items():
+        snapshot = snapshots[scope]
+        for name, index, slot in entries:
+            if name in snapshot:
+                snapshot[name]["results"][index]["ansible_loop"]["allitems"] = values[slot]
+
+
+def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
+                                    native_text=_legacy_native_text):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key): container[str(index)] for index, key in enumerate(keys)}
+        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
+                   for index, key in enumerate(keys)}
         container.clear()
         container.update(entries)
     return value
 
 
-def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None):
+def _public_loop_payload(value):
+    packed = _pack_include_value(value)
+    # Walk the same paths as the typed codec, but use JSON-safe keys for
+    # display. Preserve existing text keys even when a typed key spells one.
+    for path, keys in reversed(packed.get("mapping_keys", ())):
+        container = packed["value"]
+        for key in path:
+            container = container[key]
+        decoded = [_decode_delegated_key(key) for key in keys]
+        text_keys = {str(key) for key in decoded if isinstance(key, str)}
+        display = {}
+        for i, key in enumerate(decoded):
+            name = str(key)
+            if not isinstance(key, str):
+                suffix = 1
+                while name in text_keys or name in display:
+                    name = "%s (%d)" % (key, suffix)
+                    suffix += 1
+            display[name] = container[str(i)]
+        container.clear()
+        container.update(display)
+    return packed["value"]
+
+
+def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
+                                preserve_scalars=False, native_text_type=None):
     """Materialize an agent-only alias after the controller asks for it."""
+    previous = templater._resolving_delegated_file_value
+    templater._resolving_delegated_file_value = members is not None and _core_at_least(2, 19)
     try:
         if member is not None:
             container, key = members[member]
@@ -9036,7 +10359,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
             if name == "hostvars" or not isinstance(scope, _PlayVarScope) or isinstance(rendered, _TaskVarTemplate):
                 rendered = templater.resolve_variable(name, rendered, scope)
         mapping = isinstance(rendered, (dict, _RawSnapshotMapping))
-        if members is not None and (mapping or isinstance(rendered, (list, tuple, _HostVarEntries, _RawSnapshotList))):
+        if members is not None and (mapping or isinstance(rendered, (list, tuple, _LazyMappingEntries, _RawSnapshotList))):
             # Send the container's shape without reading any of its members.
             def reserve(key):
                 index = len(members)
@@ -9047,7 +10370,10 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
                      else [reserve(index) for index in range(len(rendered))])
         else:
             slots = None
-        result = _pack_delegated_value(rendered if slots is None else slots)
+        if members is not None and _core_at_least(2, 19) and isinstance(rendered, _Omit):
+            return {"value": None, "undefined": [], "omit_paths": [[]]}
+        result = _pack_delegated_value(rendered if slots is None else slots,
+                                       preserve_scalars=preserve_scalars, native_text_type=native_text_type)
         if slots is not None:
             result["lazy_members"] = True
             if isinstance(rendered, _HostVarView):
@@ -9055,20 +10381,56 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
         return result
     except _CapturedTemplateError as error:
         return {"error": str(error)}
-    except jinja2.UndefinedError:
-        return {"value": None, "undefined": [[]]}
+    except jinja2.UndefinedError as error:
+        result = {"value": None, "undefined": [[]]}
+        if members is not None and _core_at_least(2, 19):
+            result["undefined_hint"] = str(error)
+        return result
     except Exception as error:
         # Finish the channel exchange even when a plugin or expression fails.
         return {"error": "%s: %s" % (type(error).__name__, error)}
+    finally:
+        templater._resolving_delegated_file_value = previous
 
 
-def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, lazy_play=None, controller_vars=None):
+def _is_inline_template_data(value):
+    """Check raw data without resolving any members or losing types on the wire."""
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        kind = type(member)
+        if kind in (dict, list):
+            if id(member) in seen:
+                continue
+            seen.add(id(member))
+            if kind is dict:
+                if any(type(key) is not str or _looks_templated(key) for key in member):
+                    return False
+                if len(member) == 1 and ("__ansiroll_unsafe__" in member or "__ansiroll_vault__" in member):
+                    return False
+                pending.extend(member.values())
+            else:
+                pending.extend(member)
+        elif kind is str:
+            if _looks_templated(member):
+                return False
+        elif kind not in (int, float, bool, type(None)):
+            return False
+    return True
+
+
+def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None,
+                   template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
+        if metadata is not None and key == "hostvars":
+            continue  # The native executor retains the inventory's host scope.
         if key == "omit" and deferred is not None and key not in resolve_keys:
             continue
         try:
@@ -9078,30 +10440,77 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *, laz
                 elif isinstance(value, _PlayVarTemplate):
                     deferred[key] = "play"
                 elif isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic:
-                    deferred[key] = "task" if value._task_vars else "play"
+                    if not (inline_literals and _is_inline_template_data(value._raw)):
+                        deferred[key] = "task" if value._task_vars else "play"
                     value = value._raw
                 elif isinstance(value, _RegisteredResult) or (
-                        isinstance(value, _NO_TEMPLATE) and _looks_templated(value)):
+                        isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True)):
                     deferred[key] = "data"
+                elif metadata is not None and value == _delegate_template_value(value):
+                    # The controller can reuse an identical authored value, provided
+                    # serialization is not erasing runtime template-data markers.
+                    deferred[key] = "original"
                 if (lazy_play is not None and deferred.get(key) == "play"
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
+            eager_snapshot = False
             if templater is not None and (resolve_keys is None or key in resolve_keys):
                 if isinstance(value, _PlayVarTemplate):
                     value = scope[key]
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
+            unavailable_vault = template_metadata is not None and _contains_wire_types(
+                value, (_UnavailableControllerVault,))
+            if eager_snapshot and not unavailable_vault:
+                value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            safe[key] = json.loads(json.dumps(value, default=str))
+            if metadata is not None:
+                packed = _pack_delegated_value(value, preserve_scalars=True)
+                safe[key] = packed.pop("value")
+                if any(packed.values()):
+                    metadata[key] = packed
+            elif template_metadata is not None and (
+                    unavailable_vault or (template_native_text and (
+                        _contains_typed_mapping_keys(value)
+                        or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
+                packed = _pack_delegated_value(
+                    value, preserve_scalars=template_native_text,
+                    native_text_type=_LegacyNativeText if template_native_text else None,
+                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                safe[key] = packed.pop("value")
+                template_metadata[key] = packed
+            else:
+                safe[key] = json.loads(json.dumps(value, default=str))
+        except _UnavailableControllerVaultError as error:
+            if template_metadata is None:
+                raise
+            safe[key] = None
+            template_metadata[key] = {"undefined": [], "errors": [((), str(error))]}
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
             continue
     return safe
+
+
+def _decode_controller_vars_file_values(variables):
+    seen = set()
+
+    def decode(value):
+        if isinstance(value, dict) and value.keys() == {"__ansiroll_vault__"}:
+            return _UnavailableControllerVault()
+        if isinstance(value, (dict, list)) and id(value) not in seen:
+            seen.add(id(value))
+            members = value.items() if isinstance(value, dict) else enumerate(value)
+            for key, member in members:
+                value[key] = decode(member)
+        return value
+
+    for key, value in variables.items():
+        variables[key] = decode(value)
+    return variables
 
 
 def agent_main():
@@ -9111,6 +10520,7 @@ def agent_main():
     (baked into the shipped source), runs the play streaming results, and services
     delegated tasks by asking the controller."""
     g = globals()
+    _initialize_time_locale(g.get("_INJECTED_TIME_LOCALE", ""))
     plays = g["PLAYS"]
     modules = g["MODULES"]
     ansiballz = g["ANSIBALLZ_CODE"]
@@ -9119,20 +10529,24 @@ def agent_main():
     host_vars.update(g.get("_BAKED_GROUP_VARS") or {})
     injected_vars = g.get("_INJECTED_VARS") or {}
     host_var_overrides = g.get("_INJECTED_HOST_VAR_OVERRIDES") or {}
+    extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
     mapping_keys = g.get("_INJECTED_VAR_MAPPING_KEYS") or {}
+    var_scalars = g.get("_INJECTED_VAR_SCALARS")
+    if var_scalars:
+        _restore_wire_scalars(injected_vars, var_scalars.get("host", ()))
+        _restore_wire_scalars(host_var_overrides, var_scalars.get("overrides", ()))
+        _restore_wire_scalars(extra_vars, var_scalars.get("extra", ()))
     _restore_delegated_mapping_keys(injected_vars, mapping_keys.get("host", ()))
     _restore_delegated_mapping_keys(host_var_overrides, mapping_keys.get("overrides", ()))
-    host_vars.update(injected_vars)
     rescue = g.get("_INJECTED_RESCUE_FACTS")
-    if rescue:
-        restored = _restore_rescue_scalars(rescue)
-        missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
-        replacements = [(path, missing) for path in rescue.get("undefined", ())]
-        replacements.extend((path, _captured(message)) for path, message in rescue.get("errors", ()))
-        restored = _replace_delegated_values(restored, replacements)
-        _restore_delegated_mapping_keys(restored, rescue.get("mapping_keys", ()))
-        host_var_overrides.update(_mark_unsafe(restored))
-    extra_vars = dict(g.get("_INJECTED_EXTRA_VARS") or {})
+    rescue_vars = _restore_agent_rescue_value(rescue) if rescue else {}
+    _restore_startup_loop_items(g.get("_INJECTED_LOOP_ITEMS"), {
+        "host": injected_vars, "overrides": host_var_overrides, "rescue": rescue_vars,
+    })
+    for variables in (injected_vars, extra_vars, host_var_overrides):
+        _decode_controller_vars_file_values(variables)
+    host_vars.update(injected_vars)
+    host_var_overrides.update(rescue_vars)
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
     specialized_vars = dict(g.get("_SPECIALIZED_VARS") or {})
     specialized_vars.update(g.get("_FROZEN_VARS") or {})
@@ -9184,12 +10598,13 @@ def agent_main():
         "t": "rescue",
         "task": task.get("runtime_id") or task.get("uuid"),
         "name": task.get("name"),
-        "result": _pack_include_value(result, preserve_scalars=True),
-        "args": _pack_include_value(args, preserve_scalars=True) if args is not None else None,
+        "result": _pack_loop_result(result, preserve_scalars=True, native_text_type=_LegacyNativeText),
+        "args": (_pack_include_value(args, preserve_scalars=True, native_text_type=_LegacyNativeText)
+                 if args is not None else None),
     })
     rt.on_rescue_overrides = lambda writes: _chan_send(resp_fd, {
         "t": "rescue_overrides",
-        "writes": [(_pack_include_value(facts, preserve_scalars=True), no_log, cacheable)
+        "writes": [(_pack_include_value(facts, preserve_scalars=True, native_text_type=_LegacyNativeText), no_log, cacheable)
                    for facts, no_log, cacheable in writes],
     })
     rt.on_warning = lambda message: _chan_send(resp_fd, {"t": "warning", "message": message})
@@ -9203,85 +10618,140 @@ def agent_main():
 
     rt.gather_setup_fn = _gather_setup
     rt.delegate_on_target = delegate_on_target
-    if not delegate_on_target:
-        def _delegate(task, args, become, ctx):
-            # Only the agent has the play's bundled filters and lookup plugins.
-            # Synchronize also reads connection and executable vars directly.
-            action = (task.get("action") or "").rsplit(".", 1)[-1]
-            if action == "template":
-                ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
-            templater = rt.templater if action in ("template", "synchronize") else None
-            resolve_keys = _SYNCHRONIZE_VARS if action == "synchronize" else None
-            defer_template = action == "template" and (
-                ctx.get(_DEFER_LOOKUP_NAMES) or any(_is_deferred_block_var(value) for value in ctx.values())
-            )
-            if defer_template:
-                resolve_keys = {"omit"}
-            deferred = {} if resolve_keys is not None else None
-            lazy_play = set() if action == "synchronize" else None
-            scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
-            frame = {
-                "t": "delegate", "uuid": task.get("uuid"),
-                "runtime_id": task.get("runtime_id"),
-                "action": task.get("action"), "args": args,
-                "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
-                                       controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play),
-                "become": become, "to": task.get("delegate_to"),
-                "become_user": rt.become_user,
-                "check_mode": bool(rt.check_mode),
-                "diff_mode": bool(rt.diff_mode),
-                "no_log": bool(task.get("no_log")),
-                "fallback": bool(task.get("fallback")),
-                "search_dirs": task.get("search_dirs"),
-                "name": task.get("name"),
-            }
-            if action == "template" and rt._copy_transfer_check_mode is not None:
-                frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
-            if lazy_play is not None and deferred:
-                frame["deferred_vars"] = deferred
-            if lazy_play:
-                frame["lazy_play_vars"] = sorted(lazy_play)
-            requested_names = lazy_play or set()
-            members = [] if defer_template else None
-            if defer_template:
-                requested_names = {name for name, kind in deferred.items() if kind in ("task", "play")}
-                if _legacy_non_native(ctx) and not ctx.get(_DEFER_LOOKUP_NAMES):
-                    # Legacy scalar block aliases were sent as template source.
-                    # Let the controller evaluate that source when the file uses it.
-                    requested_names.difference_update(
-                        name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
-                    )
-                if isinstance(ctx.get("hostvars", {}).get(rt.host), _TaskHostVars):
-                    requested_names.add("hostvars")
-                frame["lazy_template_vars"] = sorted(requested_names)
-                # Transport can be lazy while Jinja resolves each referenced name.
-                frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES))
-            _chan_send(resp_fd, frame)
+
+    def _delegate(task, args, become, ctx):
+        # Only the agent has the play's bundled filters and lookup plugins.
+        # Synchronize also reads connection and executable vars directly.
+        action = (task.get("action") or "").rsplit(".", 1)[-1]
+        template_native_text = (action == "template" and _legacy_templating()
+                                and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
+        missing_archive = bool(task.get("_missing_literal_unarchive_source"))
+        if missing_archive:
+            rt._executed_task_args = None
+        native_action = action == "synchronize" or missing_archive
+        modern_template = action == "template" and _core_at_least(2, 19)
+        if action == "template":
+            ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
+        templater = rt.templater if action == "template" or native_action else None
+        resolve_keys = None
+        if native_action:
+            resolve_keys = _SYNCHRONIZE_VARS if action == "synchronize" else set()
+        block_template = action == "template" and any(_is_deferred_block_var(value) for value in ctx.values())
+        # Modern rendering can read one member without resolving its siblings.
+        defer_template = action == "template" and (
+            modern_template or ctx.get(_DEFER_LOOKUP_NAMES) or block_template
+        )
+        if defer_template:
+            resolve_keys = {"omit"}
+        deferred = {} if resolve_keys is not None else None
+        lazy_play = set() if native_action else None
+        scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+        var_metadata = {} if missing_archive else None
+        template_metadata = {} if action == "template" else None
+        frame = {
+            "t": "delegate", "uuid": task.get("uuid"),
+            "runtime_id": task.get("runtime_id"),
+            "action": task.get("action"), "args": args,
+            "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
+                                   controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
+                                   inline_literals=modern_template, metadata=var_metadata,
+                                   template_metadata=template_metadata, template_native_text=template_native_text),
+            "become": become, "to": task.get("delegate_to"),
+            "become_user": rt.become_user,
+            "check_mode": bool(rt.check_mode),
+            "diff_mode": bool(rt.diff_mode),
+            "no_log": bool(task.get("no_log")),
+            "fallback": bool(task.get("fallback")),
+            "search_dirs": task.get("search_dirs"),
+            "name": task.get("name"),
+        }
+        if missing_archive:
+            frame["var_metadata"] = var_metadata
+            host_metadata = {}
+            frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, metadata=host_metadata)
+            frame["host_metadata"] = host_metadata
+        if template_metadata:
+            frame["template_metadata"] = template_metadata
+        if action == "template" and rt._copy_transfer_check_mode is not None:
+            frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+        if task.get("become_omitted"):
+            frame["become_omitted"] = True
+        if lazy_play is not None and deferred:
+            frame["deferred_vars"] = deferred
+        if lazy_play:
+            frame["lazy_play_vars"] = sorted(lazy_play)
+        requested_names = lazy_play or set()
+        members = [] if defer_template else None
+        if defer_template:
+            requested_names = {name for name, kind in deferred.items() if kind in ("task", "play")}
+            if _legacy_non_native(ctx) and not ctx.get(_DEFER_LOOKUP_NAMES):
+                # Legacy scalar block aliases were sent as template source.
+                # Let the controller evaluate that source when the file uses it.
+                requested_names.difference_update(
+                    name for name, value in ctx.items() if isinstance(value, _BlockVarTemplate)
+                )
+            current = ctx.get("hostvars", {}).get(rt.host)
+            if isinstance(current, _TaskHostVars):
+                requested_names.add("hostvars")
+                if modern_template and "hostvars" in frame["vars"]:
+                    inline = [name for name, binding in current.task_bindings.items()
+                              if ctx.get(name) is binding and name not in deferred
+                              and isinstance(frame["vars"].get(name), (dict, list))]
+                    if inline:
+                        frame["inline_hostvars"] = {
+                            "host": rt.host,
+                            "keys": [key for key in current.key_order
+                                     if key in current or key in current.task_bindings],
+                            "inline": inline,
+                        }
+            frame["lazy_template_vars"] = sorted(requested_names)
+            if _legacy_templating():
+                frame["legacy_block_sources"] = sorted(
+                    name for name in requested_names if isinstance(ctx.get(name), _BlockVarTemplate)
+                )
+            # Existing block aliases can perform lookups when Jinja binds names.
+            frame["defer_template_names"] = bool(ctx.get(_DEFER_LOOKUP_NAMES) or (
+                modern_template and not block_template
+            ))
+        _chan_send(resp_fd, frame)
+        native_text_type = _LegacyNativeText if template_native_text else None
+        reply = _chan_recv()
+        while reply and reply.get("t") == "delegate_play_var":
+            name = reply.get("name")
+            member = reply.get("member")
+            fallback = None
+            if member is None and isinstance(name, str) and name in requested_names:
+                template_vars = reply.get("template_vars") if defer_template else None
+                if template_vars:
+                    for key in ("template_mtime", "template_run_date"):
+                        if template_vars.get(key) is not None:
+                            template_vars[key] = _decode_iso_datetime(template_vars[key])
+                    scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
+                fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
+                                                       preserve_scalars=missing_archive or template_native_text,
+                                                       native_text_type=native_text_type)
+            elif members is not None and type(member) is int and 0 <= member < len(members):
+                fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
+                                                       preserve_scalars=template_native_text,
+                                                       native_text_type=native_text_type)
+            _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()
-            while reply and reply.get("t") == "delegate_play_var":
-                name = reply.get("name")
-                member = reply.get("member")
-                fallback = None
-                if member is None and isinstance(name, str) and name in requested_names:
-                    template_vars = reply.get("template_vars") if defer_template else None
-                    if template_vars:
-                        for key in ("template_mtime", "template_run_date"):
-                            if template_vars.get(key) is not None:
-                                template_vars[key] = _dt.datetime.fromisoformat(template_vars[key])
-                        scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
-                    fallback = _resolve_delegated_play_var(name, scope, templater, members=members)
-                elif members is not None and type(member) is int and 0 <= member < len(members):
-                    fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member)
-                _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
-                reply = _chan_recv()
-            if not reply or reply.get("t") != "delegate_result":
-                return {"failed": True, "changed": False,
-                        "msg": "ansiroll: controller did not return a delegate result"}
-            return reply.get("result", {})
+        if not reply or reply.get("t") != "delegate_result":
+            return {"failed": True, "changed": False,
+                    "msg": "ansiroll: controller did not return a delegate result"}
+        if missing_archive and reply.get("executed_args") is not None:
+            rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
+        return reply.get("result", {})
+
+    rt.unarchive_fallback_fn = _delegate
+    if not delegate_on_target:
         rt.delegate_fn = _delegate
 
-        def _controller_source(path, lookup_task_id=None):
-            _chan_send(resp_fd, {"t": "source", "path": path, "lookup_task_id": lookup_task_id})
+        def _controller_source(path, lookup_task_id=None, *, archive_decrypt=None):
+            frame = {"t": "source", "path": path, "lookup_task_id": lookup_task_id}
+            if archive_decrypt is not None:
+                frame["archive_decrypt"] = archive_decrypt
+            _chan_send(resp_fd, frame)
             reply = _chan_recv()
             if not reply or reply.get("t") != "source_result":
                 raise RuntimeError("controller did not return a source result")
@@ -9305,7 +10775,7 @@ def agent_main():
             raise VarsFilesError(result["error"])
         variables = json.loads(result["vars"])
         _restore_delegated_mapping_keys(variables, result["mapping_keys"])
-        result["vars"] = variables
+        result["vars"] = _decode_controller_vars_file_values(variables)
         return result
 
     rt.controller_vars_files_fn = _controller_vars_files
