@@ -6941,6 +6941,8 @@ class Runtime:
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
         special = task.get("special")
+        if special == "set_fact" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _KEYWORD_OMIT)
         if special in ("set_fact", "debug") and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
@@ -6966,7 +6968,8 @@ class Runtime:
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
         # Native legacy scalars normally render eagerly. Debug must keep their
         # sources until its argument renderer can preserve omit padding.
-        debug_aliases = special == "debug" and _legacy_templating() and not _legacy_non_native(ctx)
+        debug_aliases = (special == "debug" and _legacy_templating()
+                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
                                       or lazy_template_vars or include_aliases or check_mode_aliases
@@ -7004,7 +7007,7 @@ class Runtime:
                 continue
             if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)) or (
                     isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
-                if (mixed_lookup or block_template or lazy_template_vars or debug_aliases) and key in task_vars:
+                if (mixed_lookup or block_template or lazy_template_vars) and key in task_vars:
                     host_task_bindings[key] = value
                 # An alias can refer back to the host value it shadows.
                 if key in self._initial_host_vars:
@@ -8640,7 +8643,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return isinstance(value, _Omit) or (
+            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):

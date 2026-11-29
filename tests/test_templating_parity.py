@@ -5714,6 +5714,21 @@ def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_reads_fact_keys_saved_as_omit(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        mapping: "{{ {omit: 'kept', '__omit_place_holder__ansiroll': 'literal'} }}"
+    - debug:
+        msg: "{{ mapping[omit] }}/{{ mapping['__omit_place_holder__ansiroll'] }}"
+""", use_strategy=use_strategy)
+    assert messages == ["kept/literal"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
 @pytest.mark.parametrize("mode", ["pretty", "framed", "strategy"])
 def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mode):
     from ansiroll.runtime import RESULT_MARKER
