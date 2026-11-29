@@ -1697,13 +1697,12 @@ class StrategyModule(StrategyBase):
 
     @staticmethod
     def _controller_lookups(selected_vars_files):
-        from ansiroll.loader import _controller_config_names, _controller_config_values, _controller_env_names
+        from ansiroll.loader import _controller_config_values, _controller_lookup_names
 
-        env_names = _controller_env_names(selected_vars_files, trusted_only=True)
-        config_names = _controller_config_names(selected_vars_files, trusted_only=True)
+        names = _controller_lookup_names(selected_vars_files, trusted_only=True)
         return {
-            "controller_env": {name: os.environ[name] for name in sorted(env_names) if name in os.environ},
-            "controller_config": _controller_config_values(config_names),
+            "controller_env": {name: os.environ[name] for name in sorted(names["env"]) if name in os.environ},
+            "controller_config": _controller_config_values(names["config"]),
         }
 
     def _controller_lookup_header(self, variables, selected_vars_files):

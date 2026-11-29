@@ -59,6 +59,7 @@ _CONTROLLER_LOOKUP_TERMS = {
 _LEGACY_FIRST_LOOKUP = re.compile(
     r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?(env|config)["']\s*,\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"""
 )
+_LOOKUP_CALL_TEXT = re.compile(r"(?:lookup|query|q)\s*(?:\)\s*)*\(")
 
 
 def _vault_secrets(vault_password_file=None):
@@ -1088,10 +1089,15 @@ def _selected_include_lookup_nodes(nodes, template_files):
     return selected
 
 
+class _LookupExpression(str):
+    """A source whose rendered output is evaluated as an expression."""
+
+
 def _lookup_expression_source(value):
-    # Conditions and debug.var also evaluate Jinja without template delimiters.
-    if isinstance(value, str) and not _is_templated(value):
-        return "{{ " + value + " }}"
+    if isinstance(value, dict) and value.keys() == {"__ansiroll_trusted_condition__"}:
+        value = value["__ansiroll_trusted_condition__"]
+    if isinstance(value, str) and not getattr(value, "__UNSAFE__", False):
+        return _LookupExpression(value)
     return value
 
 
@@ -1143,21 +1149,11 @@ def _setup_module_defaults(play, action):
     return [entry for entry in inherited if entry]
 
 
-def _controller_env_names(value, *, trusted_only=False):
-    """Find literal controller-side env lookups that the target must reproduce."""
-    return _controller_lookup_names(value, trusted_only=trusted_only)["env"]
-
-
-def _controller_config_names(value, *, trusted_only=False):
-    """Find literal config lookups whose controller values must be preserved."""
-    return _controller_lookup_names(value, trusted_only=trusted_only)["config"]
-
-
 def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_FactKeyTemplate, _selector_scope, _setup_builtin_lookup, _Templater,
-                          _template_file_options, _template_task_only_args)
+    from .runtime import (_FactKeyTemplate, _selector_scope, _setup_builtin_lookup,
+                          _template_file_options, _template_newline_sequence, _template_task_only_args)
 
     if trusted_only:
         try:
@@ -1175,46 +1171,98 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             if _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
                 names[plugin].add(term)
 
-    def collect(text, environment):
-        templates = [(text, environment)]
+    def values(inputs, bindings, unreachable, *, containers=False):
+        """Yield syntactically finite values without invoking plugins or resolving runtime data."""
+        pending = list(inputs)
+        visited = set()
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, nodes.Node) or id(node) in visited or id(node) in unreachable:
+                continue
+            visited.add(id(node))
+            if isinstance(node, nodes.Name):
+                pending.extend(bindings.get(id(node), {}).get(node.name, ()))
+            elif isinstance(node, nodes.CondExpr):
+                pending.extend((node.expr1, node.expr2))
+            elif containers and isinstance(node, (nodes.List, nodes.Tuple)):
+                pending.extend(node.items)
+            elif containers and isinstance(node, nodes.Dict):
+                for pair in node.items:
+                    pending.extend((pair.key, pair.value))
+            else:
+                yield node
+
+    def collect(text, environment, *, evaluate_output=False):
+        if evaluate_output and not _is_templated(text):
+            text, evaluate_output = "{{ " + text + " }}", False
+        templates = [(text, environment, evaluate_output, False, False)]
         while templates:
-            source, parser = templates.pop()
-            if (source, parser) in sources or not _Templater._LOOKUP_CALL.search(source):
+            entry = templates.pop()
+            source, parser, evaluate_output, first_term_only, projected_output = entry
+            if entry in sources or not _LOOKUP_CALL_TEXT.search(source):
                 continue
-            sources.add((source, parser))
+            sources.add(entry)
             try:
-                bindings, _, calls, _, _ = _selector_scope(parser.parse(source), {}, retain_mutable=True)
-            except (TemplateSyntaxError, RecursionError):
+                tree = parser.parse(source)
+                bindings, unreachable, calls, _, _ = _selector_scope(
+                    tree, {}, retain_mutable=True, lookup_inputs=True, fold_branches=not projected_output)
+            except (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error):
+                if projected_output and not first_term_only:
+                    # Interpolation may supply syntax rather than a value.
+                    # Retain legacy first-term capture from the authored text.
+                    collect_first_terms(source)
                 continue
+            if (parser is env and not projected_output
+                    and all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)):
+                output = [part for node in tree.body if isinstance(node, nodes.Output) for part in node.nodes]
+                if any(isinstance(part, nodes.TemplateData) and _LOOKUP_CALL_TEXT.search(part.data)
+                       for part in output):
+                    # Keep the authored expression text. The generated segments
+                    # are unknown and cannot provide additional lookup terms.
+                    projected = "".join(part.data if isinstance(part, nodes.TemplateData) else "__ansiroll_expr"
+                                        for part in output)
+                    templates.append(("{{ " + projected + " }}", env, False, not evaluate_output, True))
+                if evaluate_output:
+                    for part in values(output, bindings, unreachable, containers=True):
+                        if isinstance(part, nodes.Const) and isinstance(part.value, str):
+                            if _is_templated(part.value):
+                                templates.append((part.value, env, True, False, False))
+                            else:
+                                templates.append(("{{ " + part.value + " }}", env, False, False, False))
             for call in calls:
                 target = call.node
-                if (not isinstance(target, nodes.Name) or target.name not in ("lookup", "query", "q")
-                        or None not in bindings.get(id(target), {}).get(target.name, (None,))):
+                if not isinstance(target, nodes.Name) or target.name not in ("lookup", "query", "q"):
                     continue
+                local = bindings.get(id(target), {}).get(target.name, (None,))
+                rebound = None not in local
+                if rebound and (target.name != "lookup" or all(
+                        isinstance(binding, (nodes.Const, nodes.List, nodes.Tuple, nodes.Dict)) for binding in local)):
+                    continue
+                if first_term_only and target.name != "lookup":
+                    continue
+                positional = list(call.args[1:])
+                if call.args and call.dyn_args is not None:
+                    for expansion in values((call.dyn_args,), bindings, unreachable):
+                        if isinstance(expansion, (nodes.List, nodes.Tuple)):
+                            positional.extend(expansion.items)
                 # The runtime templates string terms and option values before dispatch.
-                inputs = [*call.args[1:], *(keyword.value for keyword in call.kwargs)]
-                seen_inputs = set()
-                while inputs:
-                    arg = inputs.pop()
-                    if id(arg) in seen_inputs:
-                        continue
-                    seen_inputs.add(id(arg))
+                inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
+                if call.dyn_kwargs is not None:
+                    for expansion in values((call.dyn_kwargs,), bindings, unreachable):
+                        if isinstance(expansion, nodes.Dict):
+                            inputs.extend(pair.value for pair in expansion.items)
+                for arg in values(inputs, bindings, unreachable, containers=True):
                     if isinstance(arg, nodes.Const) and _is_templated(arg.value):
-                        templates.append((arg.value, env))
-                    elif isinstance(arg, (nodes.List, nodes.Tuple)):
-                        inputs.extend(arg.items)
-                    elif isinstance(arg, nodes.Dict):
-                        for pair in arg.items:
-                            inputs.extend((pair.key, pair.value))
-                    elif isinstance(arg, nodes.Name):
-                        inputs.extend(bindings.get(id(arg), {}).get(arg.name, ()))
+                        templates.append((arg.value, env, False, first_term_only or rebound, False))
                 if (not call.args or not isinstance(call.args[0], nodes.Const)
                         or not isinstance(call.args[0].value, str)):
                     continue
                 plugin = _setup_builtin_lookup(call.args[0].value)
                 if plugin in names:
                     pattern = _CONTROLLER_LOOKUP_TERMS[plugin]
-                    names[plugin].update(arg.value for arg in call.args[1:] if isinstance(arg, nodes.Const)
+                    terms = call.args[1:2] if first_term_only or rebound else positional
+                    names[plugin].update(arg.value for arg in values(terms, bindings, unreachable)
+                                         if isinstance(arg, nodes.Const)
                                          and isinstance(arg.value, str) and pattern.fullmatch(arg.value))
 
     seen = set()
@@ -1223,7 +1271,9 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         item = pending.pop()
         if isinstance(item, str):
             if not trusted_only or is_trusted_as_template(item):
-                if _is_templated(item):
+                if isinstance(item, _LookupExpression):
+                    collect(item, env, evaluate_output=True)
+                elif _is_templated(item):
                     collect(item, env)
                 else:
                     # Some plain strings become expressions only at runtime,
@@ -1244,22 +1294,29 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             else:
                 pending.extend(item)
 
-    template_options = set(_template_task_only_args()) - {"newline_sequence", "output_encoding"}
+    template_options = set(_template_task_only_args()) - {"output_encoding"}
     for source, args, unresolved in template_files:
-        if not _Templater._LOOKUP_CALL.search(source):
+        if not _LOOKUP_CALL_TEXT.search(source):
             continue
         options = {key: args[key] for key in template_options & args.keys()}
-        for key, value in options.items():
-            if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}:
-                options[key] = value["__ansiroll_unsafe__"]
-        if unresolved or _contains_dynamic_value(options) or {"_raw_params", "_variable_params"} & args.keys():
+        literals = {key: value["__ansiroll_unsafe__"] for key, value in options.items()
+                    if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}}
+        dynamic = any(_contains_dynamic_value(value) for key, value in options.items() if key not in literals)
+        if unresolved or dynamic or {"_raw_params", "_variable_params"} & args.keys():
             # Preserve the previous single-term behavior where the source or
             # its delimiters are only resolved at launch.
             collect_first_terms(source)
             continue
+        options.update(literals)
         try:
             body, settings, _ = _template_file_options(source, options, lambda _: None)
-            parser = env.overlay(**dict(settings))
+            newline = _template_newline_sequence(options)
+            if newline not in ("\n", "\r", "\r\n"):
+                continue
+            parser = env.overlay()
+            settings = {"newline_sequence": newline, "keep_trailing_newline": False, **dict(settings)}
+            for key, value in settings.items():
+                setattr(parser, key, value)
         except (AssertionError, SyntaxError, TypeError, ValueError):
             # Invalid options are reported by the template task if it runs.
             continue

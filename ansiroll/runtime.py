@@ -384,7 +384,7 @@ def _selector_local_values(names, bindings, variables=None):
     return values
 
 
-def _selector_scope(expression, variables, *, retain_mutable=False):
+def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False, fold_branches=True):
     nodes = jinja2.nodes
     bindings = {}
     unreachable = set()
@@ -401,6 +401,13 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
         return {name.name for name in target.find_all(nodes.Name) if name.ctx != "load"}
 
     def branch_value(test, names):
+        if not fold_branches:
+            return None
+        if lookup_inputs and (
+                isinstance(test, (nodes.Filter, nodes.Test))
+                or next(test.find_all((nodes.Filter, nodes.Test)), None) is not None):
+            # A baked plugin can override the Jinja filter or test.
+            return None
         if retain_mutable or in_closure:
             variables_in_test = (test,) if isinstance(test, nodes.Name) else test.find_all(nodes.Name)
             if any(node.name not in names for node in variables_in_test):
@@ -487,6 +494,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
                 visit(value, names, top)
             targets = set().union(*(target_names(target) for target in node.targets))
             local = {**names, **dict.fromkeys(targets, unknown_local)}
+            if lookup_inputs:
+                local.update({target.name: frozenset({value}) for target, value in zip(node.targets, node.values)
+                              if isinstance(target, nodes.Name)})
             for child in node.body:
                 visit(child, local, context)
             return
@@ -518,8 +528,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             local = names.copy()
         for child in node.iter_child_nodes():
             visit(child, local, top if local is names else context)
-        if isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name) and isinstance(
-                node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const)):
+        if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
+                and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
+                     or lookup_inputs)):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -8318,10 +8329,7 @@ class Runtime:
                     return {"failed": True, "changed": False,
                             "msg": "%s is expected to be a string, but got %s instead"
                                    % (key, type(value))}
-            newline_sequence = args.get("newline_sequence", "\n")
-            wrong = ["\\n", "\\r", "\\r\\n"]
-            if newline_sequence in wrong:
-                newline_sequence = ["\n", "\r", "\r\n"][wrong.index(newline_sequence)]
+            newline_sequence = _template_newline_sequence(args)
             if args.get("state") is not None:
                 return {"failed": True, "changed": False,
                         "msg": "'state' cannot be specified on a template"}
@@ -9465,6 +9473,12 @@ def _template_task_only_args():
     if _core_at_least(2, 11):
         return _TEMPLATE_ONLY_ARGS
     return tuple(key for key in _TEMPLATE_ONLY_ARGS if key not in ("comment_start_string", "comment_end_string"))
+
+
+def _template_newline_sequence(args):
+    sequence = args.get("newline_sequence", "\n")
+    escaped = {"\\n": "\n", "\\r": "\r", "\\r\\n": "\r\n"}
+    return escaped.get(sequence, sequence) if isinstance(sequence, str) else sequence
 
 
 def _template_file_options(source, args, warn):

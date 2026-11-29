@@ -295,6 +295,117 @@ def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monke
     assert not runtime.failed
 
 
+def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, monkeypatch):
+    values = {"ANSIROLL_LOOKUP_OUTER_WHEN": "ready", "ANSIROLL_LOOKUP_OUTER_ASSERT": "ready",
+              "ANSIROLL_LOOKUP_OUTER_DEBUG": "-suffix", "ANSIROLL_LOOKUP_OUTER_SECOND": "-second"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    word: ready
+    expressions:
+      - "'{{ word }}' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_ASSERT')"
+  tasks:
+    - assert:
+        that: '{{ expressions }}'
+    - debug:
+        var: "'{{ word }}' ~ (q('env', 'ANSIROLL_LOOKUP_OUTER_DEBUG', 'ANSIROLL_LOOKUP_OUTER_SECOND') | join(''))"
+      when: "'{{ word }}' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_WHEN')"
+""")
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == values
+    for name in values:
+        monkeypatch.delenv(name)
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert runtime.stats["ok"] == 2
+    assert "ready-suffix-second" in frames[-1]["result"].values()
+
+
+def test_controller_lookup_names_preserves_legacy_term_when_interpolation_supplies_syntax():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    source = _lookup_expression_source("{{ operator }} lookup('env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND')")
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_FIRST"}, "config": set()}
+
+
+def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():
+    from ansiroll.loader import _controller_lookup_names
+
+    sources = [
+        """{% set defaults = {'default': "{{ lookup('env', 'SYNTHETIC_FIRST') }}"} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', **defaults) }}""",
+        """{% set definite = "{{ lookup('env', 'SYNTHETIC_SECOND') }}" %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=definite if choose else "") }}""",
+        """{{ q('env', 'SYNTHETIC_LEFT' if choose else 'SYNTHETIC_RIGHT',
+                    'SYNTHETIC_KNOWN' if true else 'SYNTHETIC_PRUNED') }}""",
+        """{{ q('config', *['SYNTHETIC_CONFIG_ONE', 'SYNTHETIC_CONFIG_TWO']) }}""",
+        """{{ q('env', 'SYNTHETIC_OVERRIDDEN') if 'sample' | upper == 'custom' else '' }}""",
+        """{% macro read(lookup) %}{{ lookup('env', 'SYNTHETIC_MACRO', 'SYNTHETIC_UNKNOWN') }}
+           {% endmacro %}{{ read(lookup) }}""",
+        """{% set lookup = 'plain data' %}{{ lookup('env', 'SYNTHETIC_SHADOWED') }}""",
+        """{{ lookup('env', unresolved_term) }}""",
+        """{{ q(unresolved_plugin, 'SYNTHETIC_UNRESOLVED') }}""",
+    ]
+    names = _controller_lookup_names(sources)
+    assert names == {
+        "env": {"SYNTHETIC_FIRST", "SYNTHETIC_MISS", "SYNTHETIC_SECOND", "SYNTHETIC_LEFT",
+                "SYNTHETIC_RIGHT", "SYNTHETIC_KNOWN", "SYNTHETIC_OVERRIDDEN", "SYNTHETIC_MACRO"},
+        "config": {"SYNTHETIC_CONFIG_ONE", "SYNTHETIC_CONFIG_TWO"},
+    }
+
+
+def test_controller_lookup_names_uses_effective_template_lexer_options():
+    from ansiroll.loader import _controller_lookup_names
+
+    templates = [
+        ("OPENq('env', 'SYNTHETIC_WORD')CLOSE",
+         {"variable_start_string": "OPEN", "variable_end_string": "CLOSE"}, False),
+        ("{{< q('env', 'SYNTHETIC_UNSAFE_DELIMITER') >}}",
+         {"variable_start_string": {"__ansiroll_unsafe__": "{{<"}, "variable_end_string": ">}}"}, False),
+        ("#jinja2: line_statement_prefix: 42\n{{ lookup('env', 'SYNTHETIC_HEADER_INVALID') }}", {}, False),
+        ("{{ lookup('env', 'SYNTHETIC_LF') if '\n' == '\\n' else lookup('env', 'SYNTHETIC_CRLF') }}",
+         {"newline_sequence": "\\r\\n"}, False),
+    ]
+    names = _controller_lookup_names({}, template_files=templates)
+    assert names == {"env": {"SYNTHETIC_WORD", "SYNTHETIC_UNSAFE_DELIMITER", "SYNTHETIC_CRLF"}, "config": set()}
+
+
+def test_legacy_controller_lookup_names_accepts_template_header_after_overlay():
+    from ansiroll.loader import _controller_lookup_names, _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("legacy template headers apply settings after overlay validation")
+    template = "#jinja2: comment_start_string: '{{'\n{% set value = q('env', 'SYNTHETIC_LEGACY_HEADER') %}"
+    names = _controller_lookup_names({}, template_files=[(template, {}, False)])
+    assert names == {"env": {"SYNTHETIC_LEGACY_HEADER"}, "config": set()}
+
+
+def test_strategy_scans_selected_lookup_sources_once(monkeypatch):
+    from ansiroll import loader
+
+    selected = [{"value": "{{ lookup('env', 'SYNTHETIC_ONE_PASS') }}"}]
+    calls = []
+
+    def collect(sources, *, trusted_only):
+        calls.append((sources, trusted_only))
+        return {"env": {"SYNTHETIC_ONE_PASS"}, "config": {"SYNTHETIC_OPTION"}}
+
+    monkeypatch.setattr(loader, "_controller_lookup_names", collect)
+    monkeypatch.setattr(loader, "_controller_config_values", lambda names: dict.fromkeys(names, "option"))
+    monkeypatch.setenv("SYNTHETIC_ONE_PASS", "value")
+    strategy = _load_strategy_module().StrategyModule
+    assert strategy._controller_lookups(selected) == {
+        "controller_env": {"SYNTHETIC_ONE_PASS": "value"},
+        "controller_config": {"SYNTHETIC_OPTION": "option"},
+    }
+    assert calls == [(selected, True)]
+
+
 def test_unreadable_deferred_vars_file_reports_an_error_only_when_selected(tmp_path, monkeypatch):
     import builtins
 
