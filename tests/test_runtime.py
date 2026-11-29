@@ -1556,9 +1556,17 @@ class FilterModule:
         return {"choose": choose}
 """ % label},
             {"kind": "test", "name": "matches", "source": """
+from jinja2 import Undefined
+
+class HandlesMarker:
+    accept_args_markers = True
+
+    def __call__(self, value):
+        return isinstance(value, Undefined)
+
 class TestModule:
     def tests(self):
-        return {"matches": lambda value: value == %r}
+        return {"matches": lambda value: value == %r, "handles_marker": HandlesMarker()}
 """ % label},
         ])
 
@@ -1567,6 +1575,7 @@ class TestModule:
     block = "{% if 'first' is matches %}{{ '' | choose }}{% endif %}"
     assert templater.render_string(bare, {}, file_newline="\n") == "first"
     assert templater.render_string(block, {}, file_newline="\n") == "first"
+    assert templater.render_string("{{ missing is handles_marker }}", {}, file_newline="\n") is True
 
     register("second")
     assert templater.render_string(bare, {}, file_newline="\n") == "second"

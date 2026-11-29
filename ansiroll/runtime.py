@@ -4010,7 +4010,8 @@ class _FileContext(_AnsirollContext):
         if _is_undef(__obj):
             return _DeferredFileError(hint=__obj._undefined_message, exc=__obj._undefined_exception)
         templater = __self.environment._ansiroll_templater
-        if not isinstance(__obj, jinja2.runtime.Macro) and __obj not in (templater._g_lookup, templater._g_query):
+        if not isinstance(__obj, jinja2.runtime.Macro) and __obj not in (
+                templater._g_lookup, templater._g_query, _jinja_undef):
             for arg in (*args, *kwargs.values()):
                 if _is_undef(arg):
                     return _DeferredFileError(hint=arg._undefined_message, exc=arg._undefined_exception)
@@ -4335,6 +4336,8 @@ class _Templater:
                 wrapped = _wrap_custom_plugin(fn, self)
                 if kind == "filter":
                     wrapped = _wrap_filter(wrapped, accept_args_markers=accept_args_markers)
+                else:
+                    wrapped.accept_args_markers = accept_args_markers
                 target[pname] = wrapped
                 registered = True
         if registered:
@@ -4742,10 +4745,6 @@ class _Templater:
                 if native_file:
                     file_env.context_class = _FileContext
                     file_env.undefined = _DeferredFileError
-                    file_env.filters = ChainMap({
-                        name: _propagate_file_error(function) for name, function in env.filters.items()
-                        if name not in ("default", "d", "type_debug")
-                    }, env.filters)
                     file_env.tests = ChainMap({
                         name: _propagate_file_error(function) for name, function in env.tests.items()
                         if name not in ("defined", "undefined", "filter", "test")
@@ -4759,6 +4758,10 @@ class _Templater:
                     first = jinja2.filters.FILTERS["first"]
                     if env.filters.get("first") is first:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
+                    file_filters = {
+                        name: _propagate_file_error(file_filters.get(name, function))
+                        for name, function in env.filters.items() if name not in ("default", "d", "type_debug")
+                    }
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env

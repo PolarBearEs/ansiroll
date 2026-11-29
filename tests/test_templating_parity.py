@@ -2236,6 +2236,7 @@ def test_modern_template_file_mapping_views(tmp_path):
         "undefined_copy": "{{ {'mode': missing_member}.values().copy() | string }}",
         "undefined_dict_items": "{{ dict(mode=missing_member).items() }}",
         "hard_error": "{{ dict(mode=undef(123)).keys() | default('ready') }}",
+        "invalid_undef_hint": "{{ undef(missing_member) | default('ready') }}",
         "undefined_item": "{{ {'mode': missing_member}.items() }}",
         "undefined_value": "{{ {'mode': missing_member}.values() }}",
         "undefined_nested_item": "{{ [{'mode': missing_member}.items()] }}",
