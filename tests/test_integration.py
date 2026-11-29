@@ -6627,6 +6627,9 @@ def test_applied_become_omit_uses_inventory_for_the_child(tmp_path, monkeypatch)
     ("false", False, True, [True]),
     ("'{{ dependency_mode }}'", False, None, [False]),
     ("'{{ dependency_mode }}'", True, True, []),
+    ("'{{ omit }}false'", False, None, [False]),
+    ("'{# disabled #}'", False, None, [False]),
+    ("'{# disabled #}'", True, True, []),
 ])
 @pytest.mark.parametrize("nested_apply", [None, "tasks", "role"])
 def test_omit_from_role_apply_restores_each_dependency_task_keyword(
@@ -6700,6 +6703,7 @@ def test_omit_from_role_apply_restores_each_dependency_task_keyword(
     ("role-apply", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-native-omit", "  become: '{{ omit }}'\n", [False]),
     ("role-apply-context", "  become: '{{ omit }}'\n", [False]),
+    ("role-apply-search-path", "", [False]),
 ])
 def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypatch, scope, child_override, expected):
     from ansiroll.loader import _core_version
@@ -6724,6 +6728,15 @@ def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypat
     name: child
     apply:
       become: "{{ lookup('file', ansible_role_name ~ '.txt') | bool }}"
+""")
+            tasks = "- include_role: {name: caller}\n"
+        if scope == "role-apply-search-path":
+            caller = tmp_path / "roles/caller/tasks"
+            caller.mkdir(parents=True)
+            (caller / "main.yml").write_text("""- include_role:
+    name: child
+    apply:
+      become: "{{ ansible_search_path[-1] != playbook_dir }}"
 """)
             tasks = "- include_role: {name: caller}\n"
     else:

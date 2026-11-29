@@ -6310,6 +6310,8 @@ class Runtime:
             return no_log, {}, {}, failure
         try:
             apply_ctx = self._check_mode_template_context(ctx)
+            if "become" in authored_flags and node.get("action") == "include_role" and node.get("search_path"):
+                apply_ctx["ansible_search_path"] = node["search_path"]
             flags = {
                 key: self._execution_flag_value(value, ctx, keyword=key)
                 for key, value in authored_flags.items()

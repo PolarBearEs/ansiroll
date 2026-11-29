@@ -3274,8 +3274,12 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
     node = _include_node(task, "include_role", name, basedir,
                          role_defaults, role_vars, tasks, include_id, ref, handlers)
     if "become" in apply_options.get("apply_flags", ()):
+        search_path = _raw_search_path(task, basedir)
+        loader_basedir = task._loader.get_basedir()
+        if loader_basedir not in search_path:
+            search_path.append(loader_basedir)
         node.update(search_dirs=_search_dirs(task, basedir, "files"),
-                    search_path=_raw_search_path(task, basedir), role_magic=_role_magic(task))
+                    search_path=search_path, role_magic=_role_magic(task))
     if render_apply and isinstance(applied, dict) and applied.get("vars"):
         node["apply_vars"] = _tag_untrusted(applied["vars"])
     node.update(apply_options)
