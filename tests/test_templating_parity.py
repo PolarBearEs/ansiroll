@@ -729,22 +729,40 @@ def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core setup lookup wrapping")
 @pytest.mark.parametrize("native", [False, True])
-def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native):
+@pytest.mark.parametrize("plain", [False, True])
+def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native, plain):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
     monkeypatch.setenv("ANSIROLL_SETUP_UNSAFE_FIXTURE", "synthetic")
     _, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
   vars:
-    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') }}"
+    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)MEMBER }}"
   module_defaults:
     COPY_ACTION:
       content: >-
-        {{ 'valid' if alias | type_debug == 'AnsibleUnsafeText'
-           and lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') | type_debug == 'AnsibleUnsafeText'
+        {{ 'valid' if alias | type_debug == 'EXPECTED'
+           and query('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)[0] | type_debug == 'EXPECTED'
            else missing | mandatory }}
   tasks: []
-""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("PLAIN", str(plain).lower()).replace("MEMBER", "[0]" if plain else "")
+       .replace("EXPECTED", "str" if plain else "AnsibleUnsafeText"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14"),
+                    reason="legacy defaults with qualified Ansible tests")
+@pytest.mark.parametrize("namespace", ["ansible.builtin", "ansible.legacy"])
+def test_legacy_setup_resolves_qualified_tests(tmp_path, namespace):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ 'valid' if 'foo' is NAMESPACE.match('f') else missing | mandatory }}"
+  tasks: []
+""".replace("NAMESPACE", namespace))
     assert recap[3] == "0"
 
 
