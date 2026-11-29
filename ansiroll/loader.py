@@ -1449,18 +1449,25 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         # The first bounded sample can fill up with suffix alternatives
         # before it combines several guards on the left of an authored call.
-        # Seed the call itself and spend the budget on compatible prefixes.
-        for index, choices in enumerate(segments):
-            for text, required in choices:
-                if not _LOOKUP_CALL_TEXT.search(text):
-                    continue
-                for prefix, decisions in bounded_projections(segments[:index], [], required=required):
-                    tail = complete(segments[index + 1:], decisions)
-                    if tail is not None:
-                        suffix, selected = tail
-                        outputs[prefix + text + suffix, selected] = None
-                        if len(outputs) == 64:
-                            return list(outputs)
+        # Give each authored call an initial sample before varying its prefix.
+        authored_seeds = [(index, choice) for index, choices in enumerate(segments)
+                          for choice in choices if _LOOKUP_CALL_TEXT.search(choice[0])]
+        for index, seed in authored_seeds:
+            choices = [*segments[:index], (seed,), *segments[index + 1:]]
+            projection = complete(choices, seed[1])
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
+                    return list(outputs)
+
+        for index, (text, required) in authored_seeds:
+            for prefix, decisions in bounded_projections(segments[:index], [], required=required):
+                tail = complete(segments[index + 1:], decisions)
+                if tail is not None:
+                    suffix, selected = tail
+                    outputs[prefix + text + suffix, selected] = None
+                    if len(outputs) == 64:
+                        return list(outputs)
 
         seeds = [(-1, ("", frozenset()))]
         seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
@@ -1587,7 +1594,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 # The runtime templates string terms and option values before dispatch.
                 inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
                 if call.dyn_kwargs is not None:
-                    for expansion in values((call.dyn_kwargs,), bindings, unreachable):
+                    for expansion in values((call.dyn_kwargs,), bindings, unreachable, macro_options=True):
                         if isinstance(expansion, nodes.Dict):
                             inputs.extend(pair.value for pair in expansion.items)
                 if allowed_terms is None:

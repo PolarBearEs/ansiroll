@@ -386,7 +386,7 @@ def _selector_local_values(names, bindings, variables=None):
 
 
 class _LateMacroLookupBinding:
-    """Reachable lookup-option values from calls in a macro's defining frame."""
+    """Authored lookup-option values reached through known macro calls."""
 
     def __init__(self):
         self.sources = set()
@@ -404,17 +404,17 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
     in_closure = False
     closure_positions = {}
     closure_bindings = {}
-    call_frames = {}
+    lexical_frames = {}
+    active_frame_names = {}
     positions = count()
 
     def record_writes(node, frames):
         # Assignments in a sibling frame never change a closure's binding.
         position = next(positions)
         writes = frames[-1]
+        lexical_frames[id(node)] = frames
         if isinstance(node, (nodes.Macro, nodes.CallBlock)):
             closure_positions[id(node)] = position, frames
-        if isinstance(node, nodes.Call):
-            call_frames[id(node)] = writes
         if isinstance(node, nodes.Name) and node.ctx in ("store", "param"):
             writes[node.name] = position
         elif isinstance(node, (nodes.Import, nodes.Macro)):
@@ -472,7 +472,44 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
         value = _selector_vars_key(test, scope, (), template_variables=variables)
         return _selector_truth(value)
 
+    def record_macro_call(call, names):
+        if not isinstance(call.node, nodes.Name):
+            return
+        targets = names.get(call.node.name, ())
+        if len(targets) != 1:
+            return
+        target, = targets
+        if not isinstance(target, nodes.Macro):
+            return
+        _, definition_frames = closure_positions[id(target)]
+        defining_frame = definition_frames[-1]
+        if not any(frame is defining_frame for frame in lexical_frames[id(call)]):
+            return
+        rebound, defaults = closure_bindings[id(target)]
+        definition = active_frame_names[id(defining_frame)]
+        for name, binding in rebound.items():
+            binding.sources.update(definition.get(name, ()))
+        if call.dyn_args is None and call.dyn_kwargs is None:
+            supplied = {keyword.key for keyword in call.kwargs}
+            for name, (position, value, binding) in defaults.items():
+                if position >= len(call.args) and name not in supplied:
+                    binding.sources.add(value)
+
     def visit(node, names, top=None):
+        if not lookup_inputs:
+            return visit_node(node, names, top)
+        frame = id(lexical_frames[id(node)][-1])
+        previous = active_frame_names.get(frame)
+        active_frame_names[frame] = names
+        try:
+            return visit_node(node, names, top)
+        finally:
+            if previous is None:
+                active_frame_names.pop(frame)
+            else:
+                active_frame_names[frame] = previous
+
+    def visit_node(node, names, top):
         nonlocal in_closure
         if in_closure:
             closure_nodes.add(id(node))
@@ -482,15 +519,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             bindings[id(node)] = names.copy()
         if isinstance(node, nodes.Call):
             calls.append(node)
-            if lookup_inputs and isinstance(node.node, nodes.Name):
-                targets = names.get(node.node.name, ())
-                if len(targets) == 1:
-                    target, = targets
-                    if isinstance(target, nodes.Macro) and id(target) in closure_bindings:
-                        _, frames = closure_positions[id(target)]
-                        if call_frames[id(node)] is frames[-1]:
-                            for name, binding in closure_bindings[id(target)].items():
-                                binding.sources.update(names.get(name, ()))
+            if lookup_inputs:
+                record_macro_call(node, names)
         context = names if top is None else top
         if isinstance(node, nodes.If):
             outcomes = []
@@ -571,13 +601,19 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             # The closure can run after captured names are reassigned.
             # Do not use an old assignment as a literal lookup argument.
             rebound = {}
+            defaults = {}
             if lookup_inputs:
                 position, frames = closure_positions[id(node)]
                 for name in set().union(*frames):
                     write = next((frame[name] for frame in reversed(frames) if name in frame), -1)
                     if write > position:
                         rebound[name] = _LateMacroLookupBinding()
-                closure_bindings[id(node)] = rebound
+                if isinstance(node, nodes.Macro):
+                    defaults = {
+                        node.args[index].name: (index, value, _LateMacroLookupBinding())
+                        for index, value in enumerate(node.defaults, len(node.args) - len(node.defaults))
+                    }
+                closure_bindings[id(node)] = rebound, defaults
             deferred = {name: frozenset({binding}) for name, binding in rebound.items()}
             captured = {**{name: sources | external for name, sources in names.items()}, **deferred}
             captured_context = {**{name: sources | external for name, sources in context.items()}, **deferred}
@@ -588,6 +624,7 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if isinstance(node, nodes.Macro):
                 parameters.add(node.name)
             local = {**captured, **dict.fromkeys(parameters, unknown_local)}
+            local.update({name: frozenset({binding}) for name, (_, _, binding) in defaults.items()})
             for child in node.body:
                 visit(child, local, captured_context)
             in_closure = was_in_closure
