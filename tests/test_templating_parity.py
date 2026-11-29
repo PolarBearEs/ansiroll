@@ -6195,3 +6195,34 @@ def test_vars_files_names_ignore_set_fact_and_register_from_earlier_plays(tmp_pa
     - debug: msg="{{ pick }} {{ tier }}"
 """, {"vars/sf.yml": "pick: from_set_fact\n", "vars/pv.yml": "pick: from_play\n", "vars/hi.yml": "pick: from_reg\n"})
     assert msgs == ["none", "from_play sf"]
+
+
+@pytest.mark.parametrize("looped", [False, True])
+def test_delegated_template_preserves_literal_markup_data(tmp_path, looped):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    literal: !unsafe '{{ 6 * 7 }}'
+    label: ordinary
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      LOOP
+      vars:
+        nested:
+          literal: !unsafe '<nested>'
+          alias: "{{ vars.label }}"
+""".replace("LOOP", "loop: [{literal: !unsafe '{{ 6 * 7 }}'}]" if looped else ""), {
+        "sample.j2": "{{ LITERAL | escape }} {{ nested.literal | escape }} {{ nested.alias | upper }}\n"
+                     .replace("LITERAL", "item.literal" if looped else "literal"),
+    })
+    output = tmp_path / "rendered.txt"
+    expected = _ansible(path, tmp_path)
+    expected_text = output.read_text()
+    assert expected_text.splitlines()[0] == "{{ 6 * 7 }} &lt;nested&gt; ORDINARY"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == expected
+    assert output.read_text() == expected_text

@@ -10792,6 +10792,10 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                     eager_snapshot = resolve_keys is None
             unavailable_vault = template_metadata is not None and _contains_wire_types(
                 value, (_UnavailableControllerVault,))
+            # Direct task bindings, including loop items, can already be
+            # resolved. JSON alone would discard their literal markers.
+            literal_data = (template_metadata is not None and not eager_snapshot
+                            and _contains_wire_types(value, _NO_TEMPLATE))
             if eager_snapshot and not unavailable_vault:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
@@ -10802,13 +10806,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or (template_native_text and (
+                    unavailable_vault or literal_data or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                    preserve_unsafe=literal_data or (unavailable_vault and eager_snapshot))
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
