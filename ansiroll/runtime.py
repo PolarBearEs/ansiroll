@@ -74,6 +74,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_LEGACY_NATIVE_KEYWORD = object()
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 
@@ -81,8 +82,9 @@ _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 class _OmittedApplyBecome:
     """Keep the inherited default while deferring inventory lookup to the task."""
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, parent=None):
         self.fallback = fallback
+        self.parent = parent
 
 
 def _rendered_number(value, source, ctx):
@@ -1121,10 +1123,11 @@ _ACTION_RESULT_FIELDS = frozenset((
 
 
 class _ExecutorResult(dict):
-    def __init__(self, result, executor_fields=()):
+    def __init__(self, result, executor_fields=(), *, callback_diagnostics=None):
         super().__init__(result)
         self.executor_fields = set(executor_fields)
         self.module_fields = {}
+        self.callback_diagnostics = callback_diagnostics
 
     def set_executor_field(self, key, value):
         if key in self and key not in self.executor_fields and _core_at_least(2, 21):
@@ -1183,24 +1186,33 @@ class _LoopItem:
 
 
 class _LoopItemResult(dict):
-    def __init__(self, result, extended):
+    def __init__(self, result, extended, *, callback_diagnostics=None, diagnostic_bindings=()):
         super().__init__(result)
         self.extended = extended if self.get("ansible_loop") is extended else None
+        self.callback_diagnostics = callback_diagnostics
+        self.diagnostic_bindings = diagnostic_bindings
 
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     executor_fields = getattr(result, "executor_fields", ())
+    module_fields = getattr(result, "module_fields", {})
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
         projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        projected = {**result, **{key: value for key, value in bindings.items()
-                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
-        projected.update(getattr(result, "module_fields", {}))
-    return _LoopItemResult(projected, item.extended)
+        bindings = {key: value for key, value in bindings.items()
+                    if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}
+        projected = {**result, **bindings, **module_fields}
+    diagnostics = getattr(result, "callback_diagnostics", None)
+    diagnostic_bindings = ()
+    if diagnostics:
+        diagnostic_bindings = tuple(key for key in ("exception", "warnings", "deprecations")
+                                    if key in bindings and key not in module_fields)
+    return _LoopItemResult(projected, item.extended, callback_diagnostics=diagnostics,
+                           diagnostic_bindings=diagnostic_bindings)
 
 
 def _public_loop_result(result):
@@ -1424,6 +1436,10 @@ class _UnsupportedLookup(Exception):
     """No built-in implementation for this lookup plugin name."""
 
 
+class _FileLookupOptionError(TypeError):
+    """The file plugin rejected a strip option."""
+
+
 def _ansible_boolean(value):
     """ansible.module_utils.parsing.convert_bool.boolean(value, strict=False)."""
     if isinstance(value, bool):
@@ -1458,7 +1474,7 @@ _BOOLEANS_TRUE = frozenset(("y", "yes", "on", "1", "true", "t", 1))
 _BOOLEANS_FALSE = frozenset(("n", "no", "off", "0", "false", "f", 0))
 
 
-def _boolean(value, strict=False):
+def _boolean(value, strict=False, *, reject_unhashable=False):
     """Keyword/action-arg coercion: ansible.module_utils.parsing.convert_bool
     .boolean, which (unlike the `bool` filter) also accepts y/t and n/f."""
     if isinstance(value, bool):
@@ -1473,6 +1489,8 @@ def _boolean(value, strict=False):
         if not strict or value in _BOOLEANS_FALSE:
             return False
     except TypeError:
+        if reject_unhashable:
+            raise
         if not strict:
             return False
     raise TypeError("Invalid boolean value")
@@ -2040,9 +2058,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
     if name == "file":
+        # Core 2.14+ falls back to the option default for explicit null.
+        if kwargs.get("rstrip", True) is None and _core_at_least(2, 14):
+            kwargs = dict(kwargs, rstrip=True)
         vals = []
         lstrip = kwargs.get("lstrip", False)
         rstrip = kwargs.get("rstrip", True)
+        # Core 2.12 began treating these as typed lookup options.
+        if _core_at_least(2, 12):
+            # Core 2.19's non-strict conversion accepts unhashable values.
+            reject_unhashable = not _core_at_least(2, 19)
+            try:
+                lstrip = _boolean(lstrip, reject_unhashable=reject_unhashable)
+                rstrip = _boolean(rstrip, reject_unhashable=reject_unhashable)
+            except TypeError as error:
+                raise _FileLookupOptionError(str(error)) from error
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             for term in map(str, args):
@@ -2062,12 +2092,12 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     if os.path.exists(cand):
                         path = cand
                         break
-            with open(path) as f:
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
                 text = f.read()
             if lstrip:
                 text = text.lstrip()
             if rstrip:
-                text = text.rstrip("\r\n")
+                text = text.rstrip()
             vals.append(text)
         return vals
     if name == "pipe":
@@ -2639,6 +2669,22 @@ class _DelegatedTemplateValue:
             self._value = self._load()
             self._load = None
         return self._value
+
+
+_CONTROLLER_VAULT_ERROR = "could not serialize selected vars file value: Vault value is undecryptable"
+
+
+class _UnavailableControllerVaultError(VarsFilesError):
+    pass
+
+
+class _UnavailableControllerVault(_DelegatedTemplateValue):
+    def __init__(self):
+        super().__init__(self._unavailable)
+
+    @staticmethod
+    def _unavailable():
+        raise _UnavailableControllerVaultError(_CONTROLLER_VAULT_ERROR)
 
 
 class _LoopVarsSnapshot(dict):
@@ -3552,6 +3598,12 @@ def _finalize_legacy_native_text(value, source):
             if _core_at_least(2, 14, 1):
                 parsed = value[0] + parsed + value[0]
             value = type(value)(parsed)
+    return _restore_legacy_native_newlines(value, source)
+
+
+def _restore_legacy_native_newlines(value, source):
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
     missing = (len(source) - len(source.rstrip("\n"))) - (len(value) - len(value.rstrip("\n")))
     if missing > 0:
         padded = value + "\n" * missing
@@ -3619,6 +3671,29 @@ def _native_output_value(value, plain_strings=False, seen=None):
     # Lazy containers can create temporary wrappers while materializing members.
     seen[id(original)] = (original, result)
     return result
+
+
+def _concat_legacy_keyword_segments(nodes):
+    parts = list(nodes)
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    return _finalize_legacy_native_text(value, "")
+
+
+def _concat_legacy_jinja_capture(nodes):
+    import ast
+
+    parts = list(nodes)
+    if not parts:
+        return None
+    value = parts[0] if len(parts) == 1 else "".join(map(str, parts))
+    if isinstance(value, str):
+        try:
+            return ast.literal_eval(ast.parse(value, mode="eval"))
+        except (ValueError, SyntaxError, MemoryError):
+            pass
+    return value
 
 
 def _finalize_text_segment(context, value):
@@ -4181,10 +4256,11 @@ def _finalize_file_value(value, *, preserve_omit=False):
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
-        self.writeline("concat = environment.concat")
+        self.writeline("concat = environment._ansiroll_keyword_capture")
 
     def _output_child_to_const(self, node, frame, finalize):
-        if not isinstance(node, jinja2.nodes.TemplateData):
+        if not isinstance(node, jinja2.nodes.TemplateData) and not (
+                frame.buffer is not None and self.environment._ansiroll_legacy_text_capture):
             raise jinja2.nodes.Impossible()
         return super()._output_child_to_const(node, frame, finalize)
 
@@ -4475,6 +4551,8 @@ class _Templater:
             # Lookup output is data and is never templated again.
             return _mark_unsafe(
                 _lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), k.get("wantlist", False))
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4494,6 +4572,8 @@ class _Templater:
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             return _mark_unsafe(
                 _query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+        except _FileLookupOptionError as error:
+            return self._file_lookup_option_failure(name, error, k.get("errors"), True)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
@@ -4501,6 +4581,17 @@ class _Templater:
             return _captured_jinja_error(e)
         except Exception as e:
             return _captured(str(e))
+
+    def _file_lookup_option_failure(self, name, error, mode, wantlist):
+        if mode not in ("warn", "ignore"):
+            return _captured(str(error))
+        if mode == "warn":
+            message = "An unhandled exception occurred while running the lookup plugin '%s': %s" % (name, error)
+            if self._runtime is None:
+                sys.stderr.write("[WARNING]: %s\n" % message)
+            else:
+                self._runtime.on_warning(message)
+        return [] if wantlist else None
 
     def _template_lookup_term(self, value):
         rendered = self._template_lookup_arg(value)
@@ -4918,11 +5009,12 @@ class _Templater:
                        file_newline=None, file_options=(), file_header=False, conditional_output=False,
                       scalar_assertion=False):
         stripped = text.strip()
-        check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        native_keyword = keyword_template is True
+        legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
-        native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
         if lazy_names:
@@ -4930,20 +5022,36 @@ class _Templater:
         else:
             env = self._strict_env if strict else self.env
         native_file = file_newline is not None and not _legacy_templating()
-        if native_keyword:
-            if env not in self._keyword_environments:
+        if native_keyword or legacy_native_keyword:
+            config = ctx.get("__ansiroll_controller_config") or {}
+            string_filters = (frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+                              if legacy_native_keyword else None)
+            text_capture = legacy_native_keyword and not config.get("ansiroll_native_capture", True)
+            key = (env, native_keyword, string_filters, text_capture)
+            if key not in self._keyword_environments:
                 keyword_env = env.overlay()
-                keyword_env.context_class = _KeywordContext
-                keyword_env.getattr = partial(self._keyword_member, env.getattr)
-                keyword_env.getitem = partial(self._keyword_member, env.getitem)
+                keyword_env._ansiroll_legacy_text_capture = text_capture
+                if native_keyword:
+                    keyword_env.context_class = _KeywordContext
+                    keyword_env.getattr = partial(self._keyword_member, env.getattr)
+                    keyword_env.getitem = partial(self._keyword_member, env.getitem)
+                else:
+                    keyword_env.filters = _LegacyNativeFilters(env.filters, string_filters)
                 keyword_env.keep_trailing_newline = False
                 keyword_env.trim_blocks = True
-                keyword_env.concat = _concat_keyword_segments
+                keyword_env.concat = _concat_keyword_segments if native_keyword else _concat_legacy_keyword_segments
+                # The generated buffers use Jinja's concatenator through Core
+                # 2.12. The outer keyword still uses Ansible's final conversion.
+                keyword_env._ansiroll_keyword_capture = keyword_env.concat
+                if text_capture:
+                    keyword_env._ansiroll_keyword_capture = "".join
+                elif legacy_native_keyword and not _core_at_least(2, 13):
+                    keyword_env._ansiroll_keyword_capture = _concat_legacy_jinja_capture
                 keyword_env.finalize = _concretize
                 keyword_env.code_generator_class = (
                     _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
-                self._keyword_environments[env] = keyword_env
-            env = self._keyword_environments[env]
+                self._keyword_environments[key] = keyword_env
+            env = self._keyword_environments[key]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
             if key not in self._file_environments:
@@ -4967,17 +5075,18 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not legacy_header and (check_mode_template is None or text == stripped)
+        if (not legacy_header and (keyword_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword,
+                            legacy_native_keyword)
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
         if expr is not None:
             try:
-                legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
+                legacy_bare = (file_newline is None and (keyword_template is None or legacy_loop_control)
                                and _legacy_templating())
                 if legacy_bare and text != stripped:
                     tokens = list(env.lex(text))
@@ -5029,8 +5138,8 @@ class _Templater:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
-                elif native_keyword:
-                    result = _concat_keyword_segments(tmpl.generate(ctx))
+                elif native_keyword or legacy_native_keyword:
+                    result = env.concat(tmpl.generate(ctx))
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
@@ -5045,8 +5154,13 @@ class _Templater:
             result = _concretize(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
-            if native_bare or (legacy_loop_control and expr is None
-                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
+            if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
+                # Legacy Core compares the padded placeholder as text.
+                result = str(result)
+            if legacy_native_keyword and expr is None:
+                result = _restore_legacy_native_newlines(result, text)
+            elif legacy_native_keyword or native_bare or (legacy_loop_control and expr is None
+                    and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
@@ -5730,6 +5844,19 @@ class Runtime:
             frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
                                    else loop_label)
         if self.on_result:
+            if not no_log:
+                diagnostics = getattr(result, "callback_diagnostics", None)
+                if diagnostics:
+                    frame["callback_diagnostics"] = diagnostics
+                entries = result.get("results") if not is_item and node.get("loop") is not None else None
+                if isinstance(entries, list):
+                    loop_diagnostics = {
+                        str(i): {"summaries": entry.callback_diagnostics, "bindings": entry.diagnostic_bindings}
+                        for i, entry in enumerate(entries)
+                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics
+                    }
+                    if loop_diagnostics:
+                        frame["loop_diagnostics"] = loop_diagnostics
             if public_loop_item is not None and controller_transport:
                 frame["loop"] = {
                     "name": public_loop_item.name,
@@ -5846,7 +5973,9 @@ class Runtime:
         gather_cached = (play.get("smart_gathering") and isinstance(saved_facts, dict)
                          and saved_facts.get("_ansible_facts_gathered"))
         timeout_template = play.get("gather_timeout_template") or {}
-        play_vars = dict(play.get("vars") or {})
+        controller_files = play.get("controller_vars_files") and self.controller_vars_files_fn is not None
+        # The controller snapshot already applies vars-file precedence for setup.
+        play_vars = {} if controller_files else dict(play.get("vars") or {})
         deferred_files = play.get("deferred_vars_files") or ()
         ordered_files = play.get("ordered_vars_files", timeout_template.get("vars_files"))
         vars_files = ordered_files if ordered_files is not None else deferred_files
@@ -5943,7 +6072,7 @@ class Runtime:
                 self.check_mode = invocation_check_mode
                 return
         # Play templates resolve when consumed, after task precedence is applied.
-        if vars_files and self.controller_vars_files_fn is not None:
+        if controller_files or (vars_files and self.controller_vars_files_fn is not None):
             state = self.controller_vars_files_fn()
             for key in state["missing"]:
                 self.vars.pop(key, None)
@@ -6045,6 +6174,12 @@ class Runtime:
             # A recursive invocation also loads the referenced role's handlers.
             tasks, handlers = targets.get(node["tasks_ref"], (tasks, handlers))
 
+        def include_result(filename):
+            if _core_at_least(2, 21):
+                # UnifiedTaskResult keeps the dispatch filename off its public result.
+                return {"changed": False, "failed": False}
+            return {"changed": False, "include": filename}
+
         def select_body(ctx):
             if "include_selector" not in node:
                 return node.get("file"), tasks, handlers
@@ -6091,6 +6226,8 @@ class Runtime:
         elif items is not None:
             result = {"changed": False, "skipped": True, "results": [],
                       "msg": "No items in the list"}
+            if _core_at_least(2, 21):
+                result["failed"] = False
         if result is None and items is None:
             result, ignore = self._task_gate(node, base_ctx)
             if result is None:
@@ -6119,9 +6256,10 @@ class Runtime:
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
+        unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
-                result = {"changed": False, "include": filename}
+                result = include_result(filename)
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
@@ -6140,7 +6278,7 @@ class Runtime:
             if blocked is None:
                 try:
                     filename, body, body_handlers = select_body(ctx)
-                    result = {"changed": False, "include": filename}
+                    result = include_result(filename)
                 except Exception as error:
                     result = {"changed": False, "failed": True, "msg": str(error)}
             else:
@@ -6149,10 +6287,12 @@ class Runtime:
                 legacy_failure = (result, ignored)
                 break
             # Older executors added loop metadata directly to the result before
-            # aggregating item status. Newer executors keep status separately.
-            if not _core_at_least(2, 21):
+            # aggregating item status and omitted failed on non-failing items.
+            # Unified results keep status separate and report failed explicitly.
+            if unified_results:
+                result.setdefault("failed", False)
+            else:
                 result.update(loop_vars)
-            result.setdefault("failed", False)
             stop = False
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
@@ -6161,13 +6301,13 @@ class Runtime:
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
-                    if not _core_at_least(2, 21):
+                    if not unified_results:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored)
                         break
                     result.update(failed=True, break_when_result=str(ex))
                     stop = True
                 else:
-                    if _core_at_least(2, 21):
+                    if unified_results:
                         result["break_when_result"] = stop
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
@@ -6187,25 +6327,32 @@ class Runtime:
                 aggregate, ignored = legacy_failure
                 aggregate_no_log = aggregate_no_log or include_no_log
                 selected.clear()
+                status = _status_of(aggregate)
             else:
                 failed = any(_result_failed(outcome) for _, outcome, _, _ in results)
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
-                aggregate = {"changed": False, "failed": failed,
+                aggregate = {"changed": False,
                              "results": [reported for _, _, reported, _ in results]}
+                reports_skipped = _core_at_least(2, 11)
+                if failed or unified_results:
+                    aggregate["failed"] = failed
                 if failed:
                     aggregate["msg"] = "One or more items failed"
-                elif skipped:
+                elif skipped and reports_skipped:
                     aggregate.update(skipped=True, msg="All items skipped")
                 else:
                     aggregate["msg"] = "All items completed"
-                ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+                # Core 2.10 counts an all-skipped loop even without a register flag.
+                status = "skipped" if skipped and not failed else _status_of(aggregate)
+                ignored = ignore_loop if unified_results else failed_items_ignored
+                if not skipped and reports_skipped and not unified_results:
+                    aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
-                    status = _status_of(outcome)
-                    if status != "ok":
-                        self.emit(node, status, reported, item=item, ignored=ignored, is_item=True,
+                    item_status = _status_of(outcome)
+                    if item_status != "ok":
+                        self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
-            status = _status_of(aggregate)
             if status != "ok":
                 self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
             if status == "failed":
@@ -6254,18 +6401,28 @@ class Runtime:
         if failure is not None or not (authored_flags or authored_vars):
             return no_log, {}, {}, failure
         try:
+            apply_ctx = self._check_mode_template_context(ctx)
+            role_become = "become" in authored_flags and node.get("action") == "include_role"
+            if role_become and node.get("search_path"):
+                apply_ctx["ansible_search_path"] = node["search_path"]
             flags = {
-                key: self._execution_flag_value(value, ctx, check_mode=key == "check_mode")
+                key: self._execution_flag_value(value, apply_ctx if role_become and key == "become" else ctx, keyword=key)
                 for key, value in authored_flags.items()
             }
             for key, value in flags.items():
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
                     inherited = self._bound_apply_flag(inherited, ctx)
-                    if key == "become" and not isinstance(inherited, _OmittedApplyBecome):
-                        inherited = _OmittedApplyBecome(inherited)
+                    if key == "become":
+                        parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
+                        if isinstance(inherited, _OmittedApplyBecome):
+                            inherited = inherited.fallback
+                        inherited = _OmittedApplyBecome(inherited, parent)
                     flags[key] = inherited
-            applied_vars = _setup_omit(self.template(authored_vars, self._check_mode_template_context(ctx)))
+                elif key == "become" and isinstance(value, str):
+                    # Rendered apply values can contain template delimiters as data.
+                    flags[key] = _UnsafeText(value)
+            applied_vars = _setup_omit(self.template(authored_vars, apply_ctx))
         except Exception as ex:
             return no_log or "no_log" in authored_flags, {}, {}, {
                 "failed": True, "changed": False, "msg": str(ex),
@@ -7037,6 +7194,11 @@ class Runtime:
                             message = "Failed to template loop_control label: %s" % ex
                             warnings = res.get("warnings")
                             res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            diagnostics = getattr(res, "callback_diagnostics", None)
+                            if diagnostics and diagnostics.get("warnings"):
+                                res.callback_diagnostics = dict(
+                                    diagnostics, warnings=[*diagnostics["warnings"], {"event": {"msg": message}}],
+                                )
                             agg.setdefault("warnings", []).append(message)
                             if not no_log:
                                 self.on_warning(message)
@@ -7070,7 +7232,11 @@ class Runtime:
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
-                        res.set_executor_field("break_when_result", str(ex))
+                        message = str(ex)
+                        res.set_executor_field("break_when_result", message)
+                        res.callback_diagnostics = dict(
+                            res.callback_diagnostics or {}, exception={"event": {"msg": message}},
+                        )
                         stop = True
                     else:
                         if _core_at_least(2, 21):
@@ -7286,8 +7452,22 @@ class Runtime:
             delay = 1
         args_cache = {}
         attempt_ctx = dict(ctx)
+        retry_diagnostics = {}
+        seen_diagnostics = set()
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
+            diagnostics = getattr(res, "callback_diagnostics", None) or {}
+            for key in ("warnings", "deprecations"):
+                for summary in diagnostics.get(key) or ():
+                    # Controller summaries have already crossed the JSON wire.
+                    entry = key, json.dumps(summary, sort_keys=True)
+                    if entry not in seen_diagnostics:
+                        seen_diagnostics.add(entry)
+                        retry_diagnostics.setdefault(key, []).append(summary)
+            if retry_diagnostics:
+                if not isinstance(res, _ExecutorResult):
+                    res = _ExecutorResult(res)
+                res.callback_diagnostics = dict(diagnostics, **retry_diagnostics)
             if (res.pop("_ansiroll_action_skipped", False) or res.pop("_ansiroll_unknown_outcome", False)
                     or res.get("unreachable") or attempts <= 1):
                 return res
@@ -7368,11 +7548,12 @@ class Runtime:
     def _execution_flag(self, task, key, ctx, default):
         authored = task.get(key)
         check_mode = key == "check_mode"
+        become = key == "become_override"
         omit_token = ctx.get("omit")
         applied = self._bound_apply_flag(authored, ctx)
         applied_omit = isinstance(applied, _OmittedApplyBecome)
-        value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, check_mode=check_mode)
-        legacy_omit = (check_mode and _legacy_templating() and isinstance(omit_token, str)
+        value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, keyword=key)
+        legacy_omit = ((check_mode or become) and _legacy_templating() and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
         omitted = isinstance(value, _Omit) or value is _KEYWORD_OMIT or legacy_omit
         if omitted:
@@ -7380,24 +7561,46 @@ class Runtime:
                 task.get(key + "_on_omit", default), ctx)
             if isinstance(fallback, _OmittedApplyBecome):
                 fallback = fallback.fallback
-            if check_mode and fallback == "invocation":
+            if become and _legacy_templating() and not applied_omit:
+                value = bool(fallback)
+            elif become:
+                # An ordinary child renders the inherited keyword when its
+                # enclosing apply field omitted itself.
+                if applied_omit:
+                    fallback = self._execution_flag_value(fallback, ctx, keyword=key)
+                try:
+                    value = fallback is not None and _boolean(fallback, strict=True)
+                except TypeError as ex:
+                    raise ValueError("invalid inherited become value") from ex
+            elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
-            if check_mode and fallback == "invalid":
+            elif check_mode and fallback == "invalid":
                 raise ValueError("invalid inherited check_mode value")
-            value = self._execution_flag_value(fallback, ctx, check_mode=check_mode, on_omit=True)
-            if key == "become_override" and not (self.delegate_fn and task.get("delegate_to")):
+            else:
+                value = self._execution_flag_value(fallback, ctx, keyword=key, on_omit=True)
+        applied_become = isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
+        if become and (omitted or applied_become or (value is None and key in task)):
+            # Validate the resolved keyword before checking inventory for the
+            # execution host. Delegation resolves that host on the controller.
+            effective = value is not None and _boolean(value, strict=True)
+            if not (self.delegate_fn and task.get("delegate_to")):
                 inventory_become = ctx.get("ansible_become")
                 if inventory_become is not None:
-                    value = self._execution_flag_value(inventory_become, self._check_mode_template_context(ctx))
-                    return _boolean(value, strict=True), omitted
+                    if omitted:
+                        inventory_ctx = self._check_mode_template_context(ctx)
+                        value = _fail_on_undef(self.template(inventory_become, inventory_ctx))
+                    else:
+                        value = self._execution_flag_value(inventory_become, ctx, keyword=key)
+                    return _boolean(value, strict=True), True
+            return effective, True
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
         return _boolean(value, strict=True), omitted
 
-    def _execution_flag_value(self, value, ctx, *, check_mode=False, on_omit=False):
+    def _execution_flag_value(self, value, ctx, *, keyword, on_omit=False):
         value = self._bound_apply_flag(value, ctx)
-        if check_mode:
+        if keyword == "check_mode":
             if isinstance(value, dict):
                 if value == {"__ansiroll_invocation_check_mode__": True}:
                     return self._invocation_check_mode
@@ -7407,14 +7610,31 @@ class Runtime:
                     if on_omit:
                         raise ValueError("invalid inherited check_mode value")
                     value = value["__ansiroll_raw_apply_check_mode__"]
-            if isinstance(value, str):
-                ctx = self._check_mode_template_context(ctx)
-        return _fail_on_undef(self.template(value, ctx))
+        become = keyword in ("become", "become_override")
+        legacy_become = (become and isinstance(value, str) and _legacy_templating()
+                         and not isinstance(value, _NO_TEMPLATE + (_LegacyNativeText,)))
+        if legacy_become:
+            bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", value)
+            if bare is not None:
+                raw = dict.get(ctx, bare.group(1), ...)
+                if raw is None:
+                    return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
+                if isinstance(raw, Number):
+                    return raw
+        if (keyword == "check_mode" or become) and isinstance(value, str):
+            ctx = self._check_mode_template_context(ctx, become=become)
+        rendered = _fail_on_undef(self.template(value, ctx))
+        return "" if legacy_become and rendered is None and _legacy_non_native(ctx) else rendered
 
     @staticmethod
-    def _check_mode_template_context(ctx):
+    def _check_mode_template_context(ctx, *, become=False):
         native_keyword = _core_at_least(2, 19)
-        ctx = {**ctx, _CHECK_MODE_TEMPLATE: native_keyword}
+        mode = native_keyword
+        if become and not native_keyword:
+            config = ctx.get("__ansiroll_controller_config") or {}
+            if config.get("DEFAULT_JINJA2_NATIVE") is True:
+                mode = _LEGACY_NATIVE_KEYWORD
+        ctx = {**ctx, _CHECK_MODE_TEMPLATE: mode}
         if native_keyword and ctx.get("omit") is _OMIT:
             ctx["omit"] = _KEYWORD_OMIT
         return ctx
@@ -7422,8 +7642,20 @@ class Runtime:
     @staticmethod
     def _bound_apply_flag(value, ctx):
         if isinstance(value, dict) and "__ansiroll_apply_flag__" in value:
-            return ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            bound = ctx[_INCLUDE_APPLY_FLAGS][value["__ansiroll_apply_flag__"]]
+            return Runtime._resolve_omitted_apply_become(value, bound)
         return value
+
+    @staticmethod
+    def _resolve_omitted_apply_become(value, bound):
+        if not isinstance(bound, _OmittedApplyBecome) or "on_omit" not in value:
+            return bound
+        fallback = value["on_omit"]
+        if isinstance(fallback, dict) and "__ansiroll_apply_flag__" in fallback:
+            fallback = Runtime._resolve_omitted_apply_become(fallback, bound.parent)
+            if isinstance(fallback, _OmittedApplyBecome):
+                fallback = fallback.fallback
+        return _OmittedApplyBecome(fallback, bound.parent)
 
     def _resolve_task_no_log(self, task, ctx):
         try:
@@ -7585,7 +7817,8 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
+                              callback_diagnostics=getattr(res, "callback_diagnostics", None))
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -7644,15 +7877,33 @@ class Runtime:
         return res
 
     @staticmethod
+    def _omitted_role_directory(path, linked=False):
+        marker = "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        return marker + ":link" if linked else marker
+
+    @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
-        for part in parts[:-1]:
+        omitted_depth = None
+        for index, part in enumerate(parts[:-1]):
             if part in ("", "."):
                 continue
             if part == "..":
                 if not prefix:
                     return None
-                prefix.pop()
+                if prefix[-1] == "..":
+                    prefix.append("..")
+                    if "/".join(prefix) not in directories:
+                        return None
+                else:
+                    if omitted_depth is not None:
+                        marker = Runtime._omitted_role_directory("/".join(prefix))
+                        if marker + ":parent" in directories:
+                            return Runtime._baked_role_physical_path(
+                                parts[index + 1:], aliases.get(marker + ":parent"), directories, aliases)
+                    prefix.pop()
+                    if omitted_depth is not None and len(prefix) < omitted_depth:
+                        omitted_depth = None
             else:
                 prefix.append(part)
                 directory = "/".join(prefix)
@@ -7660,8 +7911,83 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
+                    if omitted_depth is not None or part.startswith("."):
+                        marker = Runtime._omitted_role_directory(directory)
+                        if (marker + ":link" in directories
+                                or Runtime._omitted_role_directory("", linked=True) in directories):
+                            return "\0live"
+                        if marker in directories:
+                            if omitted_depth is None:
+                                omitted_depth = len(prefix)
+                            continue
                     return None
-        return "/".join(prefix + [parts[-1]])
+        path = "/".join(prefix + [parts[-1]])
+        if omitted_depth is not None:
+            marker = Runtime._omitted_role_directory(path)
+            if marker + ":entry" in directories:
+                return "\0live"
+            return None
+        return path
+
+    @staticmethod
+    def _baked_role_physical_path(parts, current, directories, aliases):
+        """Walk inspected parent routes without needing their original names."""
+        for part in parts[:-1]:
+            if current not in directories:
+                return "\0live"
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = aliases.get(current + ":parent")
+            else:
+                entry = Runtime._omitted_role_directory(current + "/" + part)
+                if entry not in aliases:
+                    return None
+                current = aliases[entry]
+        if current not in directories:
+            return "\0live"
+        entry = Runtime._omitted_role_directory(current + "/" + parts[-1])
+        return "\0live" if entry + ":entry" in directories else None
+
+    @staticmethod
+    def _baked_role_traversal(task, src):
+        normalized = os.path.normpath(src)
+        parts = src.split("/")
+        action = (task.get("action") or "").rsplit(".", 1)[-1]
+        for base, directories, aliases, blocked, files, metadata, conditional in task["_baked_tree_traversal"]:
+            if conditional and parts[0] == task["_baked_tree"]:
+                continue
+            directories = set(directories)
+            traversed = Runtime._baked_role_path(parts, directories, aliases)
+            if traversed == "\0live":
+                return traversed, {}
+            if traversed not in blocked and traversed not in files:
+                continue
+            # Copy checks the raw pathname for recursive directory handling.
+            if action == "copy" and blocked.get(traversed):
+                return None, {}
+            selected = Runtime._baked_role_path(normalized.split("/"), directories, aliases)
+            if selected in blocked:
+                return None, {}
+            # The selected root may acquire its normalized file after
+            # compilation. Fetch it with the original role search order.
+            key = files.get(selected) or "\0live"
+            meta = (task.get("_baked_meta") or {}).get(key) or {}
+            if action == "template" and key is not None:
+                raw_meta = metadata.get(traversed) if traversed != selected else None
+                payload_group = meta.get("inode_group")
+                if raw_meta is not None and (payload_group is None or raw_meta.get("inode_group") != payload_group):
+                    meta = raw_meta
+                meta = dict(meta, fullpath=os.path.join(base, src))
+            return key, meta
+        return src, {}
+
+    @staticmethod
+    def _uses_baked_role_traversal(task, src):
+        if "_baked_tree_traversal" not in task or not isinstance(src, str) or src.startswith(("/", "~")):
+            return False
+        parts = src.split("/")
+        return ".." in parts and parts[-1] not in ("", ".", "..")
 
     @staticmethod
     def _baked_source_key(task, src):
@@ -7680,6 +8006,8 @@ class Runtime:
             return src
         normalized = os.path.normpath(src)
         if ".." in parts:
+            if Runtime._uses_baked_role_traversal(task, src):
+                return Runtime._baked_role_traversal(task, src)[0]
             # Relative Ansible source paths traverse the controller's actual
             # directories. A missing or unbaked component can't be canceled.
             shadowed = (task.get("_baked_tree_shadowed") or {}).get(normalized)
@@ -7711,11 +8039,14 @@ class Runtime:
         if direct_key is not None:
             return direct_key
         if normalized in (task.get("_baked_tree_shadowed") or {}):
-            for _, _, blocked, files in task["_baked_tree_roots"]:
+            roots = task.get("_baked_tree_traversal")
+            candidates = ((root[3], root[4]) for root in roots) if roots is not None else (
+                (root[2], root[3]) for root in task["_baked_tree_roots"])
+            for blocked, files in candidates:
                 if normalized in blocked:
                     break
                 if normalized in files:
-                    return direct.get(lookup, files[normalized] or src)
+                    return direct.get(lookup, files[normalized] or "\0live")
             return "\0blocked"
         return direct.get(lookup, normalized)
 
@@ -7758,7 +8089,7 @@ class Runtime:
         return None
 
     def _baked_module_source(self, task, args):
-        """Return baked controller-side input for worker-local memory transport."""
+        """Return controller-side archive bytes for worker-local memory transport."""
         if not self._is_builtin_unarchive(task):
             return None
         decrypt = args.pop("decrypt", True)
@@ -7767,7 +8098,17 @@ class Runtime:
         src = args.get("src")
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
+        lookup_task_id = task.get("runtime_id") if self.controller_source_fn else None
+        live_role_source = lookup_task_id and key == "\0live"
+        live_archive_source = (lookup_task_id and task.get("_live_archive_source")
+                               and isinstance(src, str) and src and key != "\0blocked")
+        if (live_role_source or (marker is None and live_archive_source)) and self.native_only:
+            raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+        if live_role_source:
+            marker = self.controller_source_fn(src, lookup_task_id).get("data")
         if marker is None:
+            if live_archive_source:
+                return self.controller_source_fn(src, lookup_task_id, archive_decrypt=bool(decrypt))["data"]
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)
         if not task.get("_vault_plaintext") and decrypt and data.startswith(b"$ANSIBLE_VAULT;"):
@@ -7805,8 +8146,11 @@ class Runtime:
         cw = task.get("changed_when")
         fw = task.get("failed_when")
         module_failed = res.get("failed", False)
-        module_exception = res.get("exception") or res.get("msg")
+        action_exception = res.get("exception")
+        module_exception = action_exception or res.get("msg")
         changed_when_failed = False
+        rejected_condition = False
+        failed_when_diagnostic = None
         try:
             if cw is not None:
                 try:
@@ -7853,8 +8197,11 @@ class Runtime:
                             "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
+                    failed_when_diagnostic = "A 'failed_when' expression failed: %s" % ex
                 else:
                     res["failed"] = fw_result
+                    if fw_result:
+                        failed_when_diagnostic = "A 'failed_when' expression evaluated to 'True'."
                     res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
                         res.set_executor_field(
@@ -7863,8 +8210,16 @@ class Runtime:
                         if not fw_result:
                             res.pop("exception", None)
         except UntrustedConditional as ex:
+            rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
+        if failed_when_diagnostic is not None and _core_at_least(2, 21):
+            res.callback_diagnostics = dict(res.callback_diagnostics or {}, exception=failed_when_diagnostic)
+        elif res.callback_diagnostics and (
+                rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
+            res.callback_diagnostics = {
+                name: value for name, value in res.callback_diagnostics.items() if name != "exception"
+            }
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
@@ -7913,6 +8268,8 @@ class Runtime:
                 # `var:` takes an expression (often dotted), evaluated against vars.
                 try:
                     val = self.templater.evaluate(key, ctx)
+                except VarsFilesError:
+                    raise
                 except jinja2.UndefinedError as ex:
                     val = _captured(str(ex))
                 except Exception:
@@ -8407,15 +8764,16 @@ class Runtime:
         else:
             if src is None:
                 return {"failed": True, "changed": False, "msg": "%s: src is required" % name}
-            key = self._baked_source_key(task, src)
+            if self._uses_baked_role_traversal(task, src):
+                key, meta = self._baked_role_traversal(task, src)
+            else:
+                key = self._baked_source_key(task, src)
+                meta = (task.get("_baked_meta") or {}).get(key) or {}
             raw = baked.get(key)
-            meta = (task.get("_baked_meta") or {}).get(key) or {}
-            lookup_task_id = None
-            direct_role_src = (task.get("_baked_tree") and isinstance(src, str)
-                               and not os.path.isabs(src) and ".." not in src.split("/"))
-            if direct_role_src:
-                lookup_task_id = task.get("runtime_id")
-            if raw is None and self.controller_source_fn and (key is not None or lookup_task_id):
+            relative_role_src = task.get("_baked_tree") and isinstance(src, str) and not os.path.isabs(src)
+            direct_role_src = relative_role_src and ".." not in src.split("/")
+            lookup_task_id = task.get("runtime_id") if relative_role_src else None
+            if raw is None and key is not None and self.controller_source_fn and (not relative_role_src or lookup_task_id):
                 try:
                     fetched = (self.controller_source_fn(src, lookup_task_id) if lookup_task_id
                                else self.controller_source_fn(src))
@@ -9957,7 +10315,7 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
     try:
         return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
                                         on_bad_key)
-    except _CapturedTemplateError as error:
+    except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
         errors.append((path, str(error)))
     except jinja2.UndefinedError as error:
         if error.__cause__ is None:
@@ -9973,6 +10331,9 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
 def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
                              on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
+    if isinstance(value, _UnavailableControllerVault):
+        errors.append((path, _CONTROLLER_VAULT_ERROR))
+        return None
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
         native_text_type = scalars[2] if scalars is not None else None
@@ -10428,7 +10789,8 @@ def _is_inline_template_data(value):
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None):
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None,
+                   template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -10459,16 +10821,19 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if (lazy_play is not None and deferred.get(key) == "play"
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
+            eager_snapshot = False
             if templater is not None and (resolve_keys is None or key in resolve_keys):
                 if isinstance(value, _PlayVarTemplate):
                     value = scope[key]
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
+            unavailable_vault = template_metadata is not None and _contains_wire_types(
+                value, (_UnavailableControllerVault,))
+            if eager_snapshot and not unavailable_vault:
+                value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if metadata is not None:
@@ -10477,16 +10842,43 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    _contains_typed_mapping_keys(value) or _contains_wire_types(
-                        value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)):
-                packed = _pack_delegated_value(value, preserve_scalars=True, native_text_type=_LegacyNativeText)
+                    unavailable_vault or (template_native_text and (
+                        _contains_typed_mapping_keys(value)
+                        or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
+                packed = _pack_delegated_value(
+                    value, preserve_scalars=template_native_text,
+                    native_text_type=_LegacyNativeText if template_native_text else None,
+                    preserve_unsafe=unavailable_vault and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
                 safe[key] = json.loads(json.dumps(value, default=str))
+        except _UnavailableControllerVaultError as error:
+            if template_metadata is None:
+                raise
+            safe[key] = None
+            template_metadata[key] = {"undefined": [], "errors": [((), str(error))]}
         except (TypeError, ValueError, RecursionError, jinja2.UndefinedError):
             continue
     return safe
+
+
+def _decode_controller_vars_file_values(variables):
+    seen = set()
+
+    def decode(value):
+        if isinstance(value, dict) and value.keys() == {"__ansiroll_vault__"}:
+            return _UnavailableControllerVault()
+        if isinstance(value, (dict, list)) and id(value) not in seen:
+            seen.add(id(value))
+            members = value.items() if isinstance(value, dict) else enumerate(value)
+            for key, member in members:
+                value[key] = decode(member)
+        return value
+
+    for key, value in variables.items():
+        variables[key] = decode(value)
+    return variables
 
 
 def agent_main():
@@ -10519,6 +10911,8 @@ def agent_main():
     _restore_startup_loop_items(g.get("_INJECTED_LOOP_ITEMS"), {
         "host": injected_vars, "overrides": host_var_overrides, "rescue": rescue_vars,
     })
+    for variables in (injected_vars, extra_vars, host_var_overrides):
+        _decode_controller_vars_file_values(variables)
     host_vars.update(injected_vars)
     host_var_overrides.update(rescue_vars)
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
@@ -10621,7 +11015,7 @@ def agent_main():
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
         var_metadata = {} if missing_archive else None
-        template_metadata = {} if template_native_text else None
+        template_metadata = {} if action == "template" else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
@@ -10629,7 +11023,7 @@ def agent_main():
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
-                                   template_metadata=template_metadata),
+                                   template_metadata=template_metadata, template_native_text=template_native_text),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -10715,14 +11109,19 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
-        return reply.get("result", {})
+        result = reply.get("result", {})
+        diagnostics = reply.get("callback_diagnostics")
+        return _ExecutorResult(result, callback_diagnostics=diagnostics) if diagnostics else result
 
     rt.unarchive_fallback_fn = _delegate
     if not delegate_on_target:
         rt.delegate_fn = _delegate
 
-        def _controller_source(path, lookup_task_id=None):
-            _chan_send(resp_fd, {"t": "source", "path": path, "lookup_task_id": lookup_task_id})
+        def _controller_source(path, lookup_task_id=None, *, archive_decrypt=None):
+            frame = {"t": "source", "path": path, "lookup_task_id": lookup_task_id}
+            if archive_decrypt is not None:
+                frame["archive_decrypt"] = archive_decrypt
+            _chan_send(resp_fd, frame)
             reply = _chan_recv()
             if not reply or reply.get("t") != "source_result":
                 raise RuntimeError("controller did not return a source result")
@@ -10746,7 +11145,7 @@ def agent_main():
             raise VarsFilesError(result["error"])
         variables = json.loads(result["vars"])
         _restore_delegated_mapping_keys(variables, result["mapping_keys"])
-        result["vars"] = variables
+        result["vars"] = _decode_controller_vars_file_values(variables)
         return result
 
     rt.controller_vars_files_fn = _controller_vars_files
