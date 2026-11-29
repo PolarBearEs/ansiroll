@@ -59,6 +59,22 @@ def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
     assert frame["result"]["msg"] == {"8080": "enabled"}
 
 
+def test_non_loop_result_preserves_typed_display_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    rt.emit({"name": "show", "action": "debug"}, "ok", {
+        "msg": {1: "numeric", "1": "literal", (1, 2): "tuple"},
+    })
+    frame, = frames
+    assert json.loads(json.dumps(frame))["result"]["msg"] == {
+        "1 (1)": "numeric", "1": "literal", "(1, 2)": "tuple",
+    }
+
+
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
 def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version, expected):
     from ansiroll import runtime
@@ -2226,6 +2242,30 @@ def test_delegation_resolves_selected_action_variables():
     sent = _delegate_vars(values, rt.templater, {"ansible_rsync_path"})
     assert sent["ansible_rsync_path"] == "/usr/bin/rsync"
     assert sent["unused"] == "{{ rsync_binary }}"
+
+
+@pytest.mark.parametrize("version", ["2.18.20", "2.21.1"])
+def test_delegated_registered_result_keeps_legacy_omit_key_identity_in_modern_templates(monkeypatch, version):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", version)
+    token = str(runtime_mod._OMIT)
+    saved = runtime_mod._RegisteredResult({"results": [
+        {"item": {runtime_mod._OMIT: "kept"}},
+        {"item": {token: "literal"}},
+    ]}, current=False)
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"saved": saved}, resolve_keys={"omit"}, deferred={},
+                                      template_metadata=metadata)
+    value = sent["saved"]
+    if version.startswith("2.21"):
+        value = runtime_mod._restore_delegated_mapping_keys(value, metadata["saved"]["mapping_keys"])
+        assert value["results"][0]["item"] == {runtime_mod._KEYWORD_OMIT: "kept"}
+    else:
+        assert metadata == {}
+        assert value["results"][0]["item"] == {token: "kept"}
+    assert list(value["results"][1]["item"]) == [token]
+    assert type(next(iter(value["results"][1]["item"]))) is str
 
 
 @pytest.mark.parametrize("task_vars", [False, True], ids=["play", "task"])
