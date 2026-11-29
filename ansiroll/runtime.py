@@ -6279,6 +6279,8 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
+        if task.get("special") == "template" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _default_omit())
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -9785,12 +9787,14 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=Fals
     return result
 
 
-def _pack_eager_template_value(value, *, mark_literals=False):
-    """Pack a whole eagerly transferred variable, stopping at its first error."""
+def _pack_eager_template_value(value, *, mark_literals=False, preserve_member_errors=False):
+    """Pack an eager template variable without rereading lazy members."""
     stack = []
     active = set()
     mapping_keys = []
     scalars = []
+    undefined = []
+    errors = []
 
     def pack(member, path):
         if isinstance(member, (dict, _RawSnapshotMapping)):
@@ -9807,24 +9811,40 @@ def _pack_eager_template_value(value, *, mark_literals=False):
             if mark_literals and isinstance(member, _NO_TEMPLATE) and _looks_templated(member, comments=True):
                 return {"__ansiroll_unsafe__": str(member)}
             return member
-        if id(member) in active:
+        backing = member._raw if isinstance(member, (_LazyTplDict, _LazyTplList)) else member
+        identity = id(backing)
+        if identity in active:
             raise ValueError("Circular reference detected")
-        active.add(id(member))
-        stack.append((member, packed, path, iter(zip(keys, wire_keys))))
+        active.add(identity)
+        stack.append((member, packed, path, iter(zip(keys, wire_keys)), identity))
         return packed
 
     root = pack(value, ())
     while stack:
-        source, packed, path, entries = stack[-1]
+        source, packed, path, entries, identity = stack[-1]
         pair = next(entries, None)
         if pair is None:
-            active.remove(id(source))
+            active.remove(identity)
             stack.pop()
             continue
         key, wire_key = pair
-        packed[wire_key] = pack(source[key], (*path, wire_key))
+        member_path = (*path, wire_key)
+        try:
+            packed[wire_key] = pack(source[key], member_path)
+        except jinja2.UndefinedError as error:
+            if not preserve_member_errors:
+                raise
+            if isinstance(error, _CapturedTemplateError):
+                errors.append((member_path, str(error)))
+            elif error.__cause__ is not None:
+                errors.append((member_path, str(error.__cause__)))
+            else:
+                undefined.append(member_path)
+            packed[wire_key] = None
 
-    result = {"value": json.loads(json.dumps(root, default=str)), "undefined": []}
+    result = {"value": json.loads(json.dumps(root, default=str)), "undefined": undefined}
+    if errors:
+        result["errors"] = errors
     if mapping_keys:
         result["mapping_keys"] = json.loads(json.dumps(mapping_keys, default=_encode_delegated_key))
     if scalars:
@@ -10160,8 +10180,7 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None, mapping_keys=None,
-                   template_host=None):
+                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None, template_host=None):
     """Return the serializable part of a task context for controller actions."""
     modern_template = template_metadata is not None and not _legacy_templating()
     safe = {}
@@ -10218,24 +10237,24 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                     if type(local) in (dict, _TaskHostVars) and dict.get(local, "omit") is _NATIVE_OMIT:
                         # Carry the current host's magic binding as metadata without
                         # sending an otherwise plain inventory through the packer.
-                        value = {**value, template_host: {**local, "omit": None}}
-                        synthetic_omit = (template_host, "omit"), {"omit": True}
-                if mark_literals or _has_omit_mapping_key(value, include_values=True):
-                    packed = _pack_eager_template_value(value, mark_literals=mark_literals)
+                        json_value = {**value, template_host: {**local, "omit": None}}
+                        if (not _has_omit_mapping_key(json_value, include_values=True)
+                                and not _contains_typed_mapping_keys(json_value)):
+                            synthetic_omit = (template_host, "omit"), {"omit": True}
+                            value = json_value
+                if (synthetic_omit is None and (mark_literals or _has_omit_mapping_key(value, include_values=True)
+                                                or _contains_typed_mapping_keys(value))):
+                    annotated = _has_omit_mapping_key(value) or _contains_wire_types(value, _WIRE_SCALAR_TYPES)
+                    packed = _pack_eager_template_value(value, mark_literals=mark_literals,
+                                                       preserve_member_errors=annotated)
                     safe[key] = packed.pop("value")
                 else:
                     packed = {"undefined": []}
                     safe[key] = json.loads(json.dumps(value, default=str))
-                if synthetic_omit is not None:
-                    packed.setdefault("scalars", []).append(synthetic_omit)
+                    if synthetic_omit is not None:
+                        packed["scalars"] = [synthetic_omit]
                 if any(packed.values()):
                     template_metadata[key] = packed
-            elif mapping_keys is not None and _has_omit_mapping_key(value):
-                packed = _pack_delegated_value(value)
-                if packed["undefined"] or packed.get("errors"):
-                    continue
-                safe[key] = packed["value"]
-                mapping_keys.extend(([key, *path], keys) for path, keys in packed["mapping_keys"])
             elif metadata is not None:
                 packed = _pack_delegated_value(value, preserve_scalars=True)
                 safe[key] = packed.pop("value")
@@ -10372,6 +10391,8 @@ def agent_main():
         native_action = action == "synchronize" or missing_archive
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
+            if template_modern and ctx.get("omit") is _OMIT:
+                ctx["omit"] = _NATIVE_OMIT
         templater = rt.templater if action == "template" or native_action else None
         resolve_keys = None
         if native_action:
@@ -10402,9 +10423,9 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
-        if template_modern and isinstance(dict.get(scope, "omit"), _Omit):
-            frame["vars"].pop("omit", None)
-            frame["template_builtin_omit"] = True
+        if action == "add_host" and _has_omit_mapping_key(args):
+            frame["inventory_args"] = _pack_delegated_value(args, preserve_scalars=True)
+            frame["args"] = None
         if missing_archive:
             frame["var_metadata"] = var_metadata
             host_metadata = {}
@@ -10463,6 +10484,8 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
+        if action == "add_host" and reply.get("inventory_result") is not None:
+            return _restore_agent_rescue_value(reply["inventory_result"])
         return reply.get("result", {})
 
     rt.unarchive_fallback_fn = _delegate

@@ -2065,6 +2065,28 @@ def test_delegated_template_marker_scan_does_not_resolve_lazy_values(omit_member
                         if omit_member else {})
 
 
+def test_delegated_template_encodes_mapping_key_created_by_lazy_value_once(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    runtime = Runtime({}, "", {})
+    calls = []
+
+    def lookup(name):
+        calls.append(name)
+        return "call-%d" % len(calls)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    data = runtime_mod._LazyTplDict(
+        {"stamp": "{{ {omit: lookup('counting')} }}"}, runtime, {"omit": runtime_mod._NATIVE_OMIT})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, template_metadata=metadata)
+    assert sent == {"data": {"stamp": {"0": "call-1"}}}
+    assert calls == ["counting"]
+    value = runtime_mod._restore_delegated_mapping_keys(sent["data"], metadata["data"]["mapping_keys"])
+    assert value == {"stamp": {runtime_mod._NATIVE_OMIT: "call-1"}}
+
+
 def test_template_delegate_hostvars_with_only_magic_omit_use_json(monkeypatch):
     from ansiroll import runtime as runtime_mod
 
@@ -2106,13 +2128,45 @@ def test_template_delegate_discards_an_undefined_mapping_before_later_lookups(mo
     monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {})
     runtime.templater.env.globals["lookup"] = lambda name: pytest.fail("later lookup ran")
-    raw = {"broken": "{{ missing }}", "optional": runtime_mod._NATIVE_OMIT,
-           "later": {"lookup_result": "{{ lookup('counting') }}"}}
+    raw = {"broken": "{{ missing }}", "later": {"lookup_result": "{{ lookup('counting') }}"}}
     data = runtime_mod._LazyTplDict(raw, runtime, {})
     metadata = {}
     sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, template_metadata=metadata)
     assert sent == {}
     assert metadata == {}
+
+
+def test_template_delegate_retains_typed_inventory_and_member_errors(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    omit = runtime_mod._NATIVE_OMIT
+    hostvars = {"local": {
+        "omit": omit,
+        omit: "typed",
+        8080: "number",
+        "8080": "text",
+        "broken": runtime_mod._AnsirollUndefined(name="missing"),
+    }}
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"hostvars": hostvars}, template_metadata=metadata, template_host="local")
+    packed = {"value": sent["hostvars"], **metadata["hostvars"]}
+    local = runtime_mod._restore_agent_rescue_value(packed)["local"]
+    assert local["omit"] is omit
+    assert local[omit] == "typed"
+    assert local[8080] == "number"
+    assert local["8080"] == "text"
+    assert runtime_mod._is_undef(local["broken"])
+
+
+def test_eager_template_packer_rejects_cycles_through_lazy_wrappers():
+    from ansiroll import runtime as runtime_mod
+
+    raw = {}
+    raw["cycle"] = raw
+    value = runtime_mod._LazyTplDict(raw, Runtime({}, "", {}), {})
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        runtime_mod._pack_eager_template_value(value)
 
 
 def test_explicit_native_omit_blocks_gather_default_before_setup_default(monkeypatch):
