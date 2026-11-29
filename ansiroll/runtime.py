@@ -30,7 +30,7 @@ import hashlib
 import re
 import shlex
 from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections.abc import Generator, ItemsView, KeysView, Mapping, MutableMapping, MutableSequence, Sequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
@@ -2263,6 +2263,18 @@ def _read_lazy_member(container, value):
     return resolved
 
 
+def _legacy_file_member(container, key, source, read):
+    # Only file serialization can revisit an emitted member after trying JSON.
+    templater = getattr(container._rt, "templater", None)
+    cache = getattr(templater, "_legacy_file_members", None)
+    if cache is None:
+        return read(source)
+    members = cache.setdefault(id(container), (container, {}))[1]
+    if key not in members or members[key][0] is not source:
+        members[key] = source, read(source)
+    return members[key][1]
+
+
 class _LazyTplDict(dict):
     """A vars container whose values render only when accessed."""
 
@@ -2292,7 +2304,7 @@ class _LazyTplDict(dict):
         return self._resolve(k, dict.__getitem__(self, k))
 
     def _resolve(self, key, value):
-        return self._read_member(value)
+        return _legacy_file_member(self, key, value, self._read_member)
 
     def _read_member(self, value):
         return _read_lazy_member(self, value)
@@ -3340,17 +3352,17 @@ class _LazyTplList(list):
         return ctx
 
     def __getitem__(self, i):
-        v = list.__getitem__(self, i)
+        value = list.__getitem__(self, i)
         if isinstance(i, slice):
-            return [self._read_member(x) for x in v]
-        return self._read_member(v)
+            return [self._read_member(member) for member in value]
+        return _legacy_file_member(self, i, value, self._read_member)
 
     def _read_member(self, value):
         return _read_lazy_member(self, value)
 
     def __iter__(self):
-        for v in list.__iter__(self):
-            yield self._read_member(v)
+        for i, value in enumerate(list.__iter__(self)):
+            yield _legacy_file_member(self, i, value, self._read_member)
 
     def pop(self, index=-1):
         value = list.pop(self, index)
@@ -3715,7 +3727,19 @@ def _native_output_value(value, plain_strings=False, seen=None, *, file_output=F
     value = _concretize(value)
     if isinstance(value, (KeysView, type({}.keys()))):
         value = list(value)
-    if isinstance(value, (dict, _RawSnapshotMapping)):
+    if file_output and not plain_strings:
+        # Core only converts its known collection types during concatenation.
+        mapping = type(value) is dict or isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping))
+        sequence = type(value) in (list, tuple) or isinstance(value, (_LazyTplList, _LazyTplTuple, _RawSnapshotList))
+        if not mapping and not sequence and not _is_undef(value):
+            return value
+    elif file_output:
+        mapping = isinstance(value, Mapping)
+        sequence = isinstance(value, (Sequence, set, frozenset)) and not isinstance(value, (str, bytes, range))
+    else:
+        mapping = isinstance(value, (dict, _RawSnapshotMapping))
+        sequence = isinstance(value, (list, tuple, _RawSnapshotList))
+    if mapping:
         result = {}
         for key, member in value.items():
             if isinstance(member, _Omit) or member is _KEYWORD_OMIT:
@@ -3725,13 +3749,12 @@ def _native_output_value(value, plain_strings=False, seen=None, *, file_output=F
                 key = _KEYWORD_OMIT
             elif plain_strings and isinstance(key, str):
                 key = str(key)
-            elif file_output and isinstance(key, tuple):
-                # Core finalizes tuple keys into lists before rebuilding the mapping.
+            elif file_output:
                 key = _native_output_value(key, plain_strings, seen, file_output=True)
             else:
                 key = _fail_on_undef(key)
             result[key] = _native_output_value(member, plain_strings, seen, file_output=file_output)
-    elif isinstance(value, (list, tuple, _RawSnapshotList)):
+    elif sequence:
         result = [_native_output_value(member, plain_strings, seen, file_output=file_output) for member in value
                   if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT]
     else:
@@ -4514,6 +4537,7 @@ class _Templater:
         self.env._ansiroll_templater = self
         self._resolving = []        # variable templates being rendered (cycles)
         self._runtime = None        # bound by Runtime for lazy containers
+        self._legacy_file_members = None
         filters = _PluginDict("filter", self._plugin_errors["filter"])
         filters.update(self.env.filters)
         self.env.filters = filters
@@ -5242,12 +5266,12 @@ class _Templater:
                     result = _concat_file_output(part for part in (prefix, result, suffix)
                                                  if not isinstance(part, str) or part)
                 elif prefix or suffix:
-                    if _core_at_least(2, 13):
-                        _fail_on_undef(result)
-                    result = prefix + str(_finalize_text_segment(ctx, result)) + suffix
+                    segment = _finalize_text_segment(ctx, result)
+                    result = prefix + _legacy_file_text(segment, self, ctx, concatenate=True) + suffix
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
-                    result = (str(_finalize_text_segment(ctx, result)) if result is None
-                              else _legacy_file_text(result))
+                    if not (_legacy_native_file(ctx) and isinstance(result, (Mapping, list, tuple))):
+                        result = (str(_finalize_text_segment(ctx, result)) if result is None
+                                  else _legacy_file_text(result, self, ctx))
             if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
@@ -5311,55 +5335,60 @@ def _as_text(v):
     return str(v)
 
 
-def _has_tuple_mapping_key(value):
-    pending = [value]
-    seen = set()
+def _legacy_native_file(ctx):
+    # The template action switched to a text-only environment in Core 2.11.
+    return not _core_at_least(2, 11) and (ctx.get("__ansiroll_controller_config") or {}).get(
+        "DEFAULT_JINJA2_NATIVE") is True
+
+
+def _validate_legacy_file_members(value, strict):
+    has_tuple_key = False
+
+    def mapping_members(mapping):
+        nonlocal has_tuple_key
+        for key, member in mapping.items():
+            has_tuple_key = has_tuple_key or isinstance(key, tuple)
+            yield key
+            yield member
+
+    pending = [iter((value,))]
+    seen = {}
     while pending:
-        member = pending.pop()
-        if not isinstance(member, (dict, list, tuple)) or id(member) in seen:
-            continue
-        seen.add(id(member))
-        if isinstance(member, dict):
-            if any(isinstance(key, tuple) for key in member):
-                return True
-            pending.extend(member.values())
+        for member in pending[-1]:
+            if _is_undef(member):
+                if strict:
+                    member._fail_with_undefined_error()
+                _raise_captured_template_error(member)
+            elif isinstance(member, (Mapping, list, tuple, _LazyMappingEntries, _RawSnapshotList)):
+                if id(member) not in seen:
+                    seen[id(member)] = member
+                    pending.append(mapping_members(member) if isinstance(member, Mapping) else iter(member))
+                    break
         else:
-            pending.extend(member)
-    return False
+            pending.pop()
+    return has_tuple_key
 
 
-def _materialize_legacy_file_value(value, seen):
-    if id(value) in seen:
-        return seen[id(value)][1]
-    if type(value) is dict or isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping)):
-        result = {}
-        seen[id(value)] = (value, result)
-        result.update((key, _materialize_legacy_file_value(member, seen))
-                      for key, member in value.items())
-        return result
-    if type(value) is list or isinstance(value, (_LazyTplList, _HostVarEntries, _RawSnapshotList)):
-        result = []
-        seen[id(value)] = (value, result)
-        result.extend(_materialize_legacy_file_value(member, seen) for member in value)
-        return result
-    if type(value) is tuple or isinstance(value, _LazyTplTuple):
-        return tuple(_materialize_legacy_file_value(member, seen) for member in value)
-    # Caller-supplied container subclasses retain their JSON and text behavior.
-    return value
-
-
-def _legacy_file_text(value):
-    # Keep the rendered members if JSON fails on a tuple key.
-    value = _materialize_legacy_file_value(value, {})
+def _legacy_file_text(value, templater, ctx, *, concatenate=False):
+    native = _legacy_native_file(ctx)
+    strict = _core_at_least(2, 13) or native
+    previous = templater._legacy_file_members
+    templater._legacy_file_members = {}
     try:
-        return str(_as_text(value))
-    except TypeError:
-        # Legacy Core can stringify tuple keys that JSON cannot encode.
-        if _has_tuple_mapping_key(value):
-            if _core_at_least(2, 13):
-                _fail_on_undef(value)
+        if (concatenate or isinstance(value, tuple) or native and isinstance(value, (Mapping, list))
+                or isinstance(value, Mapping) and not isinstance(value, (dict, _RawSnapshotMapping))):
+            _validate_legacy_file_members(value, strict)
             return str(value)
-        raise
+        try:
+            return str(_as_text(value))
+        except (TypeError, ValueError):
+            # Core can stringify tuple keys that JSON cannot encode. Keep
+            # native subclass repr and reuse the members already read by JSON.
+            if _validate_legacy_file_members(value, strict):
+                return str(value)
+            raise
+    finally:
+        templater._legacy_file_members = previous
 
 
 _SEQUENCE_SHORTCUT_RE = re.compile(
@@ -9060,7 +9089,8 @@ class Runtime:
                     if modern and (isinstance(rendered, _Omit) or rendered is _KEYWORD_OMIT):
                         return {"failed": True, "changed": False,
                                 "msg": "Task failed: A template was resolved to an Omit scalar."}
-                    rendered = _native_file_text(rendered) if modern else _legacy_file_text(rendered)
+                    rendered = (_native_file_text(rendered) if modern
+                                else _legacy_file_text(rendered, self.templater, tctx))
                 except Exception as ex:
                     return {"failed": True, "changed": False,
                             "msg": "template: failed to render %s: %s" % (src, ex)}

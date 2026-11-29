@@ -1652,6 +1652,48 @@ def test_legacy_template_keeps_custom_container_iteration(monkeypatch):
     assert result == b'[{"second": 2, "first": 1}, [2, 1]]\n'
 
 
+@pytest.mark.parametrize("version", ["2.10.17", "2.16.11"])
+def test_legacy_template_reuses_lazy_child_of_custom_container(monkeypatch, version):
+    from collections import OrderedDict
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", version)
+    runtime = Runtime({}, "", {})
+    lookups = []
+
+    def lookup(name):
+        lookups.append(name)
+        return "call-%d" % len(lookups)
+
+    runtime.templater.env.globals["lookup"] = lookup
+    child = runtime_mod._LazyTplDict({"stamp": "{{ lookup('counting') }}"}, runtime, {})
+    data = OrderedDict([("child", child), (("north", 2), "kept")])
+    task = _task("1", "Write mapping", "template", _baked={"out.j2": "{{ data }}\n"})
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    result = runtime._run_file_action("template", task, {"src": "out.j2", "dest": "/out"}, {"data": data})
+    expected = OrderedDict([("child", {"stamp": "call-1"}), (("north", 2), "kept")])
+    assert result == (str(expected) + "\n").encode()
+    assert lookups == ["counting"]
+
+
+def test_legacy_template_preserves_deep_plain_values_and_tuple_back_references(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.11")
+    runtime = Runtime({}, "", {})
+    items = []
+    cyclic = (items, {("north", 2): "kept"})
+    items.append(cyclic)
+    runtime.templater.env.filters["cyclic"] = lambda _: cyclic
+    monkeypatch.setattr(runtime, "_copy_single_file", lambda _task, _args, content, *_rest: content)
+    deep = "[" * 400 + "0" + "]" * 400
+    for template, expected in (
+            ("{{ payload | from_json }}", deep.encode()),
+            ("{{ payload | cyclic }}", str(cyclic).encode())):
+        task = _task("1", "Write mapping", "template", _baked={"out.j2": template})
+        result = runtime._run_file_action(
+            "template", task, {"src": "out.j2", "dest": "/out"}, {"payload": deep})
+        assert result == expected
+
+
 def test_flatten_treats_lazy_hostvars_entries_as_lists():
     runtime = Runtime({}, "", {"inventory_hostname": "h"})
     runtime.templater.env.globals["lookup"] = lambda name: "ready"
