@@ -52,7 +52,7 @@ def _summary(text, stderr=""):
     return [json.loads(m) for m in MSG_RE.findall(text)], recap.groups()
 
 
-def _ansible(playbook, cwd, strategy=None, *, diff=False, interpreter=sys.executable):
+def _ansible(playbook, cwd, strategy=None, *, diff=False, interpreter=sys.executable, raw=False):
     env = _env()
     if strategy is not None:
         env["ANSIBLE_STRATEGY"] = strategy
@@ -61,10 +61,10 @@ def _ansible(playbook, cwd, strategy=None, *, diff=False, interpreter=sys.execut
          "-e", json.dumps({"ansible_python_interpreter": interpreter}), str(playbook)],
         cwd=str(cwd), env=env, capture_output=True, text=True, timeout=120,
     )
-    return _summary(proc.stdout, proc.stderr)
+    return proc if raw else _summary(proc.stdout, proc.stderr)
 
 
-def _ansiroll(playbook, cwd):
+def _ansiroll(playbook, cwd, *, raw=False):
     src, _ = compile_playbook(str(playbook))
     script = cwd / "compiled.py"
     script.write_text(src)
@@ -72,7 +72,7 @@ def _ansiroll(playbook, cwd):
         [sys.executable, str(script)],
         cwd=str(cwd), env=_env(), capture_output=True, text=True,
     )
-    return _summary(proc.stdout + "\n" + proc.stderr)
+    return proc if raw else _summary(proc.stdout + "\n" + proc.stderr)
 
 
 def _write(tmp_path, playbook, files=None):
@@ -2387,6 +2387,379 @@ def test_when_errors_fail_instead_of_skipping(tmp_path):
       when: undefined_var
     - debug: msg=NOT_REACHED
 """)
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_ordinary_loop_resolves_index_name_once(tmp_path, use_strategy):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    index_name: position
+    position: shadowed
+    observed: []
+  tasks:
+    - set_fact:
+        index_name: changed_name
+        observed: "{{ observed + [ansible_index_var ~ ':' ~ position ~ ':' ~ item] }}"
+      loop: [one, two]
+      loop_control:
+        index_var: "{{ index_name }}"
+    - debug: {msg: "{{ observed | join(', ') }}"}
+    - debug: {msg: empty loop should skip}
+      loop: []
+      loop_control:
+        index_var: "{{ undefined_index_name }}"
+""", use_strategy=use_strategy)
+    assert messages == ["position:0:one, position:1:two"]
+    assert recap == ("2", "0", "0", "0", "1", "0", "0")
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize(("index_source", "legacy_name"), [
+    ('"{{ name }}"', "bad-name"),
+    ('"{{ name }} "', "bad-name "),
+    ("|\n          {{ 'position' }}", "position\n"),
+    ('!unsafe "unchanged{# comment #}"', "unchanged{# comment #}"),
+    ('""', "absent"),
+])
+def test_ordinary_loop_validates_resolved_index_name(tmp_path, use_strategy, index_source, legacy_name):
+    modern_loop_controls = Version(__version__) >= Version("2.21")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    name: bad-name
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var | default('absent') }}"}
+      loop: [one]
+      loop_control:
+        index_var: INDEX_SOURCE
+      register: outcome
+      ignore_errors: true
+    - debug:
+        msg: >-
+          {{ 'invalid-name' if outcome is failed and outcome.msg is search("Invalid 'index_var'") else 'accepted' }}
+""".replace("INDEX_SOURCE", index_source), use_strategy=use_strategy)
+    if modern_loop_controls:
+        assert messages[-1:] == ["invalid-name"]
+        assert recap[-1] == "1"
+    else:
+        assert messages == ["index=" + legacy_name, "accepted"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core omits individual template segments")
+def test_ordinary_loop_renders_comment_alias_and_omit_in_index(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    name: "position{# comment #}"
+  tasks:
+    - debug: {msg: "index={{ position }}"}
+      loop: [sample]
+      loop_control:
+        index_var: '{{ name }}'
+    - debug: {msg: "index={{ prepost }}"}
+      loop: [sample]
+      loop_control:
+        index_var: 'pre{{ omit }}post'
+""")
+    assert messages == ["index=0", "index=0"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING or Version(__version__) >= Version("2.21"),
+                    reason="Core 2.19 and 2.20 accept stringified collection names")
+def test_ordinary_loop_drops_omit_in_index_collection(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: '{{ [omit] }}'
+      register: saved
+    - debug:
+        msg: '{{ saved.results[0].ansible_index_var }}'
+""")
+    assert messages[-1] == "[]"
+
+
+def test_tree_shake_preserves_ordinary_comment_only_loop_controls(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ position }}"}
+      loop: [one, two]
+      when: position == 0
+      loop_control:
+        index_var: "position{# comment #}"
+        label: "chosen{# comment #}"
+""")
+    src, _ = compile_playbook(str(path), extra_vars={"position": -1}, tree_shake=True)
+    script = tmp_path / "compiled.py"
+    script.write_text(src)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ok: [localhost] => (item=chosen)" in proc.stdout
+    assert _summary(proc.stdout)[0] == ["index=0"]
+
+
+@pytest.mark.parametrize("freeze", [False, True], ids=["tree-shake", "freeze"])
+def test_compiler_keeps_conditions_that_read_dynamic_loop_index(tmp_path, freeze):
+    condition = "alias == 0" if freeze else "position == 0"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    position: -1
+    alias: '{{ position }}'
+  tasks:
+    - block:
+        - debug: {msg: "index={{ position }}"}
+          loop: [one, two]
+          loop_control:
+            index_var: "{{ 'position' }}"
+      when: CONDITION
+""".replace("CONDITION", condition))
+    source, _ = compile_playbook(str(path), freeze_playbook_vars=freeze, tree_shake=not freeze,
+                                 extra_vars={} if freeze else {"position": -1})
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary(proc.stdout, proc.stderr) == _ansible(path, tmp_path)
+
+
+@pytest.mark.parametrize("source", ["23", "'{{ authored_index }}'"])
+def test_ordinary_loop_keeps_typed_index_until_core_215(tmp_path, source):
+    if Version(__version__) >= Version("2.21"):
+        pytest.skip("Core 2.21 requires identifiers")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    authored_index: 23
+  tasks:
+    - set_fact:
+        observed_index: "{{ ansible_index_var | type_debug }}={{ ansible_index_var }}"
+      loop: [one]
+      loop_control:
+        index_var: INDEX
+    - debug: {msg: "{{ observed_index }}"}
+""".replace("INDEX", source))
+    assert messages == ["int=23" if Version(__version__) < Version("2.15") else "str=23"]
+
+
+@pytest.mark.skipif(not Version("2.15") <= Version(__version__) < Version("2.19"),
+                    reason="legacy native Core stringifies index names after conversion")
+def test_ordinary_loop_finalizes_native_index_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ '[1,2]' }}"
+""")
+    assert messages == ["index=[1, 2]"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="modern loop metadata")
+def test_ordinary_loop_uses_live_implicit_label_and_warns_on_collision(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "item={{ item }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'item' }}"
+""")
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=0)" in proc.stdout
+        assert "The variable 'item' is used more than once." in proc.stderr
+
+
+@pytest.mark.parametrize("suffix", [" ", "\n"])
+def test_ordinary_loop_preserves_label_padding(tmp_path, suffix):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        label: LABEL_SOURCE
+""".replace("LABEL_SOURCE", json.dumps("{{ 'chosen' }}" + suffix)))
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=chosen" + suffix + ")" in proc.stdout
+
+
+@pytest.mark.skipif(not Version("2.14") <= Version(__version__) < Version("2.15"),
+                    reason="Core 2.14 validates omission before returning a typed index")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("{{ omit }}", "absent"),
+    ("{{ 'False' }}", "absent"),
+    ("{{ 'False' | string }}", "False"),
+])
+def test_legacy_214_omission_and_boolean_loop_index(tmp_path, monkeypatch, expression, expected):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var | default('absent') }}"}
+      loop: [one]
+      loop_control:
+        index_var: INDEX_SOURCE
+""".replace("INDEX_SOURCE", json.dumps(expression)))
+    assert messages == ["index=" + expected]
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy label errors fail the item")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_loop_label_error_preserves_failure_with_colliding_index(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'failed' }}"
+        label: "{{ missing_label }}"
+      register: recorded
+      ignore_errors: true
+    - debug: {msg: "failed={{ recorded.results[0].failed }}"}
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        assert _summary(proc.stdout, proc.stderr)[0][-1:] == ["failed=True"]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_undefined_loop_label_uses_version_specific_outcome(tmp_path, use_strategy):
+    modern_labels = Version(__version__) >= Version("2.21")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "value-{{ item }}"}
+      changed_when: true
+      loop: [first, second]
+      loop_control:
+        label: "{{ outcome.msg if item == 'first' else missing_label }}"
+      register: outcome
+      ignore_errors: true
+    - debug:
+        msg: >-
+          {{ outcome is failed }}/{{ outcome.results[1].changed }}/{{ outcome.results[1].warnings | default([]) | length }}
+""")
+    native = _ansible(path, tmp_path, raw=True)
+    actual = (_ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+              if use_strategy else _ansiroll(path, tmp_path, raw=True))
+    for proc in (native, actual):
+        output = proc.stdout + proc.stderr
+        assert proc.returncode == 0, output
+        assert "changed: [localhost] => (item=value-first)" in output
+        if modern_labels:
+            assert "changed: [localhost] => (item=second)" in output
+            assert "[WARNING]: Failed to template loop_control label" in output
+            assert '"False/True/1"' in output
+        else:
+            assert "Failed to template loop_control.label" in output
+            assert '"True/True/0"' in output
+    assert _summary(actual.stdout, actual.stderr)[1] == _summary(native.stdout, native.stderr)[1]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="uses modern item label fallback")
+@pytest.mark.parametrize("binding", ["position", "ansible_loop_var", "ansible_index_var"])
+def test_undefined_loop_label_uses_live_loop_binding(tmp_path, binding):
+    proc = _ansiroll(_write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unreachable}
+      when: false
+      loop: [one]
+      loop_control:
+        loop_var: BINDING
+        index_var: "{{ 'BINDING' }}"
+        label: "{{ missing_label }}"
+""".replace("BINDING", binding)), tmp_path, raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipping: [localhost] => (item=0)" in proc.stdout
+    assert "[WARNING]: Failed to template loop_control label" in proc.stderr
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="checks legacy label failure flags")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_loop_label_failure_retains_raw_failed_flags(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: example}
+      failed_when: false
+      loop: [one]
+      register: result
+      loop_control:
+        label: "{{ missing_label }}"
+    - debug:
+        msg: "{{ result.failed }}/{{ result.results[0].failed }}/{{ result.results[0].failed_when_result }}"
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        messages, recap = _summary(proc.stdout, proc.stderr)
+        assert messages[-1:] == ["True/True/False"]
+        assert recap == ("2", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy labels abort on rendering errors")
+def test_legacy_loop_label_error_is_not_suppressed_by_failed_when(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: example}
+      failed_when: false
+      loop: [one]
+      loop_control:
+        label: "{{ 1 // 0 }}"
+""")
+    assert _ansiroll(path, tmp_path)[1] == _ansible(path, tmp_path)[1]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core rejects range values before index validation")
+def test_ordinary_loop_rejects_range_as_index_name(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: unexpected}
+      loop: [one]
+      loop_control:
+        index_var: '{{ range(2) }}'
+""")
+    assert messages == []
+    assert recap[3] == "1"
 
 
 def test_nested_render_restores_loop_context(tmp_path):
