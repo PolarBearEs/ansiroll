@@ -440,6 +440,8 @@ class StrategyModule(StrategyBase):
 
     # ---- compilation -----------------------------------------------------
     def _compile(self, play, play_vars, gather_task):
+        from ansible.plugins.loader import filter_loader
+
         from ansiroll.loader import _conditions, _convert_play
         from ansiroll.embed import ModuleEmbedder, SPECIAL_ACTIONS
         from ansiroll.compiler import _render_source, _walk_play_nodes
@@ -447,9 +449,17 @@ class StrategyModule(StrategyBase):
         actions = set()
         only_tags = set(context.CLIARGS.get("tags") or [])
         skip_tags = set(context.CLIARGS.get("skip_tags") or [])
-        play_node = _convert_play(play, actions, only_tags=only_tags,
-                                  skip_tags=skip_tags, all_vars=play_vars,
-                                  gather_facts=gather_task is not None)
+        filter_dirs = list(filter_loader._extra_dirs)
+        try:
+            play_node = _convert_play(play, actions, only_tags=only_tags,
+                                      skip_tags=skip_tags, all_vars=play_vars,
+                                      gather_facts=gather_task is not None, filter_dirs=filter_dirs)
+        finally:
+            # Compiling expands role candidates ahead of execution. Core's
+            # live role includes register their own filter paths when reached.
+            if filter_loader._extra_dirs != filter_dirs:
+                filter_loader._extra_dirs[:] = filter_dirs
+                filter_loader._clear_caches()
         if gather_task is not None:
             play_node["gather_when"] = _conditions(gather_task.when)
             play_node["gather_no_log"] = gather_task.no_log

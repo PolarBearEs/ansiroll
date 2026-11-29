@@ -4502,8 +4502,10 @@ class _Templater:
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
-        self._local_datetime_filter = False
+        self._local_datetime_priority = None
         self._datetime_plugin_candidates = []
+        self._inactive_datetime_roles = {}
+        self._active_datetime_roles = {}
         self._allow_datetime_lazy_markers = True
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
@@ -4682,10 +4684,9 @@ class _Templater:
         _raise_captured_template_error(value)
         return value
 
-    def _register_legacy_datetime_filter(self, fn):
-        if self._local_datetime_filter or not _core_at_least(2, 14):
-            return
-        self._local_datetime_filter = True
+    def _register_legacy_datetime_filter(self, fn, priority):
+        self._local_datetime_priority = priority
+        self._plugin_errors["filter"].pop(_LEGACY_DATETIME_FILTER, None)
         modern = _core_at_least(2, 19)
         try:
             accept_args = not modern or bool(getattr(fn, "accept_args_markers", False))
@@ -4739,12 +4740,26 @@ class _Templater:
     def _resolve_legacy_datetime_filter(self):
         candidates = sorted(self._datetime_plugin_candidates, key=operator.itemgetter(0))
         self._datetime_plugin_candidates.clear()
-        for _, fn, plugin in candidates:
+        for priority, fn, plugin in candidates:
+            if self._local_datetime_priority is not None and priority >= self._local_datetime_priority:
+                break
             if plugin is not None:
                 fn = self._load_jinja_plugin(plugin, "filters").get("to_datetime")
             if fn is not None:
-                self._register_legacy_datetime_filter(fn)
+                self._register_legacy_datetime_filter(fn, priority)
                 break
+
+    def activate_datetime_roles(self, directories):
+        plugins = []
+        for directory in directories:
+            self._active_datetime_roles.setdefault(directory, len(self._active_datetime_roles))
+            plugins.extend(self._inactive_datetime_roles.pop(directory, ()))
+        if plugins:
+            self.register_plugins(plugins)
+            # A compiled literal expression may have captured the fallback.
+            self._expr_cache.clear()
+            self._template_cache.clear()
+            self._condition_list_cache.clear()
 
     def register_plugins(self, plugins):
         """Load baked role/playbook-adjacent Jinja plugin sources."""
@@ -4753,12 +4768,19 @@ class _Templater:
             if kind == "lookup":
                 self._lookup_sources.setdefault(p.get("name"), p.get("source"))
                 continue
-            priority = p.get("legacy_datetime_priority", 0)
+            # Ansible searches play paths first, then roles in activation
+            # order, then configured directories.
+            priority = (2 if p.get("legacy_datetime_configured") else 0, p.get("legacy_datetime_priority", 0))
+            role_directory = p.get("legacy_datetime_role_dir")
+            if role_directory is not None:
+                if role_directory not in self._active_datetime_roles:
+                    self._inactive_datetime_roles.setdefault(role_directory, []).append(p)
+                    continue
+                priority = (1, self._active_datetime_roles[role_directory])
             if p.get("legacy_datetime_only"):
                 # Additional search paths serve only this alias. Defer their
                 # execution until a template asks for the filter.
-                if not self._local_datetime_filter:
-                    self._datetime_plugin_candidates.append((priority, None, p))
+                self._datetime_plugin_candidates.append((priority, None, p))
                 continue
             attr, target = (("filters", self.env.filters) if kind == "filter"
                             else ("tests", self.env.tests))
@@ -4768,8 +4790,7 @@ class _Templater:
                     if pname == _LEGACY_DATETIME_FILTER:
                         continue
                     if pname == "to_datetime" and _core_at_least(2, 14):
-                        if not self._local_datetime_filter:
-                            self._datetime_plugin_candidates.append((priority, fn, None))
+                        self._datetime_plugin_candidates.append((priority, fn, None))
                         plain_datetime_filter = not _core_at_least(2, 19)
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
@@ -6449,6 +6470,8 @@ class Runtime:
             include_params.update(invocation_params)
             include_params.update(loop_vars)
             scope[_INCLUDE_PARAMS_KEY] = include_params
+            if node.get("legacy_datetime_role_dirs"):
+                self.templater.activate_datetime_roles(node["legacy_datetime_role_dirs"])
             self.emit(node, "ok", result, item=item, is_item=looped, name=name, no_log=item_no_log)
             if not looped:
                 self._store_register(node, result)
