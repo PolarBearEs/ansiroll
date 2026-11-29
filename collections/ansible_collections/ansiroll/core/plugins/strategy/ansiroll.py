@@ -38,7 +38,7 @@ import time
 from collections.abc import Mapping, MappingView, Set
 from dataclasses import asdict
 from functools import wraps
-from itertools import count
+from itertools import chain, count
 
 DOCUMENTATION = """
     name: ansiroll
@@ -109,19 +109,43 @@ class _DelegatedMemberError(StrictUndefined):
 def _wrap_legacy_task_value(value, *, native_text_type=None):
     from ansible.utils.unsafe_proxy import wrap_var
 
-    def wrap(member):
-        # Legacy wrap_var rebuilds ranges from a generator, which range does not accept.
-        if isinstance(member, range) or (native_text_type is not None and isinstance(member, native_text_type)):
-            return member
-        if isinstance(member, Mapping):
-            return {wrap(key): wrap(item) for key, item in member.items()}
-        if isinstance(member, (list, tuple)):
-            return type(member)(wrap(item) for item in member)
-        if isinstance(member, Set):
-            return {wrap(item) for item in member}
-        return wrap_var(member)
+    def build_mapping(items):
+        entries = iter(items)
+        return dict(zip(entries, entries))
 
-    return wrap(value)
+    # The JSON decoder can accept deeper containers than the recursive legacy
+    # unsafe wrapper. Walk their children here and wrap only the leaves.
+    end = object()
+    pending = [(None, iter((value,)), [], list)]
+    active = set()
+    while pending:
+        source, children, items, build = pending[-1]
+        member = next(children, end)
+        if member is end:
+            wrapped = build(iter(items))
+            pending.pop()
+            if not pending:
+                return wrapped[0]
+            active.remove(id(source))
+            pending[-1][2].append(wrapped)
+        elif isinstance(member, range) or (native_text_type is not None and isinstance(member, native_text_type)):
+            # Legacy wrap_var cannot rebuild a range from an iterator.
+            items.append(member)
+        else:
+            if isinstance(member, Mapping):
+                children, build = chain.from_iterable(member.items()), build_mapping
+            elif isinstance(member, (list, tuple)):
+                children, build = iter(member), type(member)
+            elif isinstance(member, Set):
+                children, build = iter(member), set
+            else:
+                items.append(wrap_var(member))
+                continue
+            # Callers can also pass controller task arguments directly.
+            if id(member) in active:
+                raise RecursionError("cannot wrap recursive task data")
+            active.add(id(member))
+            pending.append((member, children, [], build))
 
 
 def _legacy_environment_validator(validate, aliases):
