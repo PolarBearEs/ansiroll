@@ -402,10 +402,12 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
     external = frozenset({None})
     unknown_local = frozenset({_UNRESOLVED_SELECTOR_KEY})
     in_closure = False
+    active_macro = None
     closure_positions = {}
     closure_bindings = {}
     lexical_frames = {}
     active_frame_names = {}
+    forwarded_calls = {}
     positions = count()
 
     def record_writes(node, frames):
@@ -472,28 +474,59 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
         value = _selector_vars_key(test, scope, (), template_variables=variables)
         return _selector_truth(value)
 
+    def record_macro_defaults(call, defaults):
+        positional = len(call.args)
+        if isinstance(call.dyn_args, (nodes.List, nodes.Tuple)):
+            positional += len(call.dyn_args.items)
+        elif call.dyn_args is not None:
+            return
+        supplied = {keyword.key for keyword in call.kwargs}
+        if isinstance(call.dyn_kwargs, nodes.Dict):
+            for pair in call.dyn_kwargs.items:
+                if not isinstance(pair.key, nodes.Const) or not isinstance(pair.key.value, str):
+                    return
+                supplied.add(pair.key.value)
+        elif call.dyn_kwargs is not None:
+            return
+        for name, (position, value, binding) in defaults.items():
+            if position >= positional and name not in supplied:
+                binding.sources.add(value)
+
     def record_macro_call(call, names):
         if not isinstance(call.node, nodes.Name):
             return
-        targets = names.get(call.node.name, ())
-        if len(targets) != 1:
+        targets = names.get(call.node.name, external)
+        local_targets = targets - {None}
+        if len(local_targets) != 1:
             return
-        target, = targets
+        target, = local_targets
         if not isinstance(target, nodes.Macro):
             return
-        _, definition_frames = closure_positions[id(target)]
-        defining_frame = definition_frames[-1]
-        if not any(frame is defining_frame for frame in lexical_frames[id(call)]):
+        if None in targets:
+            if active_macro is not None:
+                # The enclosing closure is analyzed before it runs. Recheck
+                # this captured macro name at the actual outer call site.
+                forwarded_calls.setdefault(id(active_macro), []).append((call, target))
             return
-        rebound, defaults = closure_bindings[id(target)]
-        definition = active_frame_names[id(defining_frame)]
-        for name, binding in rebound.items():
-            binding.sources.update(definition.get(name, ()))
-        if call.dyn_args is None and call.dyn_kwargs is None:
-            supplied = {keyword.key for keyword in call.kwargs}
-            for name, (position, value, binding) in defaults.items():
-                if position >= len(call.args) and name not in supplied:
-                    binding.sources.add(value)
+        pending = [(call, target)]
+        visited = set()
+        while pending:
+            invocation, macro = pending.pop()
+            if id(invocation) in visited:
+                continue
+            visited.add(id(invocation))
+            _, definition_frames = closure_positions[id(macro)]
+            defining_frame = definition_frames[-1]
+            definition = active_frame_names.get(id(defining_frame))
+            if definition is None or not any(frame is defining_frame for frame in lexical_frames[id(invocation)]):
+                continue
+            rebound, defaults = closure_bindings[id(macro)]
+            for name, binding in rebound.items():
+                binding.sources.update(definition.get(name, ()))
+            record_macro_defaults(invocation, defaults)
+            for forwarded, callee in forwarded_calls.get(id(macro), ()):
+                if definition.get(forwarded.node.name) == {callee}:
+                    pending.append((forwarded, callee))
 
     def visit(node, names, top=None):
         if not lookup_inputs:
@@ -510,7 +543,7 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 active_frame_names[frame] = previous
 
     def visit_node(node, names, top):
-        nonlocal in_closure
+        nonlocal in_closure, active_macro
         if in_closure:
             closure_nodes.add(id(node))
             if isinstance(node, nodes.Name) and node.ctx == "load" and None in names.get(node.name, external):
@@ -618,6 +651,7 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             captured = {**{name: sources | external for name, sources in names.items()}, **deferred}
             captured_context = {**{name: sources | external for name, sources in context.items()}, **deferred}
             was_in_closure, in_closure = in_closure, True
+            previous_macro, active_macro = active_macro, None
             for default in node.defaults:
                 visit(default, captured, captured_context)
             parameters = {arg.name for arg in node.args} | {"caller", "kwargs", "varargs"}
@@ -625,8 +659,10 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 parameters.add(node.name)
             local = {**captured, **dict.fromkeys(parameters, unknown_local)}
             local.update({name: frozenset({binding}) for name, (_, _, binding) in defaults.items()})
+            active_macro = node if isinstance(node, nodes.Macro) else None
             for child in node.body:
                 visit(child, local, captured_context)
+            active_macro = previous_macro
             in_closure = was_in_closure
             if isinstance(node, nodes.Macro):
                 names[node.name] = frozenset({node}) if lookup_inputs else unknown_local

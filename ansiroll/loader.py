@@ -14,6 +14,7 @@ import pkgutil
 import re
 import stat
 import time
+from collections import deque
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache
@@ -1460,14 +1461,28 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 if len(outputs) == 64:
                     return list(outputs)
 
-        for index, (text, required) in authored_seeds:
-            for prefix, decisions in bounded_projections(segments[:index], [], required=required):
+        def prefix_projections(index, seed):
+            text, required = seed
+            prefixes = bounded_projections(segments[:index], [], required=required)
+            # Alternate the ends so a late variant of an early guard can
+            # enter the sample before suffix-only differences use the cap.
+            for rank in range(len(prefixes)):
+                position = rank // 2 if rank % 2 == 0 else len(prefixes) - 1 - rank // 2
+                prefix, decisions = prefixes[position]
                 tail = complete(segments[index + 1:], decisions)
                 if tail is not None:
                     suffix, selected = tail
-                    outputs[prefix + text + suffix, selected] = None
-                    if len(outputs) == 64:
-                        return list(outputs)
+                    yield prefix + text + suffix, selected
+
+        retries = deque(prefix_projections(index, seed) for index, seed in authored_seeds[:64])
+        while retries:
+            retry = retries.popleft()
+            projection = next(retry, None)
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
+                    return list(outputs)
+                retries.append(retry)
 
         seeds = [(-1, ("", frozenset()))]
         seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
