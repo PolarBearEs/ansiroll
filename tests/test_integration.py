@@ -279,12 +279,15 @@ def test_compiled_controller_lookups_use_selected_template_delimiters(tmp_path, 
     "lookup('env', 'ANSIROLL_LOOKUP_ASSERT') == 'controller-value'",
     "'{{ word }}' {{ operator }} lookup('env', 'ANSIROLL_LOOKUP_ASSERT')",
 ])
-@pytest.mark.parametrize("scope", ["play", "task", "task-loop", "block"])
-def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monkeypatch, condition, scope):
+@pytest.mark.parametrize(("scope", "binding_name"), [
+    ("play", "checks"), ("task", "checks"), ("task-loop", "checks"), ("block", "checks"),
+    ("task-loop", "ansible_loop"), ("task-loop", "ansible_index_var"),
+])
+def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monkeypatch, condition, scope, binding_name):
     monkeypatch.setenv("ANSIROLL_LOOKUP_ASSERT", "controller-value")
-    binding = 'checks:\n  that:\n    - "%s"\n' % condition
+    binding = '%s:\n  that:\n    - "%s"\n' % (binding_name, condition)
     play_vars = textwrap.indent(binding, "    ") if scope == "play" else ""
-    tasks = "- assert: {}\n  args: '{{ checks }}'\n"
+    tasks = "- assert: {}\n  args: '{{ %s }}'\n" % binding_name
     if scope.startswith("task"):
         tasks += "  vars:\n" + textwrap.indent(binding, "    ")
         if scope == "task-loop":
@@ -412,10 +415,13 @@ def test_controller_lookup_names_distinguishes_condition_output_from_debug_expre
     }
 
 
-def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projection():
+@pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
+def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projection(inline):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
 
     first = "{% if enabled %}true{% else %}lookup('env', 'SYNTHETIC_USED') == 'ready'{% endif %}"
+    if inline:
+        first = """{{ "lookup('env', 'SYNTHETIC_USED') == 'ready'" if enabled else 'true' }}"""
     choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
     source = _lookup_expression_source(first + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
@@ -447,6 +453,21 @@ def test_controller_lookup_names_keeps_overflow_terms_together_in_authored_text(
                                        + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_PRIMARY_FIRST", "SYNTHETIC_WHOLE"},
                                                "config": set()}
+
+
+@pytest.mark.parametrize("source", [
+    """{% set fallback = "{{ lookup('env', 'SYNTHETIC_NESTED') }}" %}
+       {% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+       {% with %}{% set fallback = 'local' %}{{ fallback }}{% endwith %}
+       {{ read() }}""",
+    """{% set defaults = {('a', ('b', -1)): "{{ lookup('env', 'SYNTHETIC_NESTED') }}",
+                           ('c', ('d', 1)): "{{ lookup('env', 'SYNTHETIC_UNUSED') }}"} %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=defaults['a', ('b', -1)]) }}""",
+], ids=["macro_scope", "tuple_key"])
+def test_controller_lookup_names_preserves_scoped_defaults(source):
+    from ansiroll.loader import _controller_lookup_names
+
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"}, "config": set()}
 
 
 def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():

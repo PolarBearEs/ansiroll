@@ -33,7 +33,7 @@ from collections import ChainMap
 from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
-from itertools import groupby
+from itertools import count, groupby
 from numbers import Number
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
@@ -395,18 +395,51 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
     external = frozenset({None})
     unknown_local = frozenset({_UNRESOLVED_SELECTOR_KEY})
     in_closure = False
-    closure_positions, last_writes = {}, {}
+    closure_positions = {}
+    positions = count()
+
+    def record_writes(node, frames):
+        # Assignments in a sibling frame never change a closure's binding.
+        position = next(positions)
+        writes = frames[-1]
+        if isinstance(node, (nodes.Macro, nodes.CallBlock)):
+            closure_positions[id(node)] = position, frames
+        if isinstance(node, nodes.Name) and node.ctx in ("store", "param"):
+            writes[node.name] = position
+        elif isinstance(node, (nodes.Import, nodes.Macro)):
+            writes[node.target if isinstance(node, nodes.Import) else node.name] = position
+        elif isinstance(node, nodes.FromImport):
+            for name in node.names:
+                writes[name[1] if isinstance(name, tuple) else name] = position
+        if isinstance(node, nodes.For):
+            record_writes(node.iter, frames)
+            loop_frames = frames + ({"loop": position},)
+            for child in (node.target, node.test, *node.body):
+                if child is not None:
+                    record_writes(child, loop_frames)
+            else_frames = frames + ({},)
+            for child in node.else_:
+                record_writes(child, else_frames)
+            return
+        if isinstance(node, (nodes.With, nodes.Scope, nodes.Block, nodes.FilterBlock, nodes.AssignBlock,
+                             nodes.OverlayScope, nodes.Macro, nodes.CallBlock)):
+            if isinstance(node, nodes.Block) and not node.scoped:
+                frames = frames[:1]
+            local = frames + ({},)
+        else:
+            local = frames
+        for field, value in node.iter_fields():
+            child_frames = frames if (
+                isinstance(node, nodes.AssignBlock) and field == "target"
+                or isinstance(node, nodes.With) and field == "values"
+                or isinstance(node, nodes.CallBlock) and field == "call"
+            ) else local
+            for child in value if isinstance(value, list) else (value,):
+                if isinstance(child, nodes.Node):
+                    record_writes(child, child_frames)
+
     if lookup_inputs:
-        for position, node in enumerate(expression.find_all(nodes.Node)):
-            if isinstance(node, (nodes.Macro, nodes.CallBlock)):
-                closure_positions[id(node)] = position
-            if isinstance(node, nodes.Name) and node.ctx == "store":
-                last_writes[node.name] = position
-            elif isinstance(node, (nodes.Import, nodes.Macro)):
-                last_writes[node.target if isinstance(node, nodes.Import) else node.name] = position
-            elif isinstance(node, nodes.FromImport):
-                for name in node.names:
-                    last_writes[name[1] if isinstance(name, tuple) else name] = position
+        record_writes(expression, ({},))
 
     def target_names(target):
         if isinstance(target, nodes.Name):
@@ -517,9 +550,13 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 visit(node.call, names, top)
             # The closure can run after captured names are reassigned.
             # Do not use an old assignment as a literal lookup argument.
-            position = closure_positions.get(id(node))
-            rebound = ({name for name in names.keys() | context.keys() if last_writes.get(name, -1) > position}
-                       if position is not None else ())
+            rebound = set()
+            if lookup_inputs:
+                position, frames = closure_positions[id(node)]
+                for name in names.keys() | context.keys():
+                    write = next((frame[name] for frame in reversed(frames) if name in frame), -1)
+                    if write > position:
+                        rebound.add(name)
             captured = {name: unknown_local if name in rebound else sources | external
                         for name, sources in names.items()}
             captured_context = {name: unknown_local if name in rebound else sources | external

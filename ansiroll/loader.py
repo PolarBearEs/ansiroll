@@ -1102,7 +1102,7 @@ def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, u
                 index = index["__ansiroll_unsafe__"]
             names = (node.get("loop_var") or "item",) + ((index,) if index not in (None, "") else ())
             if all(isinstance(name, str) and name.isidentifier() for name in names):
-                unstable = unstable.union(names, ("ansible_loop_var", "ansible_index_var", "ansible_loop"))
+                unstable = unstable.union(_loop_binding_names(names[0], index, node.get("loop_extended")))
             else:
                 unstable = {None}
         if None in unstable:
@@ -1275,6 +1275,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return -node.node.value if isinstance(node, nodes.Neg) else node.node.value
         return _UNRESOLVED_SELECTOR_KEY
 
+    def literal_key(node):
+        if isinstance(node, nodes.Tuple):
+            members = tuple(literal_key(item) for item in node.items)
+            if all(member is not _UNRESOLVED_SELECTOR_KEY for member in members):
+                return members
+            return _UNRESOLVED_SELECTOR_KEY
+        return literal_scalar(node)
+
     def values(inputs, bindings, unreachable, *, containers=False, trace=False):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
         empty = frozenset()
@@ -1299,7 +1307,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     if selected is not None:
                         pending.append((arm, members, selected))
             elif isinstance(node, nodes.Getitem):
-                index = literal_scalar(node.arg)
+                index = literal_key(node.arg)
                 if index is not _UNRESOLVED_SELECTOR_KEY:
                     pending.append((node.node, (index, *members), decisions))
             elif isinstance(node, nodes.Getattr) and not hasattr({}, node.attr):
@@ -1312,7 +1320,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     if -len(node.items) <= index < len(node.items):
                         pending.append((node.items[index], rest, decisions))
                 elif isinstance(node, nodes.Dict):
-                    pairs = [(literal_scalar(pair.key), pair.value) for pair in node.items]
+                    pairs = [(literal_key(pair.key), pair.value) for pair in node.items]
                     if all(key is not _UNRESOLVED_SELECTOR_KEY for key, _ in pairs):
                         for key, value in reversed(pairs):
                             if key == index:
@@ -1371,6 +1379,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         scalar = literal_scalar(value)
                         text = str(scalar) if isinstance(scalar, (bool, str, int, float)) else unknown
                         alternatives[text, decisions] = None
+                        if authored is not None and isinstance(scalar, str):
+                            authored.add(scalar)
                     segments.append(tuple(alternatives) or ((unknown, empty),))
             elif isinstance(statement, nodes.If):
                 alternatives = []
