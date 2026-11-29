@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, MappingView, Set
+from dataclasses import asdict
 from functools import wraps
 from itertools import count
 
@@ -61,12 +62,11 @@ from jinja2 import StrictUndefined
 _UnifiedTaskResult = None
 try:  # 2.18-2.20: callbacks accept the private raw result wrapper
     from ansible.executor.task_result import _RawTaskResult as _ResultClass
-except Exception:  # 2.21+ uses UnifiedTaskResult; older cores use TaskResult
-    from ansible.executor.task_result import TaskResult as _ResultClass
+except ImportError:  # 2.21+ uses HostTaskResult; older cores use TaskResult
     try:
-        from ansible._internal._task import UnifiedTaskResult as _UnifiedTaskResult
-    except Exception:  # pragma: no cover - older ansible-core
-        pass
+        from ansible._internal._task import HostTaskResult as _ResultClass, UnifiedTaskResult as _UnifiedTaskResult
+    except ImportError:
+        from ansible.executor.task_result import TaskResult as _ResultClass
 
 display = Display()
 _fallback_warning_numbers = count(1)
@@ -830,42 +830,50 @@ class StrategyModule(StrategyBase):
                         if ex.errno not in (errno.EAGAIN, errno.EWOULDBLOCK) or attempt == 4:
                             raise
                         time.sleep(0.05)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        return {"error": "controller source %r is not a regular file" % path}
+                    with os.fdopen(fd, "rb", closefd=False) as fh:
+                        data = fh.read()
+                finally:
+                    os.close(fd)
             else:
-                from ansiroll.loader import _open_linked_role_source, _role_source_roots, _visible_below
+                from ansiroll.loader import _checked_role_source, _open_linked_role_source
+                from ansiroll.loader import _role_source_path_allowed, _role_source_roots, _visible_below
 
                 loader = role_task._loader
-                subdir = "templates" if role_task.action.rsplit(".", 1)[-1] == "template" else "files"
+                action = role_task.action.rsplit(".", 1)[-1]
+                is_template = action == "template"
+                subdir = "templates" if is_template else "files"
                 fullpath = loader.path_dwim_relative_stack(role_task.get_search_path(), subdir, path)
-                realpath = os.path.realpath(fullpath)
-                absolute = os.path.abspath(fullpath)
-                if realpath != absolute or archive_decrypt is not None:
-                    roots = {os.path.abspath(root): os.path.realpath(root)
-                             for root in _role_source_roots(role_task, loader.get_basedir())}
+                traversed = os.path.realpath(fullpath)
+                if archive_decrypt is None:
+                    absolute = loader.path_dwim(fullpath)
+                    realpath = os.path.realpath(absolute)
+                else:
+                    absolute = os.path.abspath(fullpath)
+                    realpath = traversed
+                roots = {os.path.abspath(root): os.path.realpath(root)
+                         for root in _role_source_roots(role_task, loader.get_basedir())}
                 if archive_decrypt is not None and not any(
                         _visible_below(absolute, root) and _visible_below(realpath, real_root)
                         for root, real_root in roots.items()):
                     return {"error": "controller archive %r is outside its task's source directories" % path}
-                if realpath != absolute:
-                    # Declared roots may themselves be reached through links.
-                    ordinary = any(
-                        os.path.commonpath((absolute, root)) == root
-                        and os.path.join(real_root, os.path.relpath(absolute, root)) == realpath
-                        for root, real_root in roots.items()
-                    )
-                    if not ordinary and (not any(_visible_below(fullpath, root) for root in roots)
-                                         or not any(_visible_below(realpath, root) for root in roots.values())):
-                        return {"error": "controller role source %r is excluded" % path}
-                fd = _open_linked_role_source(realpath)
-            try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    return {"error": "controller source %r is not a regular file" % path}
-                with os.fdopen(fd, "rb", closefd=False) as fh:
+                if not all(_role_source_path_allowed(absolute, target, roots) for target in {traversed, realpath}):
+                    return {"error": "controller role source %r is excluded" % path}
+                normalized_info = os.stat(absolute) if archive_decrypt is None else None
+                raw_info = os.stat(traversed) if traversed != realpath else None
+                if raw_info is not None and action == "copy" and stat.S_ISDIR(raw_info.st_mode):
+                    return {"error": "controller role source %r is a directory" % path}
+                with _checked_role_source(realpath, opener=_open_linked_role_source) as (fh, st):
+                    if normalized_info is not None and not os.path.samestat(normalized_info, st):
+                        raise OSError("normalized source changed during lookup")
                     data = fh.read()
-            finally:
-                os.close(fd)
-            if archive_decrypt:
-                data, _ = _decrypt_controller_file(loader, fullpath, data)
+                if is_template and raw_info is not None and not os.path.samestat(raw_info, st):
+                    st = raw_info
+                if archive_decrypt:
+                    data, _ = _decrypt_controller_file(loader, fullpath, data)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {
@@ -1189,6 +1197,10 @@ class StrategyModule(StrategyBase):
                     and concrete.args is not original_args):
                 # Rescue needs finalized arguments, which must stay outside the module result.
                 reply["executed_args"] = _pack_include_value(concrete.args, preserve_scalars=True)
+            if reply is not None and not (frame.get("no_log") or result.get("_ansible_no_log")):
+                diagnostics = _encode_controller_diagnostics(result)
+                if diagnostics:
+                    reply["callback_diagnostics"] = diagnostics
             return result
         except Exception as ex:
             return {
@@ -2080,7 +2092,9 @@ class StrategyModule(StrategyBase):
         is_item = frame.get("is_item")
         tr = self._make_result(host, task, result_data, loop=frame.get("loop"),
                                item=frame.get("item"), item_label=frame.get("item_label", frame.get("item")),
-                               executor_fields=frame.get("executor_fields"))
+                               executor_fields=frame.get("executor_fields"),
+                               callback_diagnostics=frame.get("callback_diagnostics"),
+                               loop_diagnostics=None if is_item else frame.get("loop_diagnostics"))
         ignored = frame.get("ignored")
         if status == "unreachable" and is_item:
             # Ansible emits the task-level unreachable callback for the loop.
@@ -2095,66 +2109,18 @@ class StrategyModule(StrategyBase):
         self._tqm.send_callback(method, tr)
         return False
 
-    def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None):
-        result_data = dict(result_data)
-        # 2.19+ callbacks expect a structured error summary. Reconstruct one
-        # from the agent's plain result so native-style diagnostics (including
-        # task source context) are retained.
-        if result_data.get("failed") and not _is_structured_error(
-                result_data.get("exception")):
-            summary = _failure_summary(task, result_data.get("msg"))
-            if summary is not None:
-                result_data["exception"] = summary
-            else:
-                result_data.pop("exception", None)
-        elif isinstance(result_data.get("exception"), str):
-            result_data.pop("exception")
-        # Same for deprecations: the agent forwards plain dicts, which the
-        # 2.19+ default callback cannot render; degrade them to warnings.
-        def summary_message(value):
-            if not isinstance(value, dict):
-                return str(value)
-            if value.get("msg"):
-                return str(value["msg"])
-            event = value.get("event")
-            if isinstance(event, dict) and event.get("msg"):
-                return str(event["msg"])
-            return str(value)
-
-        # Serialized module warnings/deprecations are plain dictionaries by
-        # the time they cross the agent channel.  New callbacks expect typed
-        # summary objects and otherwise abort before printing the normal ok
-        # line; older callbacks receive the string fallback below.
-        raw_warnings = result_data.pop("warnings", []) or []
-        raw_deprecations = result_data.pop("deprecations", []) or []
-        try:
-            from ansible.module_utils._internal._messages import (
-                DeprecationSummary, Event, WarningSummary,
-            )
-            if raw_warnings:
-                result_data["warnings"] = [
-                    WarningSummary(event=Event(msg=summary_message(w)))
-                    for w in raw_warnings
-                ]
-            if raw_deprecations:
-                result_data["deprecations"] = [
-                    DeprecationSummary(
-                        event=Event(msg=summary_message(dep)),
-                        date=dep.get("date") if isinstance(dep, dict) else None,
-                        version=dep.get("version") if isinstance(dep, dict) else None,
-                    )
-                    for dep in raw_deprecations
-                ]
-        except Exception:  # older ansible-core uses strings/dicts here
-            warnings = [summary_message(w) for w in raw_warnings]
-            warnings.extend(
-                "[DEPRECATION WARNING]: %s" % summary_message(dep)
-                for dep in raw_deprecations
-            )
-            if warnings:
-                result_data["warnings"] = warnings
+    def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None,
+                     callback_diagnostics=None, loop_diagnostics=None):
+        loop_aggregate = (_UnifiedTaskResult is not None and loop is None and getattr(task, "loop", None) is not None
+                          and isinstance(result_data.get("results"), list))
+        result_data = _restore_callback_diagnostics(task, result_data, callback_diagnostics, loop_diagnostics,
+                                                    loop_aggregate=loop_aggregate)
         if _UnifiedTaskResult is not None:
             unified = _UnifiedTaskResult.from_action_result_dict(dict(result_data))
+            if loop_aggregate and "exception" not in result_data:
+                # The action-result constructor synthesizes an exception from
+                # failed and msg. Core reports ordinary loop failures per item.
+                unified.exception = None
             if loop is not None:
                 for field, value in (executor_fields or {}).items():
                     setattr(unified, field, value)
@@ -2164,7 +2130,7 @@ class StrategyModule(StrategyBase):
                 unified.loop_index_var = loop["index_name"]
                 unified.loop_index = loop["index"] if unified.loop_index_var else None
                 unified.loop_extended = loop["extended"]
-            return _ResultClass(host, task, unified)
+            return _ResultClass(host=host, task=task, utr=unified)
         if loop is not None:
             from ansiroll.runtime import _LoopItem
 
@@ -2290,8 +2256,130 @@ def _controller_fallbacks(play_node):
     return found
 
 
-def _is_structured_error(value):
-    return value is not None and not isinstance(value, (str, dict))
+def _encode_controller_diagnostics(result):
+    """Keep native diagnostic details when a controller result crosses the agent channel."""
+    try:
+        from ansible.module_utils._internal._messages import SummaryBase
+    except ImportError:
+        return {}
+
+    def encode(summary):
+        if not isinstance(summary, SummaryBase):
+            return summary
+        data = asdict(summary)
+        plugin = data.get("deprecator")
+        if plugin is not None and plugin.get("type") is not None:
+            plugin["type"] = plugin["type"].name
+        return data
+
+    diagnostics = {}
+    if isinstance(result.get("exception"), SummaryBase):
+        diagnostics["exception"] = encode(result["exception"])
+    for key in ("warnings", "deprecations"):
+        summaries = result.get(key)
+        if isinstance(summaries, (tuple, list)) and summaries:
+            diagnostics[key] = [encode(summary) for summary in summaries]
+    return diagnostics
+
+
+def _diagnostic_message(value):
+    if isinstance(value, dict):
+        if value.get("msg"):
+            return str(value["msg"])
+        event = value.get("event")
+        if isinstance(event, dict) and event.get("msg"):
+            return str(event["msg"])
+    return str(value)
+
+
+def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnostics=None, *, loop_aggregate=False):
+    result = dict(result)
+    if loop_diagnostics and isinstance(result.get("results"), list):
+        items = []
+        for index, item in enumerate(result["results"]):
+            item_diagnostics = loop_diagnostics.get(str(index))
+            if isinstance(item_diagnostics, dict) and isinstance(item, dict):
+                bindings = {name: item[name] for name in item_diagnostics.get("bindings", ()) if name in item}
+                item = _restore_callback_diagnostics(task, item, item_diagnostics.get("summaries"))
+                item.update(bindings)
+            items.append(item)
+        result["results"] = items
+    result.update(diagnostics or {})
+    raw_warnings = result.pop("warnings", None) or ()
+    raw_deprecations = result.pop("deprecations", None) or ()
+    if not isinstance(raw_warnings, (list, tuple)):
+        raw_warnings = (raw_warnings,)
+    if not isinstance(raw_deprecations, (list, tuple)):
+        raw_deprecations = (raw_deprecations,)
+    exception = result.pop("exception", None)
+    try:
+        from ansible.module_utils._internal._messages import (
+            DeprecationSummary, ErrorSummary, Event, EventChain, PluginInfo, PluginType, WarningSummary,
+        )
+    except ImportError:
+        warnings = [_diagnostic_message(w) for w in raw_warnings]
+        warnings.extend("[DEPRECATION WARNING]: %s" % _diagnostic_message(dep) for dep in raw_deprecations)
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def restore_event(event):
+        fields = dict(event)
+        if chain := fields.get("chain"):
+            fields["chain"] = EventChain(**{**chain, "event": restore_event(chain["event"])})
+        if isinstance(fields.get("events"), (list, tuple)):
+            fields["events"] = tuple(restore_event(event) for event in fields["events"])
+        return Event(**fields)
+
+    def decode(value, summary_class):
+        if isinstance(value, summary_class):
+            return value
+        if not isinstance(value, dict) or not isinstance(value.get("event"), dict):
+            return None
+        try:
+            fields = dict(value, event=restore_event(value["event"]))
+            if plugin := fields.get("deprecator"):
+                if not isinstance(plugin, dict):
+                    return None
+                plugin_type = PluginType[plugin["type"]] if plugin.get("type") is not None else None
+                resolved_name = plugin.get("resolved_name")
+                if plugin_type is not None and (not isinstance(resolved_name, str) or not resolved_name):
+                    return None
+                fields["deprecator"] = PluginInfo(resolved_name=resolved_name, type=plugin_type)
+            if summary_class is ErrorSummary:
+                # Core 2.19/2.20's captured error carries a controller-only class.
+                fields.pop("error_type", None)
+                if "error_context" in fields:
+                    from ansible._internal._errors._captured import CapturedErrorSummary
+
+                    return CapturedErrorSummary(**fields)
+            return summary_class(**fields)
+        except (ImportError, KeyError, RecursionError, TypeError, ValueError):
+            # Module results can contain arbitrary JSON under these keys.
+            return None
+
+    summary = decode(exception, ErrorSummary)
+    if summary is None and result.get("failed") and (not loop_aggregate or exception is not None):
+        # Loop aggregates rely on their item callbacks for ordinary failures.
+        condition_error = (diagnostics or {}).get("exception")
+        summary = _failure_summary(task, condition_error if isinstance(condition_error, str) else result.get("msg"))
+    if summary is not None:
+        result["exception"] = summary
+    if raw_warnings:
+        result["warnings"] = [decode(warning, WarningSummary)
+                              or WarningSummary(event=Event(msg=_diagnostic_message(warning)))
+                              for warning in raw_warnings]
+    if raw_deprecations:
+        deprecations = []
+        for raw in raw_deprecations:
+            summary = decode(raw, DeprecationSummary)
+            if summary is None:
+                options = {name: raw[name] for name in ("date", "version")
+                           if isinstance(raw, dict) and isinstance(raw.get(name), str)}
+                summary = DeprecationSummary(event=Event(msg=_diagnostic_message(raw)), **options)
+            deprecations.append(summary)
+        result["deprecations"] = deprecations
+    return result
 
 
 def _failure_summary(task, message):
