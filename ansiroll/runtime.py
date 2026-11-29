@@ -2177,6 +2177,8 @@ def _lazy_container(value, rt, ctx, dynamic=False, origin=None, task_vars=False,
 def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, cache_block_members=False):
     if isinstance(value, _DelegatedTemplateValue):
         return value.resolve()
+    if isinstance(value, _StandaloneHostVarsBinding):
+        return value.resolve(rt, ctx, strict=rt._strict_var_resolution)
     if isinstance(value, _StandaloneHostFactBinding):
         return _LazyTplDict(value.resolve(rt, ctx), rt, ctx, dynamic, origin, task_vars)
     if isinstance(value, _TaskHostVars) and isinstance(ctx, _PlayVarScope):
@@ -2687,6 +2689,35 @@ class _StandaloneHostFactBinding:
         return target
 
 
+class _StandaloneHostVarsBinding:
+    """Replay delegated writes when a templated hostvars mapping is read."""
+
+    def __init__(self, source, current=None, default=None):
+        self.source = source
+        self.current = current
+        self.default = default
+
+    def resolve(self, runtime, ctx, *, snapshot=False, strict=False):
+        try:
+            source = runtime.templater.resolve_variable("hostvars", self.source, ctx, strict=strict)
+        except Exception:
+            if not snapshot:
+                raise
+            source = None
+        hostvars = runtime._overlay_standalone_delegated_hostvars(source)
+        view = _LazyTplDict(hostvars, runtime, ctx)
+        if self.current is not None:
+            entry = view.get(runtime.host)
+            base = dict(dict.items(entry)) if isinstance(entry, dict) and entry else self.default or {}
+            current = {**base, **self.current}
+            if isinstance(self.current, _TaskHostVars):
+                order = tuple(dict.fromkeys((*base, *self.current.key_order)))
+                current = _TaskHostVars(current, self.current.task_bindings, order)
+            hostvars[runtime.host] = current
+            dict.__setitem__(view, runtime.host, current)
+        return view
+
+
 _CONTROLLER_VAULT_ERROR = "could not serialize selected vars file value: Vault value is undecryptable"
 
 
@@ -2769,7 +2800,7 @@ class _LookupVars(dict):
         return self._resolve(key, dict.__getitem__(self, key))
 
     def _resolve(self, key, value):
-        if isinstance(value, (_TaskVarTemplate, _DelegatedTemplateValue)) or (
+        if isinstance(value, (_TaskVarTemplate, _DelegatedTemplateValue, _StandaloneHostVarsBinding)) or (
                 isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic) or (
                 key == "hostvars" and isinstance(self.ctx, _PlayVarScope) and self.ctx.get(_DEFER_LOOKUP_NAMES)):
             return self.templater.resolve_variable(key, value, self.ctx)
@@ -4659,6 +4690,8 @@ class _Templater:
         """Template a variable's trusted value when a template references it."""
         if isinstance(value, _DelegatedTemplateValue):
             return value.resolve()
+        if isinstance(value, _StandaloneHostVarsBinding):
+            return value.resolve(self._runtime, ctx, strict=strict)
         self._observe_untrusted(value)
         if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and _looks_templated(
                 value, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None):
@@ -4724,7 +4757,8 @@ class _Templater:
                      if self._runtime is not None and isinstance(hostvars, dict) else None)
         if (isinstance(task_host, _TaskHostVars) or ctx.get(_DEFER_LOOKUP_NAMES)
                 or isinstance(ctx.get("vars"), _LoopVarsSnapshot)
-                or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue)) or _is_deferred_block_var(value)
+                or any(isinstance(value, (_PlayVarTemplate, _DelegatedTemplateValue, _StandaloneHostVarsBinding))
+                       or _is_deferred_block_var(value)
                        for value in ctx.values())):
             return _PlayVarScope(ctx, self, strict)
         return ctx
@@ -5984,11 +6018,15 @@ class Runtime:
                     recursive=merge_setup_scope,
                 )
                 self._pin_magic_vars(host_view)
-                hostviews = dict(host_vars.get("hostvars") or {})
-                hostviews[self.host] = host_view
-                task_scope["hostvars"] = hostviews
-                if self._standalone_delegated_facts:
-                    task_scope["hostvars"] = self._standalone_delegated_hostvars(task_scope, dynamic=False)
+                authored_hosts = host_vars.get("hostvars")
+                if self._standalone_delegated_facts and isinstance(authored_hosts, str):
+                    task_scope["hostvars"] = _StandaloneHostVarsBinding(authored_hosts, host_view)
+                else:
+                    hostviews = dict(authored_hosts or {})
+                    hostviews[self.host] = host_view
+                    task_scope["hostvars"] = hostviews
+                    if self._standalone_delegated_facts:
+                        task_scope["hostvars"] = self._standalone_delegated_hostvars(task_scope, dynamic=False)
                 task_scope["__ansiroll_setup_controller_lookups"] = option_scope.get("controller_lookups")
                 task_scope.pop("vars", None)
                 task_scope["vars"] = _vars_snapshot(task_scope)
@@ -6764,8 +6802,7 @@ class Runtime:
             current[key] = value
         if host_task_bindings:
             current = _TaskHostVars(current, host_task_bindings, tuple(dict.fromkeys((*inventory_order, *ctx))))
-        hostvars[self.host] = current
-        ctx["hostvars"] = hostvars
+        self._set_hostvars_for_scope(ctx, hostvars, current)
         if mixed_lookup:
             ctx[_DEFER_LOOKUP_NAMES] = True
         loop_snapshot = looped and bool(task_vars)
@@ -8804,6 +8841,8 @@ class Runtime:
         if target not in _LOCALHOST_NAMES:
             return target
         hostvars = self.vars.get("hostvars") or {}
+        if isinstance(hostvars, _StandaloneHostVarsBinding):
+            hostvars = self._overlay_standalone_delegated_hostvars(None)
         if target in hostvars:
             if self._standalone_delegated_facts is None:
                 entry = hostvars[target]
@@ -8853,6 +8892,8 @@ class Runtime:
         self.vars["hostvars"] = self._standalone_delegated_hostvars(ctx, dynamic=True)
 
     def _hostvars_for_scope(self, hostvars, ctx, *, default=None):
+        if isinstance(hostvars, _StandaloneHostVarsBinding):
+            return _StandaloneHostVarsBinding(hostvars.source, default=default), {}
         if self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict):
             # Resolve the local mapping, keeping its members lazy for the completed scope.
             raw = dict(dict.items(hostvars))
@@ -8864,25 +8905,38 @@ class Runtime:
             current = raw.get(self.host)
         return raw, dict(current or default or {})
 
+    def _set_hostvars_for_scope(self, ctx, hostvars, current):
+        if isinstance(hostvars, _StandaloneHostVarsBinding):
+            hostvars.current = current
+        else:
+            hostvars[self.host] = current
+        ctx["hostvars"] = hostvars
+
     def _state_vars(self):
-        hostvars = self.vars.get("hostvars")
-        if not (self._standalone_delegated_facts and isinstance(hostvars, _LazyTplDict)):
+        if not self._standalone_delegated_facts:
             return self.vars
-        ctx = hostvars._render_ctx()
+        hostvars = self.vars.get("hostvars")
+        if isinstance(hostvars, _LazyTplDict):
+            ctx = hostvars._render_ctx()
+        else:
+            ctx = self.ctx({"hostvars": hostvars or {}})
+            hostvars = self._standalone_delegated_hostvars(ctx, dynamic=False)
+            ctx["hostvars"] = hostvars
         active = set()
+        bindings = (_StandaloneHostVarsBinding, _StandaloneHostFactBinding)
 
         def snapshot(value):
-            if not isinstance(value, (dict, list, tuple, _StandaloneHostFactBinding, _SnapshotBinding)):
+            if not isinstance(value, (dict, list, tuple, _SnapshotBinding) + bindings):
                 return value
             key = id(value)
             if key in active:
                 # A resolved alias can include the enclosing view. Keep the
                 # binding's authored source at the back-reference.
-                return snapshot(value.source) if isinstance(value, _StandaloneHostFactBinding) and isinstance(
+                return snapshot(value.source) if isinstance(value, bindings) and isinstance(
                     value.source, (str, dict, list, tuple)) else None
             active.add(key)
             try:
-                if isinstance(value, _StandaloneHostFactBinding):
+                if isinstance(value, bindings):
                     return snapshot(value.resolve(self, ctx, snapshot=True))
                 if isinstance(value, _SnapshotBinding):
                     return snapshot(value.source)
@@ -8899,7 +8953,12 @@ class Runtime:
     def _standalone_delegated_hostvars(self, ctx, *, dynamic):
         source = ctx["hostvars"]
         if isinstance(source, str):
-            source = self.templater.render_string(source, ctx)
+            return _StandaloneHostVarsBinding(source)
+        if isinstance(source, _StandaloneHostVarsBinding):
+            return source
+        return _LazyTplDict(self._overlay_standalone_delegated_hostvars(source), self, ctx, dynamic=dynamic)
+
+    def _overlay_standalone_delegated_hostvars(self, source):
         # Read the raw bindings, then let the lazy view template untouched
         # inventory members in whichever play or task reads them.
         hostvars = dict(dict.items(source)) if isinstance(source, dict) else {}
@@ -8910,7 +8969,7 @@ class Runtime:
                                                 fact_host not in self._delegated_ansible_facts_overrides)
             self._store_delegated_host(hostvars, fact_host, previous, target,
                                        reserved=self._standalone_delegated_facts)
-        return _LazyTplDict(hostvars, self, ctx, dynamic=dynamic)
+        return hostvars
 
     def _absorb_facts(self, task, res, fact_host=None, *, rescue_overrides=None, no_log=False):
         refreshed_vars = res.pop("_ansiroll_vars", None)
@@ -8928,8 +8987,11 @@ class Runtime:
             short_action = str(task.get("action") or "").rsplit(".", 1)[-1]
             if fact_host is not None and fact_host != self.host:
                 hostvars = self.vars.get("hostvars") or {}
-                if fact_host not in hostvars and fact_host not in _LOCALHOST_NAMES:
-                    return
+                if fact_host not in _LOCALHOST_NAMES:
+                    if isinstance(hostvars, _StandaloneHostVarsBinding):
+                        hostvars = hostvars.resolve(self, self.ctx())
+                    if fact_host not in hostvars:
+                        return
                 exposed = {key: value for key, value in facts.items() if key not in self.extra_vars}
                 if "ansible_facts" in exposed:
                     self._delegated_ansible_facts_overrides.add(fact_host)
@@ -9064,8 +9126,7 @@ class Runtime:
                 current.update(self._include_vars_layer)
                 current.update(self._set_fact_overrides)
                 current.update(self.extra_vars)
-                hostvars[self.host] = current
-                ctx["hostvars"] = hostvars
+                self._set_hostvars_for_scope(ctx, hostvars, current)
                 ctx["vars"] = _HandlerNameVars(ctx, self, ctx)
                 try:
                     with self._strict_vars():

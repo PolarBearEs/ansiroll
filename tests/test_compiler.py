@@ -675,6 +675,71 @@ def test_standalone_implicit_setup_replays_delegated_facts(monkeypatch):
     assert setup == [("persisted", {"ANSIROLL_SETUP_PROBE": "persisted"})]
 
 
+@pytest.mark.parametrize(("hostvars", "condition", "failures"), [
+    ("before {{ 1 / 0 }}", None, 0),
+    ("before {{ 1 / 0 }}", "hostvars.localhost.saved == 'fixture'", 1),
+    ("{{ authored_hosts }}", "hostvars.localhost.saved == 'fixture' and "
+     "hostvars.localhost.authored == 'kept' and hostvars.worker.authored == 'local'", 0),
+])
+def test_standalone_replays_delegated_facts_with_top_level_hostvars_template(tmp_path, hostvars, condition, failures):
+    from ansiroll import compile_playbook
+    from ansiroll.runtime import STATE_MARKER, STATS_MARKER
+
+    playbook = tmp_path / "play.yml"
+    check = '    - assert: {that: "%s"}\n' % condition if condition else ""
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: localhost
+      delegate_facts: true
+- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: "HOSTVARS"
+    authored_hosts:
+      localhost: {saved: replaced, authored: kept}
+      worker: {authored: local}
+  tasks:
+    - debug: {msg: reached}
+""".replace("HOSTVARS", hostvars) + check)
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)],
+                            env=dict(os.environ, ANSIROLL_HOST="worker", ANSIROLL_RAW="1"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == failures, result.stdout + result.stderr
+    frames = dict(line.split(" ", 1) for line in result.stdout.splitlines() if line.startswith("__ANSIROLL_"))
+    assert json.loads(frames[STATE_MARKER])["vars"]["hostvars"]["localhost"]["saved"] == "fixture"
+    stats = json.loads(frames[STATS_MARKER])["stats"]
+    assert stats["ok"] == (3 if check and not failures else 2)
+    assert stats["failures"] == failures
+
+
+def test_standalone_raw_state_replays_saved_delegated_facts_when_setup_fails(monkeypatch, capsys):
+    from ansiroll.runtime import Runtime, STATE_MARKER, STATS_MARKER, main
+
+    def run_nodes(runtime, tasks, overlay, become):
+        assert tasks == ["seed"]
+        runtime._absorb_facts({"action": "set_fact"}, {
+            "ansible_facts": {"saved": "fixture"}, "_ansible_facts_cacheable": True,
+        }, fact_host="localhost")
+
+    def run_module(runtime, name, args, **kwargs):
+        assert name == "ansible.builtin.setup"
+        return {"failed": True, "msg": "synthetic setup failure"}
+
+    monkeypatch.setattr(Runtime, "run_nodes", run_nodes)
+    monkeypatch.setattr(Runtime, "run_module", run_module)
+    monkeypatch.setenv("ANSIROLL_FAST_FACTS", "0")
+    assert main([{"tasks": ["seed"]}, {"gather_facts": True}], {}, "", launcher_host="worker", pretty=False) == 1
+    frames = dict(line.split(" ", 1) for line in capsys.readouterr().out.splitlines()
+                  if line.startswith("__ANSIROLL_"))
+    hostvars = json.loads(frames[STATE_MARKER])["vars"]["hostvars"]
+    assert hostvars["localhost"] == {"saved": "fixture", "ansible_facts": {"saved": "fixture"}}
+    assert json.loads(frames[STATS_MARKER])["stats"]["failures"] == 1
+
+
 def test_standalone_implicit_setup_preserves_written_fact_namespace(monkeypatch):
     from ansiroll.runtime import Runtime, main
 
