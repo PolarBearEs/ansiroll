@@ -8801,11 +8801,12 @@ class Runtime:
             return self.host
         return next((name for name in hostvars if name in _LOCALHOST_NAMES), target)
 
-    def _store_delegated_host(self, hostvars, fact_host, previous, target):
+    def _store_delegated_host(self, hostvars, fact_host, previous, target, *, reserved=()):
         hostvars[fact_host] = target
         if fact_host in _LOCALHOST_NAMES:
             for alias in _LOCALHOST_NAMES:
-                if alias != self.host and (alias not in hostvars or hostvars[alias] is previous):
+                if (alias != self.host and alias not in reserved
+                        and (alias not in hostvars or hostvars[alias] is previous)):
                     hostvars[alias] = target
 
     def _with_delegated_facts(self, hostvars, fact_host, facts, exposed, cacheable, *, include_aliases=True):
@@ -8838,7 +8839,8 @@ class Runtime:
             entry = previous.source if isinstance(previous, _StandaloneHostFactBinding) else previous
             target = _StandaloneHostFactBinding(fact_host, entry, writes,
                                                 fact_host not in self._delegated_ansible_facts_overrides)
-            self._store_delegated_host(hostvars, fact_host, previous, target)
+            self._store_delegated_host(hostvars, fact_host, previous, target,
+                                       reserved=self._standalone_delegated_facts)
         return _LazyTplDict(hostvars, self, ctx, dynamic=dynamic)
 
     def _absorb_facts(self, task, res, fact_host=None, *, rescue_overrides=None, no_log=False):
@@ -8869,7 +8871,9 @@ class Runtime:
                     self._standalone_delegated_facts = self._with_delegated_facts(
                         self._standalone_delegated_facts, fact_host, facts, exposed, cacheable,
                         include_aliases=False)
-                    self.vars["hostvars"] = self._standalone_delegated_hostvars(self.ctx(), dynamic=True)
+                    # Replay only explicit host entries. Tasks rebuild the local inventory entry.
+                    self.vars["hostvars"] = self._standalone_delegated_hostvars(
+                        self.ctx({"hostvars": hostvars}), dynamic=True)
                 return
             if short_action == "set_fact":
                 self.vars.update(facts)

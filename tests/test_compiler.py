@@ -352,8 +352,8 @@ def test_standalone_keeps_delegated_localhost_alias_writes_ordered(monkeypatch, 
     assert seen == [expected, expected]
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_standalone_applies_delegated_localhost_loop_writes_in_order(tmp_path, explicit):
+@pytest.mark.parametrize(("explicit", "keep_scope"), [(False, False), (True, True), (True, False)])
+def test_standalone_applies_delegated_localhost_loop_writes_in_order(tmp_path, explicit, keep_scope):
     from ansiroll import compile_playbook
 
     scope = "  vars:\n    hostvars: {localhost: {}, '127.0.0.1': {}}\n" if explicit else ""
@@ -376,7 +376,36 @@ def test_standalone_applies_delegated_localhost_loop_writes_in_order(tmp_path, e
         - {host: localhost, value: 3}
 """ + check_aliases + """- hosts: all
   gather_facts: false
-""" + scope + "  tasks:\n" + check_aliases)
+""" + (scope if keep_scope else "") + "  tasks:\n" + check_aliases)
+    compiled = tmp_path / "compiled.py"
+    compiled.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_delegated_facts_keep_local_inventory_binding(tmp_path):
+    from ansiroll import compile_playbook
+
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text("site: inventory\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    site: "{{ selected_site }}"
+    selected_site: play
+  tasks:
+    - assert: {that: "hostvars[inventory_hostname].site == 'inventory'"}
+    - set_fact: {saved: write}
+      delegate_to: localhost
+      delegate_facts: true
+    - assert:
+        that:
+          - hostvars[inventory_hostname].site == 'inventory'
+          - hostvars.localhost.saved == 'write'
+""")
     compiled = tmp_path / "compiled.py"
     compiled.write_text(compile_playbook(str(playbook))[0])
     result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),
