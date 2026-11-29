@@ -4285,12 +4285,12 @@ class _Templater:
                 self._native_inline_unsafe = True
         return value
 
-    def render_conditional_template(self, text, ctx, strict=False):
+    def render_conditional_template(self, text, ctx, strict=False, *, scalar_assertion=False):
         # A rendered alias can lose its marker when combined with literal text.
         previous = self._untrusted_task_interpolation
         self._untrusted_task_interpolation = False
         try:
-            result = self.render_string(text, ctx, strict=strict, conditional_output=True)
+            result = self.render_string(text, ctx, strict=strict, conditional_output=not scalar_assertion)
             # Resolve lazy members while tracking is still active. Computed
             # booleans, including assertion lists, need no expression parsing.
             if isinstance(result, (list, tuple)):
@@ -5132,7 +5132,8 @@ class Runtime:
                     "cannot be evaluated." % cond)
             if self._direct_previous_register(cond, ctx):
                 raise UntrustedConditional("Encountered untrusted template or expression.")
-            result = self.templater.render_conditional_template(cond, ctx, strict=strict_vars)
+            result = self.templater.render_conditional_template(
+                cond, ctx, strict=strict_vars, scalar_assertion=expand_assert_list)
             # Assert accepts an indirected list of expressions (for
             # example `that: "{{ expression_list }}"`). Evaluate the
             # resolved members as conditions rather than treating the

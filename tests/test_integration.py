@@ -299,9 +299,7 @@ def test_legacy_assert_action_lowers_that_as_conditions(tmp_path):
     )
 
     assert task["special"] == "assert"
-    assert task["args"]["that"] == [
-        {"__ansiroll_trusted_condition__": "{{ 1 + 1 == 2 }}"}
-    ]
+    assert task["args"]["that"] == {"__ansiroll_trusted_condition__": "{{ 1 + 1 == 2 }}"}
 
 
 def test_unsafe_assert_condition_remains_untrusted(tmp_path):
@@ -324,9 +322,7 @@ def test_unsafe_assert_condition_remains_untrusted(tmp_path):
         if node.get("name") == "unsafe assertion"
     )
 
-    assert task["args"]["that"] == [
-        {"__ansiroll_untrusted_condition__": "{{ dangerous_condition }}"}
-    ]
+    assert task["args"]["that"] == {"__ansiroll_untrusted_condition__": "{{ dangerous_condition }}"}
 
 
 def test_embed_and_run_ping():

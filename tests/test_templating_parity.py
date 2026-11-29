@@ -4435,6 +4435,24 @@ def test_padded_legacy_key_view_condition_matches_linear(tmp_path, monkeypatch, 
     assert recap[4] == "1"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy scalar assertion templating")
+@pytest.mark.parametrize("legacy_native", [False, True])
+def test_prefixed_legacy_key_view_does_not_expand_an_empty_assertion_list(tmp_path, monkeypatch, legacy_native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - assert:
+        that: ' {{ {}.keys() }}'
+""")
+    _, native = _ansible(path, tmp_path)
+    _, standalone = _ansiroll(path, tmp_path)
+    assert native[3] == "1"
+    assert standalone == native
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native concatenation")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_legacy_native_newline_prefixed_mapping_keys(tmp_path, monkeypatch, use_strategy):
