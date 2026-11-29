@@ -1365,8 +1365,11 @@ class StrategyModule(StrategyBase):
                 if frame.get("defer_template_names"):
                     job_vars[_DEFER_LOOKUP_NAMES] = True
                 hostvars = job_vars.get("hostvars")
+                block_sources = set(frame.get("legacy_block_sources") or ())
                 for name in names:
-                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name))
+                    source = job_vars.get(name) if name in block_sources else None
+                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name),
+                                                             legacy_source=source)
                 if inline_hostvars := frame.get("inline_hostvars"):
                     host = inline_hostvars["host"]
                     inline_names = set(inline_hostvars["inline"])

@@ -1901,13 +1901,19 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches, *, bare_condition=False):
+def _depends_on_vars(value, variables, matches, *, bare_condition=False, callable_globals=(), allow_plugins=True):
     """Follow Jinja variable references through known values."""
-    from jinja2 import TemplateSyntaxError, nodes
+    from jinja2 import TemplateSyntaxError, meta, nodes
     from .runtime import _AnsirollEnvironment
 
-    env = _AnsirollEnvironment()
+    env = _AnsirollEnvironment(optimized=False)
+    env.globals.clear()
+    env.filters.clear()
+    env.tests.clear()
     seen = set()
+
+    def placeholder(*args, **kwargs):
+        return None
 
     def walk(value, bare=False):
         if isinstance(value, dict):
@@ -1922,8 +1928,22 @@ def _depends_on_vars(value, variables, matches, *, bare_condition=False):
             parsed = env.parse(value) if bare else env.parse_inline(value)
         except TemplateSyntaxError:
             return False
-        for call in parsed.find_all(nodes.Call):
+        if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:
+            return True
+        # Jinja uses its compiler to discover external names. Let it analyze
+        # custom filters and tests without running any template code.
+        for node in parsed.find_all(nodes.Filter):
+            env.filters[node.name] = placeholder
+        for node in parsed.find_all(nodes.Test):
+            env.tests[node.name] = placeholder
+        try:
+            names = meta.find_undeclared_variables(parsed)
+        except TemplateSyntaxError:
+            return True
+        calls = tuple(parsed.find_all(nodes.Call))
+        for call in calls:
             if (not isinstance(call.node, nodes.Name)
+                    or call.node.name not in names
                     or call.node.name not in ("lookup", "query", "q")):
                 continue
             if not call.args or not isinstance(call.args[0], nodes.Const):
@@ -1937,8 +1957,14 @@ def _depends_on_vars(value, variables, matches, *, bare_condition=False):
                     return True
                 if depends_on_name(arg.value):
                     return True
-        return any(depends_on_name(node.name) for node in parsed.find_all(nodes.Name)
-                   if node.ctx == "load")
+        globals_called = (names - variables.keys()).intersection(callable_globals)
+        if globals_called:
+            # The compiler may validate a bounded result of a direct call.
+            # Reading the same global independently remains a dependency.
+            callees = {id(call.node) for call in calls if isinstance(call.node, nodes.Name)}
+            globals_called.difference_update(node.name for node in parsed.find_all(nodes.Name)
+                                             if node.ctx == "load" and id(node) not in callees)
+        return any(depends_on_name(name) for name in names - globals_called)
 
     def depends_on_name(name):
         if name in seen:
