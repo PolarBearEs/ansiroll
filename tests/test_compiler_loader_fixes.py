@@ -2818,6 +2818,31 @@ def test_unarchive_inferred_source_preserves_hash_merged_vars_file_provenance(
     assert installed.read_text() == "synthetic archive"
 
 
+def test_inferred_archive_can_open_file_below_search_only_directory(tmp_path, monkeypatch):
+    import errno
+
+    from ansiroll import loader
+
+    directory = tmp_path / "search-only"
+    directory.mkdir()
+    path = directory / "fixture.zip"
+    payload = b"ordinary archive fixture"
+    path.write_bytes(payload)
+    open_file = os.open
+
+    def search_only(name, flags, *args, **kwargs):
+        if name == directory.name and flags & os.O_DIRECTORY:
+            raise PermissionError(errno.EACCES, "directory is only searchable", name)
+        return open_file(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(loader, "_ROLE_DIRECTORY_SEARCH_FLAG", None)
+    monkeypatch.setattr(os, "open", search_only)
+    task = SimpleNamespace(_role=None, _loader=SimpleNamespace(path_dwim=os.path.normpath))
+    raw, info, selected = loader._read_inferred_archive_source(task, str(tmp_path), str(path))
+    assert raw == payload and os.path.samestat(info, path.stat())
+    assert selected == str(path)
+
+
 @pytest.mark.parametrize("changed_before_open", [True, False], ids=["before-open", "after-open"])
 def test_unarchive_inferred_source_opens_only_validated_path(tmp_path, monkeypatch, changed_before_open):
     from ansiroll import loader

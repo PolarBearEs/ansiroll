@@ -4246,14 +4246,23 @@ def _read_inferred_archive_source(task, basedir, lookup_path):
     if "\0" in selected_path:
         raise OSError("normalized archive source has an invalid path")
     resolved = os.path.realpath(selected_path)
-    if not any(_visible_below(lookup_path, root) and _visible_below(selected_path, root)
-               and _visible_below(resolved, os.path.realpath(root)) for root in _role_source_roots(task, basedir)):
+    for root in _role_source_roots(task, basedir):
+        if _visible_below(lookup_path, root) and _visible_below(selected_path, root):
+            canonical_root = os.path.realpath(root)
+            if _visible_below(resolved, canonical_root):
+                break
+    else:
         raise OSError("archive source is outside its task's source directories")
 
     selected = os.stat(selected_path)
     if not stat.S_ISREG(selected.st_mode):
         raise _NonregularRoleSource(selected_path, selected.st_mode)
-    opener = partial(_open_role_source, opener=_open_linked_role_source)
+    source_opener = _open_linked_role_source
+    if _ROLE_DIRECTORY_SEARCH_FLAG is None:
+        anchor_info = os.stat(canonical_root, follow_symlinks=False)
+        source_opener = partial(_open_portable_absolute_tree_source, authored=selected_path, selected=selected,
+                                root=canonical_root, anchor=canonical_root, anchor_info=anchor_info)
+    opener = partial(_open_role_source, opener=source_opener)
     try:
         with _checked_role_source(resolved, opener=opener) as (source, info):
             if not os.path.samestat(selected, info) or not os.path.samestat(os.stat(selected_path), info):
