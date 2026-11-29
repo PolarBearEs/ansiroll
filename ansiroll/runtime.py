@@ -2204,6 +2204,23 @@ def _lookup_values(name, args, kwargs, ctx=None):
         )
         if setup_lookups is not None:
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
+        if _LEGACY_SETUP_TEMPLATE in ctx:
+            mode = kwargs.get("on_missing", "error")
+            if not isinstance(mode, str) or mode not in ("error", "warn", "skip"):
+                error = ValueError('"on_missing" must be one of "error", "warn" or "skip"')
+                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                    return None
+            values = []
+            for term in map(str, args):
+                if term in controller_config:
+                    values.append(controller_config[term])
+                elif mode == "warn":
+                    _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
+                elif mode == "error":
+                    error = ValueError("Unable to find setting %s" % term)
+                    if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                        return None
+            return values
         if isinstance(controller_config, dict):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
@@ -4496,8 +4513,10 @@ class _Templater:
                 converted = {}
                 with self._plugin_arg_scope(converted):
                     terms = _custom_plugin_arg(list(args), converted)
-                    plugin_options = {key: value for key, value in kwargs.items()
-                                      if key not in ("errors", "wantlist", "allow_unsafe")}
+                    control_options = {"errors", "wantlist"}
+                    if _legacy_templating():
+                        control_options.add("allow_unsafe")
+                    plugin_options = {key: value for key, value in kwargs.items() if key not in control_options}
                     options = _custom_plugin_arg(plugin_options, converted)
                     result = list(self._lookup_loaded[name](terms, variables, **options))
                 return _restore_plugin_result(result, converted)

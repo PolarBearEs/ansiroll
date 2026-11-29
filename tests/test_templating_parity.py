@@ -791,6 +791,21 @@ def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native, 
     assert recap[3] == "0"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated module defaults")
+def test_legacy_setup_config_lookup_skips_a_missing_setting(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if query('config', 'ANSIROLL_ABSENT_FIXTURE_SETTING', on_missing='skip') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
 def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     _, recap = _assert_parity(tmp_path, """
