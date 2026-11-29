@@ -1776,6 +1776,31 @@ def test_delegated_template_validates_explicit_list_stringification(tmp_path, ex
     assert output.read_text() == "existing\n"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file stringification validates its inputs")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("[missing] | string | default('fallback')", "fallback"),
+    ("(1, 2) | string", "(1, 2)"),
+    ("[(1, 2)] | string", "[(1, 2)]"),
+    ("(1, 2) ~ ''", "(1, 2)"),
+])
+def test_delegated_template_explicit_stringification(tmp_path, expression, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file rendering can default undefined mapping views")
 @pytest.mark.parametrize("method", ["items", "values"])
 def test_delegated_template_can_default_an_agent_mapping_view(tmp_path, method):

@@ -3879,8 +3879,9 @@ def _finalize_file_value(value, *, preserve_omit=False):
                 out[key] = _finalize_file_value(member, preserve_omit=preserve_omit)
         return out
     if isinstance(value, (list, tuple)):
-        return [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
-                if preserve_omit or not isinstance(member, _Omit)]
+        members = [_finalize_file_value(member, preserve_omit=preserve_omit) for member in value
+                   if preserve_omit or not isinstance(member, _Omit)]
+        return tuple(members) if preserve_omit and isinstance(value, tuple) else members
     if preserve_omit and isinstance(value, _Omit):
         return _KEYWORD_OMIT
     return _fail_on_undef(value)
@@ -4648,7 +4649,8 @@ class _Templater:
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
-                    file_filters = {name: _file_string_filter for name in ("string", "ansible.builtin.string")
+                    file_filters = {name: _wrap_filter(_file_string_filter)
+                                    for name in ("string", "ansible.builtin.string")
                                     if env.filters.get(name) is _string_filter}
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
