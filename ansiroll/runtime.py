@@ -385,6 +385,13 @@ def _selector_local_values(names, bindings, variables=None):
     return values
 
 
+class _LateMacroLookupBinding:
+    """Reachable lookup-option values from calls in a macro's defining frame."""
+
+    def __init__(self):
+        self.sources = set()
+
+
 def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False):
     nodes = jinja2.nodes
     bindings = {}
@@ -396,6 +403,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
     unknown_local = frozenset({_UNRESOLVED_SELECTOR_KEY})
     in_closure = False
     closure_positions = {}
+    closure_bindings = {}
+    call_frames = {}
     positions = count()
 
     def record_writes(node, frames):
@@ -404,6 +413,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
         writes = frames[-1]
         if isinstance(node, (nodes.Macro, nodes.CallBlock)):
             closure_positions[id(node)] = position, frames
+        if isinstance(node, nodes.Call):
+            call_frames[id(node)] = writes
         if isinstance(node, nodes.Name) and node.ctx in ("store", "param"):
             writes[node.name] = position
         elif isinstance(node, (nodes.Import, nodes.Macro)):
@@ -471,6 +482,15 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             bindings[id(node)] = names.copy()
         if isinstance(node, nodes.Call):
             calls.append(node)
+            if lookup_inputs and isinstance(node.node, nodes.Name):
+                targets = names.get(node.node.name, ())
+                if len(targets) == 1:
+                    target, = targets
+                    if isinstance(target, nodes.Macro) and id(target) in closure_bindings:
+                        _, frames = closure_positions[id(target)]
+                        if call_frames[id(node)] is frames[-1]:
+                            for name, binding in closure_bindings[id(target)].items():
+                                binding.sources.update(names.get(name, ()))
         context = names if top is None else top
         if isinstance(node, nodes.If):
             outcomes = []
@@ -550,17 +570,17 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 visit(node.call, names, top)
             # The closure can run after captured names are reassigned.
             # Do not use an old assignment as a literal lookup argument.
-            rebound = set()
+            rebound = {}
             if lookup_inputs:
                 position, frames = closure_positions[id(node)]
-                for name in names.keys() | context.keys():
+                for name in set().union(*frames):
                     write = next((frame[name] for frame in reversed(frames) if name in frame), -1)
                     if write > position:
-                        rebound.add(name)
-            captured = {name: unknown_local if name in rebound else sources | external
-                        for name, sources in names.items()}
-            captured_context = {name: unknown_local if name in rebound else sources | external
-                                for name, sources in context.items()}
+                        rebound[name] = _LateMacroLookupBinding()
+                closure_bindings[id(node)] = rebound
+            deferred = {name: frozenset({binding}) for name, binding in rebound.items()}
+            captured = {**{name: sources | external for name, sources in names.items()}, **deferred}
+            captured_context = {**{name: sources | external for name, sources in context.items()}, **deferred}
             was_in_closure, in_closure = in_closure, True
             for default in node.defaults:
                 visit(default, captured, captured_context)
@@ -572,7 +592,7 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
                 visit(child, local, captured_context)
             in_closure = was_in_closure
             if isinstance(node, nodes.Macro):
-                names[node.name] = unknown_local
+                names[node.name] = frozenset({node}) if lookup_inputs else unknown_local
             return
         elif isinstance(node, nodes.Block) and not node.scoped:
             local = context.copy()

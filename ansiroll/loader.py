@@ -1247,7 +1247,7 @@ def _setup_module_defaults(play, action):
 def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_FactKeyTemplate, _UNRESOLVED_SELECTOR_KEY, _WHOLE_CONDITIONAL_TEMPLATE,
+    from .runtime import (_FactKeyTemplate, _LateMacroLookupBinding, _UNRESOLVED_SELECTOR_KEY, _WHOLE_CONDITIONAL_TEMPLATE,
                           _selector_scope, _setup_builtin_lookup,
                           _template_file_options, _template_newline_sequence, _template_task_only_args)
 
@@ -1283,21 +1283,24 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return _UNRESOLVED_SELECTOR_KEY
         return literal_scalar(node)
 
-    def values(inputs, bindings, unreachable, *, containers=False, trace=False):
+    def values(inputs, bindings, unreachable, *, containers=False, trace=False, macro_options=False):
         """Yield syntactically finite values without invoking plugins or resolving runtime data."""
         empty = frozenset()
         pending = [(node, (), empty) for node in inputs]
         visited = {}
         while pending:
             node, members, decisions = pending.pop()
-            if not isinstance(node, nodes.Node) or id(node) in unreachable:
+            late_option = macro_options and isinstance(node, _LateMacroLookupBinding)
+            if (not isinstance(node, nodes.Node) and not late_option) or id(node) in unreachable:
                 continue
             paths = visited.setdefault((id(node), members), set())
             # Repeated aliases can converge with many different branch histories.
             if decisions in paths or len(paths) >= 64:
                 continue
             paths.add(decisions)
-            if isinstance(node, nodes.Name):
+            if late_option:
+                pending.extend((source, members, decisions) for source in node.sources)
+            elif isinstance(node, nodes.Name):
                 pending.extend((source, members, decisions)
                                for source in bindings.get(id(node), {}).get(node.name, ()))
             elif isinstance(node, nodes.CondExpr):
@@ -1408,10 +1411,10 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 segments.append(((unknown, empty),))
         return combine(segments)
 
-    def bounded_projections(segments, truncated):
+    def bounded_projections(segments, truncated, *, required=frozenset()):
         # Limit viable prefixes at each step. Filtering a Cartesian product
         # after generation would still visit exponentially many conflicts.
-        outputs = [("", frozenset())]
+        outputs = [("", required)]
         for choices in segments:
             extended = {}
             for prefix, decisions in outputs:
@@ -1428,26 +1431,47 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         return outputs
 
     def representative_projections(segments):
-        # Give each alternative one compatible surrounding expression. Its
-        # decisions also select any other occurrence of a shared condition.
-        seeds = [(-1, ("", frozenset()))]
-        seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
-                     for choice in choices)
         outputs = {}
-        for selected, seed in seeds:
-            decisions = seed[1]
+
+        def complete(segments, decisions):
+            # Keep all occurrences of the same selector consistent.
             parts = []
-            for index, choices in enumerate(segments):
-                for text, required in (seed,) if index == selected else choices:
+            for choices in segments:
+                for text, required in choices:
                     merged = merge_projection_decisions(decisions, required)
                     if merged is not None:
                         parts.append(text)
                         decisions = merged
                         break
                 else:
+                    return None
+            return "".join(parts), decisions
+
+        # The first bounded sample can fill up with suffix alternatives
+        # before it combines several guards on the left of an authored call.
+        # Seed the call itself and spend the budget on compatible prefixes.
+        for index, choices in enumerate(segments):
+            for text, required in choices:
+                if not _LOOKUP_CALL_TEXT.search(text):
+                    continue
+                for prefix, decisions in bounded_projections(segments[:index], [], required=required):
+                    tail = complete(segments[index + 1:], decisions)
+                    if tail is not None:
+                        suffix, selected = tail
+                        outputs[prefix + text + suffix, selected] = None
+                        if len(outputs) == 64:
+                            return list(outputs)
+
+        seeds = [(-1, ("", frozenset()))]
+        seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
+                     for choice in choices)
+        for index, seed in seeds:
+            choices = segments if index < 0 else [*segments[:index], (seed,), *segments[index + 1:]]
+            projection = complete(choices, seed[1])
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
                     break
-            else:
-                outputs["".join(parts), decisions] = None
         return list(outputs)
 
     def projected_first_terms(source, unknown, *, whole=False):
@@ -1567,7 +1591,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         if isinstance(expansion, nodes.Dict):
                             inputs.extend(pair.value for pair in expansion.items)
                 if allowed_terms is None:
-                    for arg in values(inputs, bindings, unreachable, containers=True):
+                    for arg in values(inputs, bindings, unreachable, containers=True, macro_options=True):
                         if isinstance(arg, nodes.Const) and _is_templated(arg.value):
                             templates.append((arg.value, env, False, first_term_only or rebound, None))
                 if (not call.args or not isinstance(call.args[0], nodes.Const)

@@ -427,6 +427,19 @@ def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projecti
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
 
 
+def test_controller_lookup_names_combines_guards_before_an_authored_overflow_lookup():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}false and {% else %}true and {% endif %}"
+    lookup = """{{ "lookup('env', 'SYNTHETIC_USED') == 'ready'" if expose else 'true' }}"""
+    suffix = "{% if tail_INDEX %} and true{% else %} and (true){% endif %}"
+    source = "".join(guard.replace("INDEX", str(i)) for i in range(3)) + lookup
+    source += "".join(suffix.replace("INDEX", str(i)) for i in range(7))
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {
+        "env": {"SYNTHETIC_USED"}, "config": set(),
+    }
+
+
 @pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
 def test_controller_lookup_names_correlates_repeated_flags_in_an_overflow_projection(inline):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
@@ -520,6 +533,21 @@ def test_controller_lookup_names_drops_rebound_closure_values():
     stable = """{% set selected = 'SYNTHETIC_STABLE' %}
         {% macro use() %}{{ lookup('env', selected) }}{% endmacro %}{{ use() }}"""
     assert _controller_lookup_names([rebound, stable]) == {"env": {"SYNTHETIC_STABLE"}, "config": set()}
+
+
+def test_controller_lookup_names_recovers_macro_defaults_from_the_direct_call_scope():
+    from ansiroll.loader import _controller_lookup_names
+
+    template = """{% set fallback = "{{ lookup('env', 'SYNTHETIC_STALE') }}" %}
+       {% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_OVERWRITTEN') }}" %}
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_REACHED') }}" %}
+       {% if false %}{% set fallback = "{{ lookup('env', 'SYNTHETIC_UNREACHABLE') }}" %}{% endif %}
+       {{ read() }}
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_AFTER_CALL') }}" %}"""
+    assert _controller_lookup_names(template) == {
+        "env": {"SYNTHETIC_MISS", "SYNTHETIC_REACHED"}, "config": set(),
+    }
 
 
 def test_controller_lookup_names_uses_effective_template_lexer_options():
