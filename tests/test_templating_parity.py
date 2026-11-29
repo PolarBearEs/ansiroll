@@ -5222,6 +5222,41 @@ def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_
     assert messages == ["Hello world!", "Hello world!", "ready", "Hello world!"]
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core generates an omit token per run")
+def test_legacy_omit_is_not_specialized_when_tree_shaking(tmp_path):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    frozen_alias: "{{ omit }}"
+  tasks:
+    - debug: {msg: direct}
+      when: omit != 'ordinary'
+    - debug: {msg: indirect}
+      when: alias != 'ordinary'
+    - debug: {msg: frozen}
+      when: frozen_alias != 'ordinary'
+""")
+    extra_vars = {"omit": "ordinary", "alias": "{{ omit }}"}
+    linear = subprocess.run(
+        ansible_playbook_command() + ["-i", "localhost,", "-c", "local",
+                                     "-e", json.dumps(extra_vars), str(playbook)],
+        cwd=tmp_path, env=_env(), capture_output=True, text=True, timeout=120,
+    )
+    assert linear.returncode == 0, linear.stdout + linear.stderr
+    expected = _summary(linear.stdout, linear.stderr)
+    assert expected[0] == ["direct", "indirect", "frozen"]
+
+    source, _ = compile_playbook(str(playbook), extra_vars=extra_vars, tree_shake=True,
+                                 freeze_playbook_vars=True)
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    assert _summary(compiled.stdout, compiled.stderr) == expected
+
+
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core removes omit from rendered text")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):

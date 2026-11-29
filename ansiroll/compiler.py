@@ -113,6 +113,8 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                      tree_shake=False, freeze_playbook_vars=False,
                      freeze_vars=None, on_playbook_open=None):
     """Parse, embed modules, and return (source_text, manifest_dict)."""
+    from .runtime import _legacy_templating
+
     plays, actions = parse_playbook(playbook_path, vault_password_file=vault_password_file,
                                    extra_vars=extra_vars, on_playbook_open=on_playbook_open)
     for play in plays:
@@ -130,6 +132,9 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
     )
     specialized_vars = dict(frozen_vars)
     specialized_vars.update(extra_vars or {})
+    if _legacy_templating():
+        # The generated omit marker takes precedence over an authored variable.
+        specialized_vars.pop("omit", None)
     original_actions = set(actions)
     shake_stats = {"removed_nodes": 0, "simplified_conditions": 0}
     if tree_shake:
@@ -315,6 +320,8 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
     skipped = {}
     frozen = {}
     shadowed = _shadowed_var_names(plays)
+    if _legacy_templating():
+        shadowed.add("omit")
     runtime_context = _RUNTIME_INVENTORY_NAMES - extra_vars.keys()
 
     def is_shadowed(name):
