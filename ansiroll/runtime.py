@@ -3867,11 +3867,15 @@ class _ConditionalSetFactCodeGenerator(_ConditionalCodeGenerator, _SetFactCodeGe
     pass
 
 
-def _concat_file_output(nodes):
+def _concat_file_output(nodes, *, set_fact=False):
     preserve_none = not _core_at_least(2, 19, 1)
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
+    if set_fact:
+        seen = {}
+        return "".join(str(_native_output_value(value, plain_strings=True, seen=seen))
+                       for value in values if not isinstance(value, _Omit))
     return "".join(map(str, _native_output_value(values)))
 
 
@@ -3879,28 +3883,6 @@ def _native_file_text(value):
     if value is None:
         return ""
     return str(_native_output_value(value, plain_strings=True))
-
-
-def _without_set_fact_omit(value):
-    if isinstance(value, dict):
-        return {key: _without_set_fact_omit(member) for key, member in value.items()
-                if not isinstance(member, _Omit)}
-    if isinstance(value, (list, tuple)):
-        return [_without_set_fact_omit(member) for member in value if not isinstance(member, _Omit)]
-    return value
-
-
-def _set_fact_segment_text(value):
-    return _native_file_text(_without_set_fact_omit(value))
-
-
-def _concat_file_output(nodes, *, segment_text=_native_file_text):
-    preserve_none = not _core_at_least(2, 19, 1)
-    values = [value for value in nodes if preserve_none or value is not None]
-    if len(values) < 2:
-        return values[0] if values else None
-    return "".join("None" if value is None else segment_text(value)
-                   for value in values if not isinstance(value, _Omit))
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -4665,7 +4647,7 @@ class _Templater:
                 fact_env.context_class = _SetFactContext
                 fact_env.keep_trailing_newline = False
                 fact_env.trim_blocks = True
-                fact_env.concat = partial(_concat_file_output, segment_text=_set_fact_segment_text)
+                fact_env.concat = partial(_concat_file_output, set_fact=True)
                 fact_env.finalize = _concretize
                 fact_env._ansiroll_materialize_set_fact_range = _materialize_set_fact_range
                 fact_env.code_generator_class = (

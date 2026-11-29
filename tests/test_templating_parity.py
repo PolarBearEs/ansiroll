@@ -1901,17 +1901,19 @@ def test_template_file_materializes_shared_lazy_container_once(tmp_path, delegat
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
 """ + ("      delegate_to: localhost\n" if delegated else ""),
-                  {"sample.j2": "{% set d = data %}{{ [d, d] }}"})
+                  {"sample.j2": "{% set d = data %}{% set x = [1, 2] | map('int') %}"
+                                "{{ [d, d] }} {{ [x] }} {{ [x] }}"})
     output = tmp_path / "rendered.txt"
     expected = _ansible(path, tmp_path)
     assert marker.read_text() == "x"
-    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+    expected_bytes = b"[{'stamp': 'ready'}, {'stamp': 'ready'}] [[1, 2]] [[1, 2]]"
+    assert output.read_bytes() == expected_bytes
     marker.unlink()
     output.unlink()
     actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
     assert actual == expected
     assert marker.read_text() == "x"
-    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+    assert output.read_bytes() == expected_bytes
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="native file container output")
@@ -5250,6 +5252,7 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
         nested: "{{ {range(3): omit, 7: [true, none, 'range(0, 3)']} }}"
         selected_view: "{{ {'entry': 'kept'}.values() }}"
         generated: "{{ {'nested': [{'n': 7}] | map(attribute='n')} }}"
+        reused: "{% set x = [1, 2] | map('int') %}{{ [x] }} {{ [x] }}"
       args: "{{ {'samples': range(3)} }}"
     - assert:
         quiet: true
@@ -5265,6 +5268,7 @@ def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
           - "nested == {7: [true, none, 'range(0, 3)']}"
           - selected_view == ['kept']
           - "generated == {'nested': [7]}"
+          - reused == '[[1, 2]] [[1, 2]]'
 """)
 
 
