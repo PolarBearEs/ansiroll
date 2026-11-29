@@ -3582,6 +3582,31 @@ def test_include_loop_label_hides_unchecked_neighbors_after_break_when(monkeypat
     assert "private fixture" not in str(public)
 
 
+
+@pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
+@pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
+def test_include_loop_label_error_hides_private_neighbor(monkeypatch, capsys, version, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["first", "private fixture"], loop_extended=True,
+        loop_label="{{ ansible_loop.nextitem | regex_replace('absent', 'value', mandatory_count=1)"
+                   " if ansible_loop.first else 'last' }}",
+        no_log=no_log, tasks=[],
+    )
+    rt, frames = run([include])
+    assert rt.failed == (version == "2.20.11")
+    public = capsys.readouterr().err + repr([frame["result"] for frame in frames])
+    if no_log:
+        assert "private fixture" not in public
+        assert "details censored due to no_log" in public
+    else:
+        assert "private fixture" in public
+        assert "details censored due to no_log" not in public
+
+
 def test_no_log_censors_emitted_result_but_register_keeps_value():
     tasks = [
         _task("1", "secret", "set_fact", args={"secret_value": "hidden"},

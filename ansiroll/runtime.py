@@ -6226,9 +6226,11 @@ class Runtime:
         registered_items = []
         shared_register_items = {} if register and metadata_flags == (True, True) else None
         label_warnings = []
+        label_diagnostics = []
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
+        legacy_label_failure = False
         unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
@@ -6292,6 +6294,7 @@ class Runtime:
                     label_ctx[register] = projection
                 if unified_results:
                     label = label_ctx[loop_var]
+            label_diagnostic = None
             if label_source:
                 try:
                     rendered = _fail_on_undef(self.template(label_source, label_ctx, strict=True, comment_only=True))
@@ -6302,12 +6305,13 @@ class Runtime:
                         message = "Failed to template loop_control label: %s" % ex
                         result.setdefault("warnings", []).append(message)
                         label_warnings.append(message)
-                        if not item_no_log:
-                            self.on_warning(message)
+                        label_diagnostic = "warnings"
                     elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
                         result.update(failed=True, msg="Failed to template loop_control.label: %s" % ex)
+                        label_diagnostic = "msg"
                     else:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
+                        legacy_label_failure = True
                         break
             label_fields = {"_ansible_item_label": label} if valid_label and register_include_args else {}
             stop = False
@@ -6341,6 +6345,10 @@ class Runtime:
                 if (label_source or (unified_results and label is not item))
                 and (not unified_results or label is not None) else reported
             )
+            if label_diagnostic is not None:
+                if presentation is reported:
+                    presentation = _LoopItemResult(reported, reported.extended)
+                label_diagnostics.append((presentation, label_diagnostic, item_no_log))
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars, label if not unified_results or label is not None
@@ -6352,18 +6360,32 @@ class Runtime:
         failure = None
         if looped:
             aggregate_no_log = any(hidden for _, _, _, hidden in results)
-            if label_source and (metadata_flags[0] or carries_register):
-                # Formatting can erase the provenance of a neighboring item.
-                # Keep the original label in child scope, but withhold it from
-                # callbacks if any neighboring result can be private.
-                unchecked_items = len(results) < len(items) and node.get("no_log") not in (None, False)
-                if aggregate_no_log or unchecked_items:
-                    for (_, _, presentation, hidden), registered in zip(results, registered_items):
-                        if not hidden and presentation is not registered:
-                            presentation["_ansible_item_label"] = "(label censored due to no_log)"
+            checked_items = len(results) + int(legacy_failure is not None)
+            unchecked_items = checked_items < len(items) and node.get("no_log") not in (None, False)
+            hide_labels = (label_source and (metadata_flags[0] or carries_register)
+                           and (aggregate_no_log or unchecked_items))
+            hidden_error = "Failed to template loop_control label: details censored due to no_log"
+            if hide_labels:
+                # Formatting and filter diagnostics can erase a neighboring
+                # item's provenance. Keep child labels and mask callback output.
+                for (_, _, presentation, hidden), registered in zip(results, registered_items):
+                    if not hidden and presentation is not registered and "_ansible_item_label" in presentation:
+                        presentation["_ansible_item_label"] = "(label censored due to no_log)"
+            for presentation, diagnostic, hidden in label_diagnostics:
+                if hidden:
+                    continue
+                if diagnostic == "warnings":
+                    warnings = presentation[diagnostic]
+                    if hide_labels:
+                        warnings = presentation[diagnostic] = warnings[:-1] + [hidden_error]
+                    self.on_warning(warnings[-1])
+                elif hide_labels:
+                    presentation[diagnostic] = hidden_error
             if legacy_failure is not None:
                 aggregate, ignored, failed_no_log = legacy_failure
                 aggregate_no_log = aggregate_no_log or failed_no_log
+                if hide_labels and legacy_label_failure:
+                    aggregate["msg"] = hidden_error
                 selected.clear()
                 status = _status_of(aggregate)
             else:
@@ -6392,8 +6414,9 @@ class Runtime:
                         self.emit(node, item_status, reported, item=item, ignored=ignored, is_item=True,
                                   name=name, no_log=item_no_log)
             self._store_register(node, aggregate)
+            report_no_log = aggregate_no_log or bool(hide_labels and label_diagnostics)
             if status != "ok":
-                self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
+                self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=report_no_log)
             if status == "failed":
                 if ignored:
                     self._tally("ok")
@@ -6434,7 +6457,7 @@ class Runtime:
             self._add_handlers(body_handlers, scope, b)
             scopes.append((body, scope))
         if looped and status == "ok" and node.get("register"):
-            self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=aggregate_no_log)
+            self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=report_no_log)
         if failure is not None:
             if scopes:
                 failure.pending_includes = (scopes, b)
