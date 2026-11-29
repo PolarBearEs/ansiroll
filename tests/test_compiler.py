@@ -716,6 +716,46 @@ def test_standalone_replays_delegated_facts_with_top_level_hostvars_template(tmp
     assert stats["failures"] == failures
 
 
+@pytest.mark.parametrize("hostvars", ['"{{ authored_hosts }}"', '{127.0.0.1: {authored: explicit}}'])
+def test_standalone_delegated_facts_keep_authored_loopback_hosts_distinct(tmp_path, hostvars):
+    from ansiroll import compile_playbook
+    from ansiroll.runtime import STATE_MARKER
+
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  tasks:
+    - set_fact: {saved: original}
+      delegate_to: localhost
+      delegate_facts: true
+- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: HOSTVARS
+    authored_hosts:
+      127.0.0.1: {authored: explicit}
+  tasks:
+    - set_fact: {saved: target}
+      delegate_to: 127.0.0.1
+      delegate_facts: true
+    - assert:
+        that:
+          - hostvars.localhost.saved == 'original'
+          - hostvars['127.0.0.1'].saved == 'target'
+          - hostvars['127.0.0.1'].authored == 'explicit'
+""".replace("HOSTVARS", hostvars))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)],
+                            env=dict(os.environ, ANSIROLL_HOST="worker", ANSIROLL_RAW="1"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    state, = [json.loads(line.split(" ", 1)[1]) for line in result.stdout.splitlines()
+              if line.startswith(STATE_MARKER + " ")]
+    assert state["vars"]["hostvars"]["localhost"]["saved"] == "original"
+    assert state["vars"]["hostvars"]["127.0.0.1"]["saved"] == "target"
+
+
 def test_standalone_raw_state_replays_saved_delegated_facts_when_setup_fails(monkeypatch, capsys):
     from ansiroll.runtime import Runtime, STATE_MARKER, STATS_MARKER, main
 

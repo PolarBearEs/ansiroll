@@ -8842,7 +8842,8 @@ class Runtime:
             return target
         hostvars = self.vars.get("hostvars") or {}
         if isinstance(hostvars, _StandaloneHostVarsBinding):
-            hostvars = self._overlay_standalone_delegated_hostvars(None)
+            # A delegated write needs the actual authored host identities.
+            hostvars = hostvars.resolve(self, self.ctx())
         if target in hostvars:
             if self._standalone_delegated_facts is None:
                 entry = hostvars[target]
