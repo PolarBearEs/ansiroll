@@ -440,17 +440,20 @@ def test_controller_lookup_names_combines_guards_before_an_authored_overflow_loo
     }
 
 
-@pytest.mark.parametrize(("prefix_count", "blocking", "suffix_count"), [
-    (6, (), 7), (6, (0,), 7), (7, (0,), 7), (6, (2, 4), 2), (9, (2, 4, 7), 2),
-], ids=["plain", "short-circuit", "short-circuit-overflow", "multiple-guards", "multiple-guards-overflow"])
-def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(prefix_count, blocking, suffix_count):
+@pytest.mark.parametrize(("prefix_count", "blocking", "suffix_count", "initial"), [
+    (6, (), 7, ""), (6, (0,), 7, ""), (7, (0,), 7, ""), (6, (2, 4), 2, ""), (9, (2, 4, 7), 2, ""),
+    (7, (0,), 2, "(1 == 1) and "),
+], ids=["plain", "short-circuit", "short-circuit-overflow", "multiple-guards", "multiple-guards-overflow",
+        "nonliteral-conjunction"])
+def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(
+        prefix_count, blocking, suffix_count, initial):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
 
     prefix = "{% if pre_INDEX %}FIRST and {% else %}(true) and {% endif %}"
     term = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
             "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
     suffix = "{% if tail_INDEX %} and true{% else %} and (true){% endif %}"
-    source = "".join(prefix.replace("INDEX", str(i)).replace("FIRST", "false" if i in blocking else "true")
+    source = initial + "".join(prefix.replace("INDEX", str(i)).replace("FIRST", "false" if i in blocking else "true")
                      for i in range(prefix_count)) + term
     source += "".join(suffix.replace("INDEX", str(i)) for i in range(suffix_count))
     assert _controller_lookup_names(_lookup_expression_source(source)) == {
@@ -656,6 +659,39 @@ def test_controller_lookup_names_follows_reachable_macro_bindings(definitions, c
     for name in ("FIRST", "SECOND"):
         definitions = definitions.replace(name, '"{{ lookup(\'env\', \'SYNTHETIC_%s\') }}"' % name)
     source = definitions + "{{ " + call + " }}"
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("call", "expected"), [
+    ("", set()),
+    ("{{ outer() }}", {"SYNTHETIC_REACHED", "SYNTHETIC_OUTER_BINDING"}),
+    ("{% set read = 'not a macro' %}{{ outer() }}", {"SYNTHETIC_OUTER_BINDING"}),
+], ids=["unused-outer", "forwarded-inner", "shadowed-macro"])
+def test_controller_lookup_names_uses_nested_macro_bindings_at_invocation(call, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% macro outer() %}
+      {% set fallback = "{{ lookup('env', 'SYNTHETIC_STALE_OUTER_BINDING') }}" %}
+      {% macro inner() %}{{ read() }}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+      {% set fallback = "{{ lookup('env', 'SYNTHETIC_OUTER_BINDING') }}" %}
+      {{ inner() }}
+    {% endmacro %}
+    {% macro read(fallback="{{ lookup('env', 'SYNTHETIC_REACHED') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}"""
+    assert _controller_lookup_names(source + call) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("prefix", "default", "expected"), [
+    ("", "SOURCE ~ '-suffix'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set alias = SOURCE %}", "'prefix-' ~ (alias ~ '-suffix')", {"SYNTHETIC_SECONDARY"}),
+    ("", "SOURCE ~ runtime_value", set()),
+], ids=["literal", "literal-alias", "unknown-operand"])
+def test_controller_lookup_names_joins_finite_concatenated_defaults(prefix, default, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=" + default + ") }}"
+    source = source.replace("SOURCE", '"{{ lookup(\'env\', \'SYNTHETIC_SECONDARY\') }}"')
     assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
 
 

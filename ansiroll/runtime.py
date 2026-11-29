@@ -492,9 +492,7 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if position >= positional and name not in supplied:
                 binding.sources.add(value)
 
-    def macro_targets(sources):
-        macros = set()
-        deferred = set()
+    def bound_sources(sources, resolved):
         pending = list(sources)
         seen = set()
         while pending:
@@ -502,48 +500,58 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             if id(source) in seen:
                 continue
             seen.add(id(source))
-            if isinstance(source, nodes.Macro):
-                macros.add(source)
-            elif isinstance(source, nodes.Name):
+            if isinstance(source, nodes.Name):
                 # Assignments bind the value visible when their RHS is evaluated.
                 pending.extend(bindings.get(id(source), {}).get(source.name, ()))
-            elif isinstance(source, _LateMacroLookupBinding):
-                deferred.add(source)
-        return macros, deferred
+            elif source in resolved:
+                pending.extend(resolved[source])
+            else:
+                yield source
+
+    def macro_targets(sources, resolved):
+        return {source for source in bound_sources(sources, resolved) if isinstance(source, nodes.Macro)}
 
     def record_macro_call(call, names):
         if not isinstance(call.node, nodes.Name):
             return
-        targets, deferred = macro_targets(names.get(call.node.name, ()))
+        sources = names.get(call.node.name, ())
+        if not sources:
+            return
         if active_macro is not None:
+            # Snapshot only frames inside this closure. Its inherited frames
+            # are supplied by the actual call, after any external rebinding.
             _, owner_frames = closure_positions[id(active_macro)]
-            outer = {target for target in targets
-                     if any(frame is closure_positions[id(target)][1][-1] for frame in owner_frames)}
-            rebound, _ = closure_bindings[id(active_macro)]
-            references = tuple(name for name, binding in rebound.items() if binding in deferred)
-            if outer or references:
-                forwarded_calls.setdefault(id(active_macro), []).append((call, outer, references))
-                targets -= outer
-        pending = [(call, target) for target in targets]
+            local_frames = {
+                id(frame): active_frame_names[id(frame)].copy()
+                for frame in lexical_frames[id(call)][len(owner_frames):] if id(frame) in active_frame_names
+            }
+            forwarded_calls.setdefault(id(active_macro), []).append((call, sources, local_frames))
+            return
+        pending = [(call, target, active_frame_names, {}) for target in macro_targets(sources, {})]
         visited = set()
         while pending:
-            invocation, macro = pending.pop()
+            invocation, macro, frames, resolved = pending.pop()
             key = id(invocation), id(macro)
             if key in visited:
                 continue
             visited.add(key)
             _, definition_frames = closure_positions[id(macro)]
             defining_frame = definition_frames[-1]
-            definition = active_frame_names.get(id(defining_frame))
+            definition = frames.get(id(defining_frame))
             if definition is None or not any(frame is defining_frame for frame in lexical_frames[id(invocation)]):
                 continue
             rebound, defaults = closure_bindings[id(macro)]
-            for name, binding in rebound.items():
-                binding.sources.update(definition.get(name, ()))
+            current = {binding: tuple(bound_sources(definition.get(name, ()), resolved))
+                       for name, binding in rebound.items()}
+            for binding, values in current.items():
+                binding.sources.update(values)
             record_macro_defaults(invocation, defaults)
-            for forwarded, known, references in forwarded_calls.get(id(macro), ()):
-                callees, _ = macro_targets(source for name in references for source in definition.get(name, ()))
-                pending.extend((forwarded, callee) for callee in known | callees)
+            resolved = {**resolved, **current}
+            for forwarded, sources, local_frames in forwarded_calls.get(id(macro), ()):
+                callees = macro_targets(sources, resolved)
+                if callees:
+                    call_frames = {**frames, **local_frames}
+                    pending.extend((forwarded, callee, call_frames, resolved) for callee in callees)
 
     def visit(node, names, top=None):
         if not lookup_inputs:
