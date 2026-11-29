@@ -1723,13 +1723,15 @@ def test_delegated_template_does_not_write_omit_alias(tmp_path):
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
-@pytest.mark.parametrize(("expression", "expected"), [
-    ("alias", "{'available': 'ready'}"),
-    ("alias.values() | list", "['ready']"),
-    ("alias | string", "{'available': 'ready', 'omitted': <<Omit>>}"),
-    ("alias ~ ''", "{'available': 'ready', 'omitted': <<Omit>>}"),
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ alias }}", "{'available': 'ready'}"),
+    (" {{ alias }}", " {'available': 'ready'}"),
+    ("{{ alias }}\n\n", "{'available': 'ready'}\n\n"),
+    ("{{ alias.values() | list }}", "['ready']"),
+    (" {{ alias | string }}", " {'available': 'ready', 'omitted': <<Omit>>}"),
+    ("{{ alias ~ '' }}", "{'available': 'ready', 'omitted': <<Omit>>}"),
 ])
-def test_delegated_template_handles_nested_omit(tmp_path, expression, expected):
+def test_delegated_template_handles_nested_omit(tmp_path, source, expected):
     path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -1743,7 +1745,7 @@ def test_delegated_template_handles_nested_omit(tmp_path, expression, expected):
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
       delegate_to: localhost
-""", {"sample.j2": "{{ " + expression + " }}"})
+""", {"sample.j2": source})
     output = tmp_path / "rendered.txt"
     native = _ansible(path, tmp_path)
     assert output.read_text() == expected

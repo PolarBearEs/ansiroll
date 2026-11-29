@@ -4706,10 +4706,13 @@ class _Templater:
                 suffix = suffix.replace("\n", env.newline_sequence)
                 legacy = _legacy_templating()
                 if prefix or suffix:
-                    value = "" if not legacy and isinstance(result, _Omit) else result
-                    if _core_at_least(2, 13):
-                        _fail_on_undef(value)
-                    result = prefix + str(_finalize_text_segment(ctx, value)) + suffix
+                    if legacy:
+                        if _core_at_least(2, 13):
+                            _fail_on_undef(result)
+                        rendered = str(_finalize_text_segment(ctx, result))
+                    else:
+                        rendered = "" if isinstance(result, _Omit) else _native_file_text(result)
+                    result = prefix + rendered + suffix
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
