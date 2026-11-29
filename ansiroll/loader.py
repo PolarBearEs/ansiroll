@@ -1760,11 +1760,31 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             begin = offset
         return "".join((*parts, source[begin:])), prefix
 
+    def expanded_option_values(mapping):
+        # Python receives only the final value for each key. An unknown key
+        # can overwrite any preceding option, so only take established values.
+        seen = set()
+        options = []
+        for pair in reversed(mapping.items):
+            key = literal_key(pair.key)
+            if key is _UNRESOLVED_SELECTOR_KEY:
+                break
+            if not isinstance(key, str):
+                return ()
+            if key not in seen:
+                seen.add(key)
+                options.append(pair.value)
+        return reversed(options)
+
     def collect(text, environment, *, evaluate_output=False):
         indirect = evaluate_output is _LookupIndirectAssertion
         if evaluate_output and not _is_templated(text):
             text, evaluate_output = "{{ " + text + " }}", False
         empty = frozenset()
+        # Additional exact guard contexts may be needed after the usual
+        # projection budget. Bound the fallback by the authored input size.
+        guard_budget = max(64, len(text))
+        guard_visits = {}
         templates = [(text, environment, evaluate_output, indirect, None, empty)]
         while templates:
             queued = templates.pop()
@@ -1772,9 +1792,24 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             projected_unknown, lexical_fallback, authored_prefix = projection or (None, False, None)
             if not _LOOKUP_CALL_TEXT.search(source):
                 continue
-            paths = sources.setdefault(queued[:-1], set())
-            if inherited in paths or empty in paths or inherited and len(paths) >= 64:
+            # A name absent from both the template and its embedded literals
+            # cannot constrain this scan. Retain all guards when escapes,
+            # concatenation, statements or removed comments can assemble text.
+            if (inherited and not evaluate_output
+                    and not any(part in source for part in ("~", "\\", "{%", "{#"))):
+                inherited = frozenset((name, value) for name, value in inherited if name in source)
+            source_key = queued[:-1]
+            paths = sources.setdefault(source_key, set())
+            if inherited in paths or empty in paths or any(path < inherited for path in paths):
                 continue
+            if inherited:
+                paths.difference_update([path for path in paths if inherited < path])
+                visits = guard_visits.get(source_key, 0)
+                if visits >= guard_budget:
+                    raise ValueError("controller lookup capture exceeded the guard analysis limit")
+                guard_visits[source_key] = visits + 1
+            else:
+                paths.clear()
             paths.add(inherited)
             try:
                 tree = parser.parse(source)
@@ -1864,10 +1899,18 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     continue
                 positional = call.args[1:]
                 expanded_args = []
-                if call.args and call.dyn_args is not None:
+                starred_plugins = []
+                if call.dyn_args is not None:
                     for expansion, path in values((call.dyn_args,), analysis, trace=True, required=required):
-                        if isinstance(expansion, (nodes.List, nodes.Tuple)):
-                            expanded_args.extend((item, path) for item in expansion.items)
+                        if isinstance(expansion, (nodes.List, nodes.Tuple)) and expansion.items:
+                            terms = expansion.items
+                            if not call.args:
+                                plugin, *terms = terms
+                                if (first_term_only or rebound or not isinstance(plugin, nodes.Const)
+                                        or not isinstance(plugin.value, str)):
+                                    continue
+                                starred_plugins.append((plugin, terms, (), path))
+                            expanded_args.extend((item, path) for item in terms)
                 # The runtime templates string terms and options in the same
                 # context before dispatch. Bind expansion members to their arm.
                 inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
@@ -1876,7 +1919,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     for expansion, path in values((call.dyn_kwargs,), analysis, macro_options=True,
                                                   trace=True, required=required):
                         if isinstance(expansion, nodes.Dict):
-                            expanded_options.extend((pair.value, path) for pair in expansion.items)
+                            expanded_options.extend((value, path) for value in expanded_option_values(expansion))
                 # Bound synthesized text and alternatives when aliases repeat
                 # an operand. A shadowed callable may render in another scope.
                 same_context = all(binding is None for binding in local)
@@ -1890,15 +1933,18 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                         fallback = literal_default_fallback(arg, bindings)
                         if fallback is not None:
                             templates.append((fallback, env, False, True, None, nested_path))
-                if (not call.args or not isinstance(call.args[0], nodes.Const)
-                        or not isinstance(call.args[0].value, str)):
-                    continue
-                plugin = _setup_builtin_lookup(call.args[0].value)
-                if plugin in names:
+                if first_term_only or rebound:
+                    positional, expanded_args, starred_plugins = positional[:1], (), []
+                argument_groups = ([(call.args[0], positional, expanded_args, required)]
+                                   if call.args else starred_plugins)
+                for plugin_node, args, expanded_terms, guard in argument_groups:
+                    if not isinstance(plugin_node, nodes.Const) or not isinstance(plugin_node.value, str):
+                        continue
+                    plugin = _setup_builtin_lookup(plugin_node.value)
+                    if plugin not in names:
+                        continue
                     pattern = _CONTROLLER_LOOKUP_TERMS[plugin]
-                    if first_term_only or rebound:
-                        positional, expanded_args = positional[:1], ()
-                    terms = values(positional, analysis, trace=True, required=required, expanded=expanded_args)
+                    terms = values(args, analysis, trace=True, required=guard, expanded=expanded_terms)
                     names[plugin].update(arg.value for arg, _ in terms
                                          if isinstance(arg, nodes.Const) and isinstance(arg.value, str)
                                          and pattern.fullmatch(arg.value))

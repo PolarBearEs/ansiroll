@@ -644,6 +644,91 @@ def test_controller_lookup_names_preserves_starred_argument_paths(source, expect
     assert _controller_lookup_names(source) == {"env": expected, "config": set()}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("keep_extra_guards", [False, True])
+@pytest.mark.parametrize("reachable", [False, True])
+def test_controller_lookup_names_keeps_compatible_guard_on_repeated_nested_calls(reverse, keep_extra_guards, reachable):
+    from ansiroll.loader import _controller_lookup_names
+
+    nested = "{{ q('env', 'ANSIROLL_SYNTHETIC_REACHABLE') | first if not flag else 'fixed' }}"
+    if keep_extra_guards:
+        nested += "{# " + " ".join("separate_%d" % index for index in range(64)) + " #}"
+    source = "{% set nested = " + json.dumps(nested) + " %}"
+    compatible = "{% if not flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=nested) }}{% endif %}"
+    blocked = ("{% if flag %}{% if separate_INDEX %}"
+               "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=nested) }}{% endif %}{% endif %}")
+    callers = [blocked.replace("INDEX", str(index)) for index in range(64)]
+    expected = {"ANSIROLL_SYNTHETIC_MISS"}
+    if reachable:
+        callers.insert(0, compatible)
+        expected.add("ANSIROLL_SYNTHETIC_REACHABLE")
+    if reverse:
+        callers.reverse()
+    assert _controller_lookup_names(source + "".join(callers)) == {"env": expected, "config": set()}
+
+
+def test_compiled_controller_lookup_keeps_only_final_expanded_option_value(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIROLL_SYNTHETIC_OVERWRITTEN", "erased")
+    monkeypatch.setenv("ANSIROLL_SYNTHETIC_RETAINED", "retained")
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_MISS", raising=False)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', **{
+              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_OVERWRITTEN') | first }}",
+              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_RETAINED') | first }}"
+          }) }}
+""")
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_SYNTHETIC_RETAINED": "retained"}
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_RETAINED")
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert frames[0]["result"]["msg"] == "retained"
+
+
+def test_controller_lookup_names_keeps_plugin_associated_with_its_starred_terms():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{{ q(*['env', 'ANSIROLL_SYNTHETIC_TERM' if flag else 'ANSIROLL_SYNTHETIC_UNUSED']
+                      if flag else ['ansible.builtin.config', 'DEFAULT_FORKS']) }}"""
+    assert _controller_lookup_names(source) == {
+        "env": {"ANSIROLL_SYNTHETIC_TERM"}, "config": {"DEFAULT_FORKS"},
+    }
+
+
+@pytest.mark.parametrize("arguments", [
+    "['env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND']",
+    "('ansible.builtin.env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND')",
+])
+def test_compiled_controller_lookup_with_all_positional_arguments_starred(tmp_path, monkeypatch, arguments):
+    values = {"ANSIROLL_SYNTHETIC_FIRST": "first", "ANSIROLL_SYNTHETIC_SECOND": "second"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ q(*ARGUMENTS) }}
+""".replace("ARGUMENTS", arguments))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == values
+    for name in values:
+        monkeypatch.delenv(name)
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert frames[0]["result"]["msg"] == ["first", "second"]
+
+
 @pytest.mark.parametrize("shadow", [False, True], ids=["shared-context", "local-shadow"])
 def test_controller_lookup_names_applies_outer_guard_to_nested_argument(shadow):
     from ansiroll.loader import _controller_lookup_names
