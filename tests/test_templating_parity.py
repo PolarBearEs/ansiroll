@@ -2922,6 +2922,8 @@ def test_magic_variable_mappings_flatten_without_recursion(tmp_path, expression)
           - all_vars.msg | type_debug == 'dict'
           - all_vars.msg.hostvars is defined
           - all_vars.msg['__ansiroll_label'] == 'user-provided'
+          - "'omit' not in all_vars.msg"
+          - "'omit' not in all_vars.msg.hostvars.localhost"
           - "'__ansiroll_controller_config' not in all_vars.msg"
           - "%s"
           - all_vars.msg.nested.leaf == 'sample'

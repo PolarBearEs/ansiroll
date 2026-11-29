@@ -97,6 +97,13 @@ def _rendered_number(value, source, ctx):
     return value
 
 
+def _hide_modern_omit(values):
+    omit = dict.get(values, "omit")
+    if (omit is _OMIT or omit is _KEYWORD_OMIT) and _core_at_least(2, 19):
+        # Modern Core exposes omit as a templating global, outside magic vars.
+        dict.pop(values, "omit")
+
+
 def _vars_snapshot(ctx):
     # Ansible exposes a shallow copy of the task context under the magic
     # variable. From 2.20 onward it also exposes one nested copy under 'vars'.
@@ -106,6 +113,7 @@ def _vars_snapshot(ctx):
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
                 _LOOP_CONTROL_TEMPLATE, _DEBUG_ARGUMENTS_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
+    _hide_modern_omit(snapshot)
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
     return snapshot
@@ -5612,7 +5620,7 @@ class Runtime:
         self._pin_magic_vars(d)
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
-            d["hostvars"] = {self.host: dict(d)}
+            self._set_hostvars_for_scope(d, {}, dict(d))
         if standalone_startup and self._standalone_delegated_facts:
             d["hostvars"] = self._standalone_delegated_hostvars(d, dynamic=False)
         if "vars" not in d:
@@ -6996,7 +7004,7 @@ class Runtime:
                 continue
             if isinstance(value, (_PlayVarTemplate, _TaskVarTemplate)) or (
                     isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
-                if (mixed_lookup or block_template or lazy_template_vars) and key in task_vars:
+                if (mixed_lookup or block_template or lazy_template_vars or debug_aliases) and key in task_vars:
                     host_task_bindings[key] = value
                 # An alias can refer back to the host value it shadows.
                 if key in self._initial_host_vars:
@@ -9415,6 +9423,7 @@ class Runtime:
         return raw, dict(current or default or {})
 
     def _set_hostvars_for_scope(self, ctx, hostvars, current):
+        _hide_modern_omit(current)
         if isinstance(hostvars, _StandaloneHostVarsBinding):
             hostvars.current = current
         else:
