@@ -757,11 +757,23 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
             source = _bare_template_expression(value)
             if source is not None:
                 try:
-                    body = jinja2.Environment().parse("{{ " + source + " }}").body
+                    env = _AnsirollEnvironment()
+                    body = env.parse_inline("{{ " + source + " }}").body
+                    padding = _legacy_native_padding(value, env.for_inline(value))
                 except jinja2.TemplateSyntaxError:
                     return unknown
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
-                    rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
+                    expression = body[0].nodes[0]
+                    rendered = _selector_vars_key(expression, template_variables, (*aliases, node.name))
+                    config = template_variables.get("__ansiroll_controller_config") or {}
+                    if _legacy_templating() and config.get("DEFAULT_JINJA2_NATIVE") is True:
+                        if isinstance(rendered, (str, bool, int, float, type(None))):
+                            string_filters = config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)
+                            if isinstance(expression, jinja2.nodes.Filter) and expression.name in string_filters:
+                                rendered = _LegacyNativeText(rendered)
+                            return _finalize_legacy_native_inline(rendered, value, padding)
+                        if any(padding):
+                            return unknown
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
@@ -3562,6 +3574,31 @@ def _finalize_legacy_native_text(value, source):
     return value
 
 
+def _legacy_native_padding(source, env):
+    if source == source.strip():
+        return "", ""
+    if env.keep_trailing_newline:
+        # Use Core's lexer setting even when the runtime keeps newlines for
+        # other template modes. Trailing text is restored after concatenation.
+        env = env.overlay()
+        env.keep_trailing_newline = False
+        env._inline_lexer = None
+        env = env.for_inline(source)
+    tokens = list(env.lex(source))
+    prefix = tokens[0][2] if tokens and tokens[0][1] == "data" else ""
+    suffix = tokens[-1][2] if tokens and tokens[-1][1] == "data" else ""
+    return prefix, suffix
+
+
+def _finalize_legacy_native_inline(value, source, padding):
+    prefix, suffix = padding
+    if prefix or suffix:
+        rendered = prefix + str(_fail_on_undef(value)) + suffix
+        value = (_UntrustedConditionValue(rendered)
+                 if isinstance(value, _UntrustedConditionValue) else rendered)
+    return _finalize_legacy_native_text(value, source)
+
+
 class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
@@ -4321,6 +4358,59 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+class _InlineTemplateLexer(jinja2.lexer.Lexer):
+    def __init__(self, env):
+        super().__init__(env)
+        self._legacy = _legacy_templating()
+
+    def tokeniter(self, source, name, filename=None, state=None):
+        # Ansible preserves backslashes in inline {{ }} string literals.
+        # Jinja still interprets escapes in {% %} and in template files.
+        tokens = self._escape_strings(super().tokeniter(source, name, filename, state), state)
+        if self._legacy:
+            # Core through 2.18 re-lexes the escaped source. An escaped quote
+            # can therefore end a string, unlike on modern Core.
+            escaped = "".join(value for _, _, value in tokens)
+            tokens = super().tokeniter(escaped, name, filename, state)
+        yield from tokens
+
+    @staticmethod
+    def _escape_strings(tokens, state):
+        in_variable = state == "variable"
+        for lineno, kind, value in tokens:
+            if kind == "variable_begin":
+                in_variable = True
+            elif kind == "variable_end":
+                in_variable = False
+            elif in_variable and kind == "string":
+                value = value.replace("\\", "\\\\")
+            yield lineno, kind, value
+
+
+class _AnsirollEnvironment(jinja2.Environment):
+    _inline_lexer = None
+    _inline_variant = None
+
+    @property
+    def lexer(self):
+        return self._inline_lexer or super().lexer
+
+    def for_inline(self, text):
+        if "\\" not in text or "{{" not in text or self._inline_lexer is not None:
+            return self
+        env = self._inline_variant
+        # Jinja copies instance attributes into overlays. Each lexer must use
+        # the settings of its own environment (for example, trim_blocks).
+        if env is None or env.linked_to is not self:
+            env = self.overlay()
+            env._inline_lexer = _InlineTemplateLexer(env)
+            self._inline_variant = env
+        return env
+
+    def parse_inline(self, text):
+        return self.for_inline(text).parse(text)
+
+
 class _AnsirollTemplate(jinja2.Template):
     def new_context(self, vars=None, shared=False, locals=None):
         # Ansible through 2.14 can bind a typed loop index. Jinja's
@@ -4356,7 +4446,7 @@ class _Templater:
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
-        self.env = jinja2.Environment(
+        self.env = _AnsirollEnvironment(
             undefined=_AnsirollUndefined,
             keep_trailing_newline=True,
             finalize=(getattr(jinja2, "pass_context", None) or jinja2.contextfunction)(_finalize_text_segment),
@@ -4787,8 +4877,8 @@ class _Templater:
 
         return evaluate
 
-    def _conditional_list(self, text, env, ctx, strict):
-        key = (text, env, strict)
+    def _conditional_list(self, text, env, ctx):
+        key = (text, env)
         if key not in self._condition_list_cache:
             nodes = jinja2.nodes
             parsed = env.parse(text)
@@ -4812,14 +4902,16 @@ class _Templater:
             return _lazy_wrap(_mark_unsafe(value, preserve_views=True), self._runtime, ctx)
         return value
 
-    def _has_lookup_call(self, text):
+    def _has_lookup_call(self, text, env=None):
         if not _looks_templated(text) or not self._LOOKUP_CALL.search(text):
             return False
-        if text not in self._lookup_templates:
+        key = text if env is None else (text, env)
+        if key not in self._lookup_templates:
             nodes = jinja2.nodes
             has_lookup = defer_lookup = False
             try:
-                pending = [(self.env.parse(text), False, False)]
+                parsed = self.env.parse_inline(text) if env is None else env.parse(text)
+                pending = [(parsed, False, False)]
                 while pending:
                     node, in_lookup, composed = pending.pop()
                     if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
@@ -4844,8 +4936,8 @@ class _Templater:
             except jinja2.TemplateSyntaxError:
                 # Report a parser error only if the value is used.
                 pass
-            self._lookup_templates[text] = has_lookup, defer_lookup
-        return self._lookup_templates[text][0]
+            self._lookup_templates[key] = has_lookup, defer_lookup
+        return self._lookup_templates[key][0]
 
     def _contains_mixed_lookup(self, inherited, overrides, role_layers):
         # Scope maps may contain an entire inventory. A template that can
@@ -4949,28 +5041,28 @@ class _Templater:
                     file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env
             env = self._file_environments[key]
+        else:
+            env = env.for_inline(text)
         expr = None
         legacy_header = file_header and not native_file
         if (not legacy_header and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
-        template_key = (text, *template_options)
+        template_key = (text, env)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
-        has_lookup = self._has_lookup_call(stripped)
+        has_lookup = (self._has_lookup_call(stripped) if file_newline is None
+                      else self._has_lookup_call(stripped, env))
         legacy_bare = native_bare = False
         if expr is not None:
             try:
                 legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
                                and _legacy_templating())
-                if legacy_bare and text != stripped:
-                    tokens = list(env.lex(text))
-                    # Core's lexer drops one final newline before concatenation.
-                    if env.keep_trailing_newline and tokens[-1][1:] == ("data", "\n"):
-                        tokens.pop()
-                    legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
+                padding = _legacy_native_padding(text, env) if legacy_bare else ("", "")
+                if legacy_loop_control and any(padding):
+                    legacy_bare = False
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
+                legacy_bare = legacy_bare and (native_bare or not any(padding))
                 if native_bare or non_native_loop_control:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
@@ -4979,11 +5071,11 @@ class _Templater:
                         native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
                         self._legacy_native_expression_environments[key] = native_env
                     env = self._legacy_native_expression_environments[key]
-                if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
-                    sequence = self._conditional_list(text.strip(), env, ctx, strict)
+                if tracking and not (native_bare and any(padding)) and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
+                    sequence = self._conditional_list(stripped, env, ctx)
                     if sequence is not _NO_CONDITIONAL_LIST:
                         return sequence
-                expr_key = (expr, env, *template_options)
+                expr_key = (expr, env)
                 compiled = self._expr_cache.get(expr_key)
                 if compiled is None:
                     compiled = env.compile_expression(expr, undefined_to_none=False)
@@ -5029,7 +5121,9 @@ class _Templater:
             result = _concretize(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
-            if native_bare or (legacy_loop_control and expr is None
+            if native_bare:
+                result = _finalize_legacy_native_inline(result, text, padding)
+            elif (legacy_loop_control and expr is None
                                and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
@@ -5520,7 +5614,7 @@ class Runtime:
             return False
         nodes = jinja2.nodes
         try:
-            parsed = self.templater.env.parse(condition.strip())
+            parsed = self.templater.env.parse_inline(condition.strip())
         except jinja2.TemplateError:
             return False
         if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
@@ -6505,7 +6599,7 @@ class Runtime:
                 return None
             ancestors = (*ancestors, (origin, remaining))
             try:
-                expression = self.templater.env.parse(source)
+                expression = self.templater.env.parse_inline(source)
             except jinja2.TemplateSyntaxError:
                 return None
             analysis = _selector_scope(expression, ctx)
@@ -7127,7 +7221,7 @@ class Runtime:
         for i, source in enumerate(loop):
             if type(source) is not str or type(items[i]) is not _UnsafeText:
                 continue
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.env.parse_inline(source)
             if all(isinstance(node, jinja2.nodes.Output) and
                    all(isinstance(part, (jinja2.nodes.Const, jinja2.nodes.TemplateData))
                        for part in node.nodes)
@@ -8021,7 +8115,7 @@ class Runtime:
         # Only the text in an authored Jinja literal can be restored as
         # template source. Never infer trust from the rendered value alone.
         try:
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.env.parse_inline(source)
         except jinja2.TemplateSyntaxError:
             return value
         nodes = jinja2.nodes
