@@ -1488,7 +1488,15 @@ def test_legacy_to_datetime_does_not_bundle_unused_configured_sources(tmp_path, 
     from ansible.plugins.loader import filter_loader
     from ansiroll.loader import parse_playbook
 
-    path = _write(tmp_path, "- hosts: localhost\n  gather_facts: false\n  tasks: [{debug: {msg: fixture}}]\n", {
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    filter_name: "{{ 'ansible.legacy.' ~ 'to_datetime' }}"
+  tasks:
+    - debug:
+        msg: "{{ ['fixture'] | map('string') | first }}"
+""", {
         "configured/date_filters.py": """
 class FilterModule:
     def filters(self):
@@ -1503,12 +1511,23 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
-@pytest.mark.parametrize("composition", [None, "~", "+"], ids=["direct", "concat", "add"])
+@pytest.mark.parametrize("composition", [None, "~", "+", "alias"], ids=["direct", "concat", "add", "alias"])
 def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, monkeypatch, composition):
     from ansible.plugins.loader import filter_loader
+
     value = "'2024-02-09 01:02:03'"
-    expression = (value + " | ansible.legacy.to_datetime" if composition is None else
-                  "[" + value + "] | map('ansible.legacy.' " + composition + " 'to_datetime') | first")
+    group_vars = {}
+    if composition is None:
+        expression = value + " | ansible.legacy.to_datetime"
+    elif composition == "alias":
+        expression = "[" + value + "] | map(filter_name) | first"
+        group_vars = {
+            "filter_namespace": "{{ 'ansible.' ~ 'legacy.' }}",
+            "filter_name": "{{ filter_namespace ~ 'to_datetime' }}",
+        }
+    else:
+        expression = "[" + value + "] | map('ansible.legacy.' " + composition + " 'to_datetime') | first"
+    group_vars["selected"] = "{{ " + expression + " }}"
 
     playbook = _write(tmp_path, """
 - hosts: localhost
@@ -1517,7 +1536,7 @@ def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, m
     - debug:
         msg: "{{ selected }}"
 """, {
-        "group_vars/all.yml": "selected: " + json.dumps("{{ " + expression + " }}"),
+        "group_vars/all.yml": json.dumps(group_vars),
         "configured/date_filters.py": """
 class FilterModule:
     def filters(self):
@@ -1528,6 +1547,58 @@ class FilterModule:
     monkeypatch.setattr(filter_loader, "_paths", None)
     messages, _ = _ansiroll(playbook, tmp_path)
     assert messages == ["configured fixture date"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_finds_expanded_role_filter_on_repeated_builds(tmp_path, monkeypatch):
+    from ansible.plugins.loader import filter_loader
+
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", None)
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_role: {name: fixtures}
+""", {
+        "roles/fixtures/tasks/main.yml": """
+- debug:
+    msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime | string }}"
+""",
+        "roles/fixtures/filter_plugins/dates.py": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda value: "included fixture date"}
+""",
+    })
+    expected = _ansible(path, tmp_path)
+    assert expected[0] == ["included fixture date"]
+    assert _ansiroll(path, tmp_path) == expected
+    assert _ansiroll(path, tmp_path) == expected
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
+def test_legacy_to_datetime_materializes_return_values_before_the_next_filter(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "length={{ item | ansible.legacy.to_datetime | length }}"
+      loop: [iterator, keys, items, values, range]
+""", {
+        "filter_plugins/dates.py": """
+def date_filter(kind):
+    sample = {'a': 1, 'b': 2}
+    return {'iterator': iter([1, 2]), 'keys': sample.keys(), 'items': sample.items(),
+            'values': sample.values(), 'range': range(2)}[kind]
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": date_filter}
+""",
+    })
+    assert messages == ["length=2"] * 5
 
 
 def test_legacy_to_datetime_refuses_uncontained_filter_candidates(tmp_path, monkeypatch):

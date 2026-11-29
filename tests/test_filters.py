@@ -272,6 +272,7 @@ class FilterModule:
     ("{'nested': [missing_date]}", "nested"),
     ("(missing_date,)", "tuple"),
     ("[missing_date]", "iterate"),
+    ("[missing_date]", "sort"),
     ("{'stamp': missing_date}", "ignore"),
 ])
 def test_legacy_datetime_filter_observes_inline_container_members(monkeypatch, accept_markers, argument, mode):
@@ -287,6 +288,8 @@ def read_date(value, mode):
         value[0]
     elif mode == "iterate":
         return map(lambda member: "fixture", value)
+    elif mode == "sort":
+        value.sort(key=lambda member: 0)
     return "kept"
 
 read_date.accept_lazy_markers = %r
@@ -302,6 +305,7 @@ class FilterModule:
         assert templater.render_string(source, {}) == "missing"
 
 
+@pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
 @pytest.mark.parametrize(("result", "expected"), [
     ("iter([1, 2])", [1, 2]),
     ("range(1, 3)", [1, 2]),
@@ -309,8 +313,8 @@ class FilterModule:
     ("{'day': 1}.values()", [1]),
     ("{'day': 1}.items()", [("day", 1)]),
 ])
-def test_legacy_datetime_filter_materializes_modern_results(monkeypatch, result, expected):
-    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+def test_legacy_datetime_filter_materializes_results(monkeypatch, core_version, result, expected):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", core_version)
     templater = _Templater()
     templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
 class FilterModule:
@@ -318,6 +322,7 @@ class FilterModule:
         return {"to_datetime": lambda _: %s}
 """ % result}])
     assert templater.render_string("{{ 0 | ansible.legacy.to_datetime }}", {}) == expected
+    assert templater.render_string("{{ 0 | ansible.legacy.to_datetime | length }}", {}) == len(expected)
 
 
 def test_lookup_templates_nested_constant_terms(t):

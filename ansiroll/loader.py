@@ -14,6 +14,7 @@ import pkgutil
 import re
 import stat
 import time
+from collections import ChainMap
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache
@@ -888,6 +889,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         _INCLUDE_IDS[0] = 0
         initial_writes = includes.runtime_writes.copy()
         includes.variant_writes.clear()
+        includes.expanded_role_paths.clear()
         includes.resolved_template = False
         play_actions = set()
         tasks = []
@@ -965,9 +967,11 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     collect_datetime_alias = core_version >= (2, 14) and _references_legacy_datetime(
         result, play.get_ds(), play_vars, all_vars, manager.extra_vars, filter_inputs,
         raw_copy_payloads=_raw_copy_payload_ids(result["tasks"] + result["handlers"]),
+        variable_layers=(manager.extra_vars, all_vars, play_vars, filter_inputs),
     )
     result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs,
-                                                    datetime_alias=collect_datetime_alias)
+                                                    datetime_alias=collect_datetime_alias,
+                                                    expanded_role_paths=includes.expanded_role_paths)
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
     lookup_sources = {
@@ -1741,22 +1745,39 @@ def _raw_copy_payload_ids(nodes):
             yield from _raw_copy_payload_ids(node.get(key) or ())
 
 
-def _references_legacy_datetime(*sources, raw_copy_payloads=()):
+def _references_legacy_datetime(*sources, raw_copy_payloads=(), variable_layers=()):
     """Limit extra filter discovery to the alias named in build-time inputs."""
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
     from .runtime import _LEGACY_DATETIME_FILTER
 
-    def static_name(node):
+    variables = ChainMap(*(layer for layer in variable_layers if isinstance(layer, dict)))
+
+    def static_name(node, active=()):
         if isinstance(node, nodes.Const):
             return node.value if type(node.value) is str else None
-        if isinstance(node, nodes.Concat):
+        if isinstance(node, nodes.Name):
+            if node.name in active:
+                return None
+            value = variables.get(node.name)
+            if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}:
+                return value["__ansiroll_unsafe__"]
+            if not isinstance(value, str) or not _is_templated(value):
+                return value if isinstance(value, str) else None
+            body = parser.parse(value).body
+            if len(body) != 1 or not isinstance(body[0], nodes.Output):
+                return None
+            parts = body[0].nodes
+            active = (*active, node.name)
+        elif isinstance(node, nodes.TemplateData):
+            return node.data
+        elif isinstance(node, nodes.Concat):
             parts = node.nodes
         elif isinstance(node, nodes.Add):
             parts = (node.left, node.right)
         else:
             return None
-        strings = [static_name(part) for part in parts]
+        strings = [static_name(part, active) for part in parts]
         return "".join(strings) if all(part is not None for part in strings) else None
 
     def mapped_alias(tree):
@@ -1797,7 +1818,7 @@ def _references_legacy_datetime(*sources, raw_copy_payloads=()):
     return False
 
 
-def _collect_jinja_plugins(play, basedir, filter_dirs=None, *, datetime_alias=False):
+def _collect_jinja_plugins(play, basedir, filter_dirs=None, *, datetime_alias=False, expanded_role_paths=()):
     """Bake Jinja plugins, including the legacy datetime alias's search path."""
     bases = [basedir]
     for role in (getattr(play, "roles", None) or []):
@@ -1818,6 +1839,10 @@ def _collect_jinja_plugins(play, basedir, filter_dirs=None, *, datetime_alias=Fa
 
         if filter_dirs is None:
             filter_dirs = filter_loader._extra_dirs
+        elif expanded_role_paths:
+            scoped = set(filter_dirs)
+            scoped.update(os.path.realpath(os.path.join(path, "filter_plugins")) for path in expanded_role_paths)
+            filter_dirs = [path for path in filter_loader._extra_dirs if path in scoped]
         configured = [entry.path for entry in filter_loader._get_paths_with_context() if not entry.internal
                       and entry.path not in filter_loader._extra_dirs]
         ordered = {path: rank for rank, path in enumerate(dict.fromkeys(
@@ -2172,6 +2197,7 @@ class _IncludeVariables:
         self.runtime_writes = runtime_writes
         self.controller_execution = controller_execution
         self.variant_writes = set()
+        self.expanded_role_paths = set()
         self.resolved_template = False
         # Replay of a known vars file can only redefine keys found in its candidates.
         self.vars_file_writes = set()
@@ -3366,6 +3392,8 @@ def _convert_include_role(task, actions, basedir, only_tags, skip_tags, includes
             _bind_include_apply_flags(parent, apply_options)
         except Exception:
             return None
+        includes.expanded_role_paths.update(
+            loaded._role_path for loaded in [role, *role.get_all_dependencies()] if loaded._role_path)
         includes.record_writes(blocks + handler_blocks)
         nested_includes = _register_included(blocks + handler_blocks)
         if parent is not task and render_apply and parent.vars:

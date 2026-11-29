@@ -4001,6 +4001,10 @@ class _DatetimeFilterList(_LazyTplList):
         del self[index]
         return value
 
+    def sort(self, *, key=None, reverse=False):
+        self[:] = list(self)
+        list.sort(self, key=key, reverse=reverse)
+
 
 class _DatetimeFilterTuple(_LazyTplTuple):
     def __getitem__(self, index):
@@ -4693,7 +4697,9 @@ class _Templater:
             self._allow_datetime_lazy_markers = accept_lazy
             try:
                 result = invoke(*args, **kwargs)
-                return list(result) if modern and isinstance(result, (Iterator, ItemsView, KeysView, ValuesView, range)) else result
+                if isinstance(result, (Iterator, ItemsView, KeysView, ValuesView, range)):
+                    return list(result)
+                return result
             except _DatetimeFilterMarker as ex:
                 return ex.args[0]
             except Exception as ex:
