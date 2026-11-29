@@ -3313,7 +3313,8 @@ class _LazyTplList(list):
         raise ValueError("list.remove(x): x not in list")
 
     def sort(self, *, key=None, reverse=False):
-        if self._delegated or self._task_vars:
+        if (self._delegated or self._task_vars
+                or not getattr(self._rt.templater, "_allow_datetime_lazy_markers", True)):
             self[:] = list(self)
         list.sort(self, key=key, reverse=reverse)
 
@@ -4000,6 +4001,20 @@ class _DatetimeFilterList(_LazyTplList):
         value = self[index]
         del self[index]
         return value
+
+    def remove(self, value):
+        self[:] = list(self)
+        list.remove(self, value)
+
+    def __add__(self, other):
+        if isinstance(other, _LazyTplList) and not isinstance(other, _DatetimeFilterList):
+            return super().__add__(other)
+        return type(self)(list.__add__(self, other), self._rt, self._ctx)
+
+    def __radd__(self, other):
+        if not isinstance(other, list):
+            return NotImplemented
+        return type(self)(list.__add__(other, self), self._rt, self._ctx)
 
     def sort(self, *, key=None, reverse=False):
         self[:] = list(self)
