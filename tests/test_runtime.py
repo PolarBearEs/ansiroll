@@ -470,6 +470,42 @@ def test_datetime_scalar_marker_preserves_fold_and_named_zone():
     assert runtime._decode_delegated_key({**old_marker, "zone": "Fixture/Unavailable"}).utcoffset() == stamp.utcoffset()
 
 
+def test_named_zone_wire_mapping_keys_keep_repeated_hours_distinct():
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        earlier_zone = zoneinfo.ZoneInfo.no_cache("America/New_York")
+        later_zone = zoneinfo.ZoneInfo.no_cache("America/New_York")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    earlier = datetime.datetime(2024, 11, 3, 1, 15, tzinfo=earlier_zone, fold=0)
+    later = earlier.replace(tzinfo=later_zone, fold=1)
+    packed = runtime._pack_delegated_value({earlier: "earlier", later: "later"})
+    restored = runtime._restore_delegated_mapping_keys(packed["value"], packed["mapping_keys"])
+    assert [(stamp.utcoffset(), stamp.fold, label) for stamp, label in restored.items()] == [
+        (datetime.timedelta(hours=-4), 0, "earlier"),
+        (datetime.timedelta(hours=-5), 1, "later"),
+    ]
+
+
+def test_wire_datetime_keeps_fixed_rules_from_a_zoneinfo_file():
+    from ansiroll import runtime
+
+    zoneinfo = pytest.importorskip("zoneinfo")
+    paths = [os.path.join(path, "Etc", "GMT+5") for path in zoneinfo.TZPATH]
+    fixed = next((path for path in paths if os.path.isfile(path)), None)
+    if fixed is None:
+        pytest.skip("requires fixed-offset TZif data")
+    with open(fixed, "rb") as source:
+        labeled_zone = zoneinfo.ZoneInfo.from_file(source, key="America/New_York")
+    stamp = datetime.datetime(2024, 1, 1, tzinfo=labeled_zone)
+    marker = runtime._encode_delegated_key(stamp)
+    assert "zone" not in marker
+    restored = runtime._decode_delegated_key(marker, mapping_key=False)
+    assert restored.replace(month=7).utcoffset() == datetime.timedelta(hours=-5)
+
+
 def test_lookup_followed_by_another_template_segment_renders_as_text():
     templater = Runtime({}, "", {}).templater
     calls = []

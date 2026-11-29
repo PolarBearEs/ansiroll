@@ -73,6 +73,58 @@ display = Display()
 _fallback_warning_numbers = count(1)
 
 
+class _FactCacheDatetimeView:
+    """Retain timezone metadata the stock persistent codec drops in this run."""
+
+    def __init__(self, backend):
+        self._backend = backend
+        self._datetimes = {}
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_backend"), name)
+
+    def get(self, host):
+        facts = self._backend.get(host)
+        for path, original in self._datetimes.get(host, ()):
+            container = facts
+            try:
+                for key in path[:-1]:
+                    container = container[key]
+                current = container[path[-1]]
+                if isinstance(current, datetime.datetime) and current.isoformat() == original.isoformat():
+                    container[path[-1]] = original
+            except (IndexError, KeyError, TypeError):
+                # The backend remains authoritative if the cached shape differs.
+                continue
+        return facts
+
+    def set(self, host, facts):
+        self._backend.set(host, facts)
+        datetimes = []
+        pending = [((), facts)]
+        while pending:
+            path, value = pending.pop()
+            if isinstance(value, datetime.datetime):
+                if value.fold or isinstance(getattr(value.tzinfo, "key", None), str):
+                    datetimes.append((path, value))
+            elif isinstance(value, dict):
+                pending.extend(((*path, key), member) for key, member in value.items())
+            elif isinstance(value, (list, tuple)):
+                pending.extend(((*path, index), member) for index, member in enumerate(value))
+        if datetimes:
+            self._datetimes[host] = datetimes
+        else:
+            self._datetimes.pop(host, None)
+
+    def delete(self, host):
+        self._backend.delete(host)
+        self._datetimes.pop(host, None)
+
+    def flush(self):
+        self._backend.flush()
+        self._datetimes.clear()
+
+
 class _DelegatedPlayVariables:
     """Cache the agent's values for one controller task invocation."""
 
@@ -2048,6 +2100,14 @@ class StrategyModule(StrategyBase):
             is_set_fact = action == "set_fact"
             cacheable = bool(state.get("_ansible_facts_cacheable", False))
             if isinstance(facts, dict):
+                if is_set_fact and cacheable:
+                    from ansiroll.loader import _core_version
+                    from ansiroll.runtime import _fact_datetime_ids
+
+                    cache = getattr(self._variable_manager, "_fact_cache", None)
+                    if (getattr(cache, "_persistent", False) and _core_version() >= (2, 20)
+                            and not isinstance(cache, _FactCacheDatetimeView) and _fact_datetime_ids(facts)):
+                        self._variable_manager._fact_cache = _FactCacheDatetimeView(cache)
                 # Match StrategyBase: cacheable set_fact results populate the
                 # persistent fact cache, while every set_fact result also gets
                 # the higher-precedence nonpersistent host-var copy.

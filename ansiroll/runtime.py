@@ -10733,12 +10733,20 @@ def _encode_delegated_key(key):
             zone = getattr(key.tzinfo, "key", None)
             if isinstance(zone, str):
                 try:
+                    from pickle import PicklingError
                     from zoneinfo import ZoneInfo
                 except ImportError:
                     pass
                 else:
                     if isinstance(key.tzinfo, ZoneInfo):
-                        marker["zone"] = zone
+                        try:
+                            # ZoneInfo constructed from a TZif stream cannot
+                            # be reconstructed from its name alone.
+                            ZoneInfo.__reduce__(key.tzinfo)
+                        except PicklingError:
+                            pass
+                        else:
+                            marker["zone"] = zone
         return marker
     if isinstance(key, date):
         return {"date": key.isoformat()}
@@ -10934,7 +10942,9 @@ def _decode_wire_datetime(marker, *, mapping_key):
     if marker.get("fold") == 1 and hasattr(value, "fold"):
         value = value.replace(fold=1)
     zone = marker.get("zone")
-    if isinstance(zone, str) and value.tzinfo is not None:
+    # Reusing a named zone would make the two folds of a repeated wall time
+    # compare equal as keys. Retain their distinct offset-based identities.
+    if not mapping_key and isinstance(zone, str) and value.tzinfo is not None:
         try:
             from zoneinfo import ZoneInfo
 

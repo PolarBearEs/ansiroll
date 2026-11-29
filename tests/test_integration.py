@@ -9981,6 +9981,64 @@ def test_strategy_preserves_datetime_facts_across_plays(tmp_path, no_log, cache_
         assert list(cache_dir.iterdir())
 
 
+def test_strategy_preserves_cached_datetime_fold_and_zone_in_host_views(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 20):
+        pytest.skip("requires a stock cache supporting native datetimes")
+    zoneinfo = pytest.importorskip("zoneinfo")
+    try:
+        zoneinfo.ZoneInfo("America/New_York")
+    except zoneinfo.ZoneInfoNotFoundError:
+        pytest.skip("requires an IANA timezone database")
+    filters = tmp_path / "filter_plugins"
+    filters.mkdir()
+    (filters / "fixture.py").write_text("""
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+def fixture_stamp(value):
+    return datetime(2024, 11, 3, 1, 15, tzinfo=ZoneInfo('America/New_York'), fold=1)
+
+class FilterModule:
+    def filters(self):
+        return {'fixture_stamp': fixture_stamp}
+""")
+    cache = tmp_path / "fact-cache"
+    cache.mkdir()
+    proc = _run_strategy_play(tmp_path, """
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - set_fact:
+        kept: "{{ [0 | fixture_stamp] }}"
+        overwritten: "{{ 0 | fixture_stamp }}"
+        same_iso: "{{ now().replace(2024, 11, 3, 1, 15, 0, 0, tzinfo=none, fold=1) }}"
+        cacheable: true
+    - set_fact:
+        overwritten: "{{ now().replace(2024, 11, 3, 1, 15, 0, 0, tzinfo=none, fold=0) }}"
+        same_iso: "{{ same_iso.replace(fold=0) }}"
+        cacheable: true
+- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - kept[0].fold == 1
+          - ansible_facts.kept[0].fold == 1
+          - ansible_facts.kept[0].tzinfo.key == 'America/New_York'
+          - hostvars.localhost.ansible_facts.kept[0].fold == 1
+          - hostvars.localhost.ansible_facts.kept[0].tzinfo.key == 'America/New_York'
+          - ansible_facts.overwritten.fold == 0
+          - ansible_facts.overwritten.tzinfo is none
+          - ansible_facts.same_iso.fold == 0
+""", environment={"ANSIBLE_STRATEGY": "ansiroll.core.ansiroll", "ANSIBLE_CACHE_PLUGIN": "jsonfile",
+                  "ANSIBLE_CACHE_PLUGIN_CONNECTION": str(cache)})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_strategy_cacheable_datetime_keeps_other_scalars_on_public_path(tmp_path):
     from ansiroll.loader import _core_version
 
