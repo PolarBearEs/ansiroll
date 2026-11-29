@@ -957,6 +957,9 @@ def test_implicit_setup_cannot_suppress_uncaptured_controller_file(tmp_path):
     ('lookup("file", missing_name | lower, errors=missing_mode) | default("fallback")', True),
     ('lookup("vars", "alias", errors="ignore")', False),
     ('query("vars", "alias", errors="warn")', False),
+    ('query("vars", "mapping_alias", errors="ignore")', False),
+    ('query("vars", "list_alias", errors="warn")', False),
+    ('query("vars", "list_alias")', True),
     ('''lookup('vars', '{{ lookup("file", "missing-fixture.txt") }}', errors='ignore')''', True),
     ('query("example.custom.vars", "alias", errors="ignore")', True),
     ("vars.alias", False),
@@ -970,6 +973,10 @@ def test_legacy_setup_respects_file_lookup_scope_and_errors(tmp_path, expression
     path_name: present-fixture.txt
     missing_name: missing-fixture.txt
     alias: '{{ lookup("file", "missing-fixture.txt") }}'
+    mapping_alias:
+      member: '{{ lookup("file", "missing-fixture.txt") }}'
+    list_alias:
+      - '{{ lookup("file", "missing-fixture.txt") }}'
   module_defaults:
     COPY_ACTION:
       content: SETUP_EXPRESSION

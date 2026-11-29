@@ -4312,6 +4312,9 @@ class _Templater:
             if key in ctx and not key.startswith("__ansiroll"):
                 try:
                     value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
+                    if legacy_setup and isinstance(value, (dict, list, tuple)):
+                        # Resolve nested members within the vars lookup's error boundary.
+                        value = _mark_unsafe(value)
                 except _EagerSetupLookupError as error:
                     mode = _setup_lookup_error_mode(kwargs.get("errors"))
                     if not legacy_setup or mode == "strict":
