@@ -7646,7 +7646,7 @@ class Runtime:
         path = "/".join(prefix + [parts[-1]])
         if omitted_depth is not None:
             marker = Runtime._omitted_role_directory(path)
-            if marker + ":entry" in directories or parts[-1].startswith("."):
+            if marker + ":entry" in directories:
                 return "\0live"
             return None
         return path

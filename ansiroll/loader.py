@@ -4253,6 +4253,8 @@ def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache
     real_base = os.path.realpath(base)
     pending = list(sorted(omitted_dirs.items(), reverse=True))
     markers = set()
+    directory_names = set()
+    dot_endpoints = {name for name in wanted if name.startswith(".")}
     remaining = 4096
     while pending:
         relative, linked = pending.pop()
@@ -4269,14 +4271,15 @@ def _omitted_role_route_markers(base, omitted_dirs, wanted, visible_roots, cache
             continue
         directories, links, files, hidden_dirs = listing
         markers.add(marker)
+        directory_names.add(os.path.basename(relative))
         children = {name: name in links for name in directories}
         children.update(hidden_dirs)
         pending.extend((os.path.join(relative, name), children[name]) for name in sorted(children, reverse=True))
-        for name in wanted.intersection(files + list(children)):
+        for name in wanted.intersection(files + list(children)) | dot_endpoints:
             if _role_source_mode(os.path.join(path, name)) is not None:
                 endpoint = Runtime._omitted_role_directory(os.path.join(relative, name))
                 markers.add(endpoint + ":entry")
-    return markers
+    return markers, directory_names
 
 
 def _role_traversal_template_metadata(base, names, blocked, files):
@@ -4563,6 +4566,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     alternate_meta = {}
     claimed = set()
     skipped = {}
+    omitted_routes = {}
     deferred_duplicates = {}
     blockers, shadowed, source_roots = {}, {}, []
     contents = {}
@@ -4771,8 +4775,10 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 if target in hidden_parents:
                     root_aliases[path] = target
                     root_dirs.update(_role_directory_parents(path))
-            root_dirs.update(_omitted_role_route_markers(base, omitted_hidden_dirs, wanted,
-                                                         visible_roots, source_walk_cache))
+            markers, names = _omitted_role_route_markers(base, omitted_hidden_dirs, wanted,
+                                                          visible_roots, source_walk_cache)
+            root_dirs.update(markers)
+            omitted_routes[root_index] = (markers, names)
         for rel in (root_blocks.keys() | root_files.keys()) & claimed:
             later_roots = {index for index in range(root_index + 1, len(source_roots))
                            if rel in source_roots[index][3]}
@@ -4781,8 +4787,10 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 shadowed.setdefault(rel, set()).update(later_roots)
     # A duplicate is needed when this root can satisfy a route unavailable
     # in earlier roots. Read those payloads only after the layout is known.
-    directory_names = [{os.path.basename(path) for path in dirs | aliases.keys()}
-                       for dirs, aliases, _, _ in source_roots] if literal_directories else []
+    directory_names = [
+        {os.path.basename(path) for path in dirs | aliases.keys()} | set(omitted_routes.get(index, ((), ()))[1])
+        for index, (dirs, aliases, _, _) in enumerate(source_roots)
+    ] if literal_directories else []
 
     def earlier_covers_role_route(relative, root_index, *, require_file):
         directories_here, aliases_here, blocks_here, files_here = source_roots[root_index]
@@ -4832,11 +4840,21 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     if action == "unarchive":
         # A placeholder can describe a raw lookup without being a possible
         # live payload. Keep it for lookup and account for reachability here.
+        def needs_live_archive(index, files):
+            markers, _ = omitted_routes.get(index, ((), ()))
+            if any(marker.endswith(":link") for marker in markers):
+                # An unchecked route must still let the controller decide.
+                return True
+            if literal_directories and not literal_directories <= directory_names[index]:
+                return False
+            return any(marker.endswith(":entry") for marker in markers) or any(
+                key is None and (not trees[index][-2] or matches_basename_head(rel))
+                and not earlier_covers_role_route(rel, index, require_file=True)
+                for rel, key in files.items()
+            )
+
         node["_baked_role_live_archive"] = "\0live" in direct.values() or any(
-            key is None and (not trees[index][-2] or matches_basename_head(rel))
-            and not earlier_covers_role_route(rel, index, require_file=True)
-            for index, (_, _, _, files) in enumerate(source_roots) for rel, key in files.items()
-        )
+            needs_live_archive(index, files) for index, (_, _, _, files) in enumerate(source_roots))
     node["_baked_meta"] = meta
     node["_baked_tree"] = subdir
     if direct:
