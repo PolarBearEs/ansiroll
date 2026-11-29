@@ -9,6 +9,8 @@ import io
 import json
 import os
 import shlex
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +18,45 @@ import pytest
 from ansiroll.runtime import (
     _OMIT, ConditionalError, Runtime, UntrustedConditional, _parse_output,
 )
+
+
+def test_legacy_typed_result_warns_about_unsupported_plugin_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    frames, warnings = [], []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt.on_warning = warnings.append
+    rt._controller_result_transport = True
+    rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
+    task = {"name": "typed fact", "action": "set_fact", "register": "saved"}
+    facts = {"payload": {object(): "unsupported", (1, 2): "retained"},
+             "formatted": runtime._LegacyNativeText("42")}
+    result = {"ansible_facts": facts}
+    rt._store_register(task, result)
+    rt.emit(task, "ok", result)
+
+    frame, = frames
+    packed = frame["private_result"]
+    restored = runtime._restore_rescue_scalars(packed)
+    restored = runtime._restore_delegated_mapping_keys(restored, packed["mapping_keys"])["ansible_facts"]
+    assert restored["payload"] == {(1, 2): "retained"}
+    assert type(restored["formatted"]) is runtime._LegacyNativeText
+    warning, = warnings
+    assert "unsupported mapping keys" in warning
+
+
+def test_legacy_native_result_uses_readable_callback_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.16.11")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt.vars["__ansiroll_controller_config"] = {"DEFAULT_JINJA2_NATIVE": True}
+    rt.emit({"name": "show", "action": "debug"}, "ok", {"msg": {8080: "enabled"}})
+
+    frame, = frames
+    assert frame["result"]["msg"] == {"8080": "enabled"}
 
 
 @pytest.mark.parametrize(("version", "expected"), [("2.19.0", True), ("2.19.1", False)])
@@ -26,6 +67,31 @@ def test_check_mode_buffer_null_semantics_follow_core_patch(monkeypatch, version
     templater = Runtime({}, "", {}).templater
     expression = "{% set x %}{{ none }}{{ none }}{% endset %}{{ x is not none }}"
     assert templater.render_string(expression, {runtime._CHECK_MODE_TEMPLATE: True}) is expected
+
+
+@pytest.mark.parametrize("source", ["module", "rendered"])
+def test_omitted_become_does_not_render_comment_only_data(monkeypatch, source):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"inventory_hostname": "localhost"})
+    if source == "module":
+        rt._absorb_facts({"action": "example"}, {"ansible_facts": {"ansible_become": "{# data #}true"}})
+    else:
+        rt.vars["ansible_become"] = rt.template("{{ prefix ~ 'true' }}", {"prefix": "{# data #}"})
+    task = {"become_override": "{{ omit }}", "become_override_on_omit": False}
+    with pytest.raises(TypeError, match="Invalid boolean value"):
+        rt._execution_flag(task, "become_override", rt.ctx(), False)
+
+
+def test_applied_check_mode_resolves_trusted_comment_only_alias(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    rt = Runtime({}, "", {"safe": "{# explanation #}true"})
+    _, flags, _, failure = rt._prepare_include({"apply_flags": {"check_mode": "{{ safe }}"}}, rt.ctx())
+    assert failure is None
+    assert flags == {"check_mode": "true"}
 
 
 @pytest.mark.parametrize("survivor", ["ordinary", {"{{ name }}": "untrusted"}])
@@ -63,6 +129,116 @@ def run(tasks, host_vars=None, handlers=None, gather=False):
 
 def by_name(frames, name):
     return [f for f in frames if f["task"] == name]
+
+
+@pytest.mark.parametrize("controller", [False, True])
+def test_public_loop_frame_omits_cross_item_metadata(controller, monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = controller
+    items = ["first", {datetime.date(2026, 1, 1): "fixture"}]
+    task = _task("loop", "loop", "debug", loop=items, loop_extended=True)
+    loop_item = rt._loop_item(task, items, 0, {}, metadata_flags=(True, True))
+    rt.emit(task, "ok", {"msg": "first"}, item=items[0], is_item=True, loop_item=loop_item)
+
+    frame = json.loads(json.dumps(frames[0]))
+    extended = frame["loop"]["extended"] if controller else frame["result"]["ansible_loop"]
+    assert extended == {"index": 1, "index0": 0, "first": True, "last": False,
+                        "length": 2, "revindex": 2, "revindex0": 1}
+    assert loop_item.extended["nextitem"] is items[1]
+    assert loop_item.extended["allitems"] is items
+
+
+def test_registered_loop_state_encodes_allitems_once(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
+
+    def frames_for(count):
+        frames = []
+        rt = Runtime({}, "", {}, on_result=frames.append)
+        rt._controller_result_transport = True
+        items = [{datetime.date(2026, 1, 1): "fixture", 42: "integer", "42": "text"}, *range(count - 1)]
+        task = _task("loop", "loop", "debug", loop=items, args={"msg": "sample"},
+                     register="saved", loop_extended=True)
+        rt.run_play({"tasks": [task], "gather_facts": False})
+        assert not rt.failed
+        return json.dumps(frames, default=str)
+
+    small = frames_for(64)
+    large = frames_for(128)
+    assert len(large) < 2.4 * len(small)
+    frames = json.loads(large)
+    assert frames[0]["item"] == {"2026-01-01": "fixture", "42 (1)": "integer", "42": "text"}
+    packed = frames[-1]["private_result"]
+    assert packed["loop_allitems_indices"] == list(range(128))
+    assert len(packed["loop_allitems"]["value"]) == 128
+    assert not any("allitems" in entry["ansible_loop"] for entry in packed["value"]["results"])
+    assert not any("allitems" in entry["ansible_loop"] for entry in frames[-1]["result"]["results"])
+    assert packed["loop_allitems"]["mapping_keys"]
+
+
+@pytest.mark.parametrize("status", ["ok", "failed", "skipped"])
+def test_include_loop_callbacks_omit_cross_item_metadata(status):
+    from ansiroll.runtime import _LoopItemResult
+
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    node = {"type": "include", "action": "include_tasks", "loop": ["visible", "neighbor"],
+            "register": "included"}
+    extended = {"index": 1, "allitems": node["loop"], "nextitem": "neighbor"}
+    entry = _LoopItemResult({"ansible_loop": extended}, extended)
+    rt.emit(node, status, entry, item="visible", is_item=True)
+    rt.emit(node, status, {"results": [entry]})
+    assert frames[0]["result"]["ansible_loop"] == {"index": 1}
+    assert frames[1]["result"]["results"][0]["ansible_loop"] == {"index": 1}
+    assert frames[1]["include_register"]["value"]["results"] == [entry]
+    binding = _LoopItemResult({"ansible_loop": extended}, None)
+    rt.emit(node, status, binding, item="visible", is_item=True)
+    assert frames[2]["result"]["ansible_loop"] == extended
+
+
+def test_legacy_loop_projection_writes_label_after_bindings(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.20.0")
+    item = runtime._LoopItem("item", "value", "_ansible_item_label", 0, None)
+    projected = runtime._loop_item_result({"_ansible_item_label": "display-value"}, item)
+    assert projected["_ansible_item_label"] == "display-value"
+
+
+def test_modern_loop_projection_tracks_executor_fields(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
+    it = runtime._LoopItem("attempts", "loop value", "skip_reason", 0, None)
+    mod_result = runtime._ExecutorResult({"attempts": 42, "skip_reason": "module value"})
+    assert runtime._loop_item_result(mod_result, it)["attempts"] == 42
+    assert runtime._loop_item_result(mod_result, it)["skip_reason"] == "module value"
+    mod_result.set_executor_field("attempts", 1)
+    mod_result.set_executor_field("skip_reason", "executor value")
+    assert runtime._loop_item_result(mod_result, it)["attempts"] == 42
+    assert runtime._loop_item_result(mod_result, it)["skip_reason"] == "module value"
+
+    executor_result = runtime._ExecutorResult({})
+    executor_result.set_executor_field("attempts", 1)
+    executor_result.set_executor_field("skip_reason", "executor value")
+    projected = runtime._loop_item_result(executor_result, it)
+    assert projected["attempts"] == "loop value"
+    assert projected["skip_reason"] == 0
+
+
+def test_standalone_item_status_uses_outcome_before_projection(capsys, monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
+    rt = Runtime({}, "", {"inventory_hostname": "h"}, pretty=True)
+    task = _task("loop", "loop", "debug", loop=["sample"], args={"msg": "sample"}, loop_var="changed")
+    rt.run_play({"tasks": [task], "gather_facts": False})
+    assert "ok: [h] => (item=sample)" in capsys.readouterr().out
 
 
 def test_rescued_datetime_keys_preserve_fractional_offsets():
@@ -114,6 +290,58 @@ def test_rescued_dates_and_datetimes_roundtrip_without_fromisoformat(monkeypatch
     restored_keys = runtime._restore_delegated_mapping_keys(packed_keys["value"], packed_keys["mapping_keys"])
     assert list(restored_keys.values()) == ["first", "second", "text"]
     assert runtime._pack_include_value(restored_keys)["mapping_keys"] == packed_keys["mapping_keys"]
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["modern", "legacy"])
+def test_agent_restores_delegated_template_timestamps(legacy):
+    agent = """
+import datetime
+import sys
+from types import SimpleNamespace
+from ansiroll import runtime
+
+if sys.argv[1] == 'legacy':
+    def legacy_strptime(timestamp, format_string):
+        if format_string.endswith('%z') and timestamp[-3] == ':':
+            raise ValueError('Python 3.5 requires a colon-free UTC offset')
+        return datetime.datetime.strptime(timestamp, format_string)
+
+    runtime._dt = SimpleNamespace(datetime=SimpleNamespace(strptime=legacy_strptime),
+                                  timedelta=datetime.timedelta, timezone=datetime.timezone)
+runtime.PLAYS = [{'gather_facts': False, 'tasks': [{
+    'type': 'block',
+    'vars': {'timestamps': '{{ template_run_date.isoformat() ~ "|" ~ template_mtime.isoformat() }}'},
+    'block': [{
+        'type': 'task', 'name': 'Render', 'action': 'ansible.builtin.template',
+        'special': 'template', 'delegate_to': 'localhost',
+        'args': {'src': 'sample.j2', 'dest': 'sample.txt'},
+    }],
+}]}]
+runtime.MODULES = {}
+runtime.ANSIBALLZ_CODE = ''
+runtime._INJECTED_HOST = 'target'
+runtime.agent_main()
+"""
+    run_date = "2025-03-01T08:30:12.345678"
+    mtime = "2025-02-28T10:20:30.654321-03:30"
+    replies = [
+        {"t": "delegate_play_var", "name": "timestamps",
+         "template_vars": {"template_run_date": run_date, "template_mtime": mtime}},
+        {"t": "delegate_result", "result": {"changed": False}},
+    ]
+    encoded = [json.dumps(reply).encode() for reply in replies]
+    result = subprocess.run([sys.executable, "-c", agent, "legacy" if legacy else "modern"],
+                            input=b"".join(len(reply).to_bytes(4, "big") + reply for reply in encoded),
+                            capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr.decode()
+    frames = {}
+    stream = io.BytesIO(result.stdout)
+    while header := stream.read(4):
+        frame = json.loads(stream.read(int.from_bytes(header, "big")))
+        frames[frame["t"]] = frame
+    assert frames["done"]["failed"] is False, frames["result"]
+    assert "timestamps" in frames["delegate"]["lazy_template_vars"]
+    assert frames["delegate_play_var_result"]["fallback"]["value"] == run_date + "|" + mtime
 
 
 def test_lookup_followed_by_another_template_segment_renders_as_text():
@@ -4756,6 +4984,65 @@ def test_explicit_until_retries_module_skip_and_sees_result_defaults(monkeypatch
     assert result["attempts"] == 1
 
 
+@pytest.mark.parametrize(("version", "skips"), [("2.10.17", False), ("2.20.11", True), ("2.21.1", True)])
+def test_unarchive_creates_action_skip_retry_behavior(tmp_path, monkeypatch, version, skips):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    sentinel = tmp_path / "sentinel"
+    sentinel.touch()
+    rt = Runtime({}, "", {})
+    task = _task("unpack", "Extract", None, action="ansible.builtin.unarchive", register="unpacked",
+                 args={"src": "missing.zip", "dest": str(tmp_path), "creates": str(sentinel)},
+                 until=["unpacked.dest is defined"], retries=1, delay=0)
+
+    result = rt._exec_with_retries(task, {})
+
+    assert result["skipped"] is True
+    assert result.get("failed", False) is not skips
+    assert result.get("attempts") == (None if skips else 1)
+    assert "_ansiroll_action_skipped" not in result
+
+
+def test_unarchive_rejects_legacy_async_check_mode_before_creates(tmp_path):
+    sentinel = tmp_path / "sentinel"
+    sentinel.touch()
+    rt = Runtime({}, "", {}, check_mode=True)
+    task = _task("unpack", "Extract", None, action="ansible.builtin.unarchive",
+                 args={"src": "missing.zip", "dest": str(tmp_path), "creates": str(sentinel)},
+                 async_val=30, poll=0, async_options={"version": (2, 10, 17)})
+
+    result = rt._exec_with_retries(task, {})
+
+    assert result["failed"] is True
+    assert result["msg"] == "check mode and async cannot be used on same task."
+
+
+def test_unarchive_creates_reports_privileged_worker_error(tmp_path, monkeypatch):
+    rt = Runtime({}, "", {})
+    events = []
+
+    def start_worker(become):
+        assert become
+        raise RuntimeError("sudo authentication failed")
+
+    def stderr(become):
+        assert become
+        events.append("stderr")
+        return "worker startup diagnostics"
+
+    monkeypatch.setattr(rt, "_needs_become", lambda become: become)
+    monkeypatch.setattr(rt, "_get_worker", start_worker)
+    monkeypatch.setattr(rt, "_worker_stderr", stderr)
+    monkeypatch.setattr(rt, "_close_workers", lambda: events.append("close"))
+    task = _task("unpack", "Extract", None, action="ansible.builtin.unarchive",
+                 args={"src": "source.zip", "dest": str(tmp_path), "creates": str(tmp_path / "sentinel")})
+
+    result = rt._exec_with_retries(task, {}, become=True)
+
+    assert result["failed"] is True
+    assert "sudo authentication failed: worker startup diagnostics" in result["msg"]
+    assert events == ["stderr", "close"]
+
+
 def test_async_acknowledgment_loss_stops_retries(monkeypatch):
     rt = Runtime({"test": {"module_fqn": "test"}}, "", {})
     calls = []
@@ -4938,6 +5225,252 @@ def test_lazy_mapping_iteration_resolves_only_consumed_entries(method, first, fu
     assert calls == ["alpha", "beta"]
 
 
+@pytest.mark.parametrize("with_keys", [False, True])
+def test_mapping_entry_reads_observe_cached_values(monkeypatch, with_keys):
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"sample": "fixture"}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=with_keys)
+    entries[0]
+    observed = []
+    monkeypatch.setattr(runtime.templater, "_observe_untrusted", lambda value: observed.append(value) or value)
+
+    entries[0]
+    assert "fixture" in observed
+    entries.append(("other", "literal") if with_keys else "literal")
+    observed.clear()
+    entries[0]
+    assert "fixture" in observed
+
+
+def test_mapping_entry_iterator_follows_mutations_after_first_read():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=True)
+    iterator = iter(entries)
+    assert next(iterator) == ("first", 1)
+
+    entries.pop()
+    entries.append(("third", 3))
+
+    assert list(iterator) == [("third", 3)]
+
+
+def test_reverse_mapping_entry_iterator_stops_after_shrink():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2, "third": 3}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=False)
+    iterator = reversed(entries)
+    assert next(iterator) == 3
+    del entries[1:]
+    assert list(iterator) == []
+
+
+def test_plugin_arguments_reuse_normalized_lazy_mapping_entries():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    lazy = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    entries = _LazyTplDict({"member": lazy}, runtime, {}).items()
+    converted = {}
+    first = _custom_plugin_arg(entries, converted)
+    assert type(first[0][1]) is dict
+    assert _custom_plugin_arg(entries, converted) is first
+
+
+def test_plugin_argument_does_not_replace_a_nested_lazy_entry_view():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _restore_plugin_result
+
+    runtime = Runtime({}, "", {})
+    entries = _LazyTplDict({"sample": "fixture"}, runtime, {}).items()
+    nested = [entries]
+    converted = {}
+    builtin = _custom_plugin_arg(nested, converted)
+    assert type(builtin[0]) is list
+    assert nested[0] is entries
+    assert _restore_plugin_result(builtin, converted, {})[0] is entries
+
+
+@pytest.mark.parametrize("method", ["pop", "popitem", "setdefault"])
+def test_play_mapping_mutations_keep_written_text_literal(method):
+    from ansiroll.runtime import _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"value": "{{ 17 }}"}, runtime, {})
+    assert mapping.setdefault("value") == 17
+    literal = "{{ 42 }}"
+    mapping.update(value=literal)
+    result = getattr(mapping, method)(*(() if method == "popitem" else ("value",)))
+    assert result == (("value", literal) if method == "popitem" else literal)
+
+
+def test_plugin_cache_keeps_a_builtin_list_when_it_receives_a_view():
+    import pickle
+
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    caller = []
+    cached = []
+
+    def append(target, member):
+        target.append(member)
+        cached.append(target)
+
+    _wrap_custom_plugin(append, runtime.templater)(caller, view)
+    assert caller[0] is view
+    assert pickle.loads(pickle.dumps(cached[0])) == [{"ready": "fixture"}]
+
+
+def test_plugin_normalizes_a_cyclic_mapping_entry_view_once():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    member = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    entries = _LazyTplDict({"value": member}, runtime, {}).values()
+    entries.append(entries)
+    normalized = _custom_plugin_arg(entries, {})
+    assert type(normalized[0]) is dict
+    assert normalized[1] is normalized
+
+
+def test_generator_refreshes_caller_changes_before_resuming():
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+
+    def rows(member):
+        row = [member]
+        yield row
+        assert row[1:] == ["caller"]
+        row.append("plugin")
+        yield row
+
+    generator = _wrap_custom_plugin(rows, runtime.templater)(view)
+    result = next(generator)
+    result.append("caller")
+    assert next(generator) is result
+    assert result == [view, "caller", "plugin"]
+    generator.close()
+
+
+@pytest.mark.parametrize("method", ["pop", "popitem"])
+def test_mapping_resolves_an_inherited_member_before_removing_it(method):
+    from ansiroll.runtime import _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    scope = {}
+    mapping = _LazyTplDict({"other": "fixture", "size": "{{ settings | length }}"}, runtime, scope)
+    scope["settings"] = mapping
+    result = getattr(mapping, method)(*(() if method == "popitem" else ("size",)))
+    assert result == (("size", 2) if method == "popitem" else 2)
+    assert len(mapping) == 1
+
+
+def test_plugin_mapping_entries_can_sort_with_a_jinja_callback():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    first = _mark_lookup_member({"rank": 2}, runtime, {}, {})
+    second = _mark_lookup_member({"rank": 1}, runtime, {}, {})
+    entries = _LazyTplDict({"first": first, "second": second}, runtime, {}).values()
+
+    @runtime.templater._wrap_jinja_callback
+    def rank(value):
+        return value["rank"]
+
+    converted = {}
+    with runtime.templater._plugin_arg_scope(converted):
+        normalized = _custom_plugin_arg(entries, converted)
+        normalized.sort(key=rank)
+        assert normalized == [{"rank": 1}, {"rank": 2}]
+    assert entries[0] is second and entries[1] is first
+
+
+@pytest.mark.skipif(sys.implementation.name != "cpython" or not getattr(sys, "_is_gil_enabled", lambda: True)(),
+                    reason="reference accounting requires conventional CPython")
+@pytest.mark.parametrize("cyclic", [False, True])
+def test_streamed_plugin_rows_release_discarded_pairs(cyclic):
+    import gc
+    import weakref
+
+    from ansiroll.runtime import _mark_lookup_member, _wrap_custom_plugin
+
+    class Token:
+        pass
+
+    runtime = Runtime({}, "", {})
+    view = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    observed = []
+
+    def rows(member):
+        for _ in range(20):
+            marker = Token()
+            observed.append(weakref.ref(marker))
+            row = [member, marker]
+            if cyclic:
+                row.append(row)
+            yield row
+
+    generator = _wrap_custom_plugin(rows, runtime.templater)(view)
+    first = next(generator)
+    for _ in range(19):
+        next(generator)
+        gc.collect()
+        assert sum(ref() is not None for ref in observed) <= 2
+    assert first[0] is view
+    if cyclic:
+        assert first[2] is first
+    generator.close()
+
+
+def test_lookup_member_keeps_original_mapping_and_list_bindings():
+    from ansiroll.runtime import _LazyTplDict, _LazyTplList, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": "alpha", "second": "beta"}, runtime, {})
+    sequence = _LazyTplList(["alpha", "beta"], runtime, {})
+    saved_mapping = _mark_lookup_member(mapping, runtime, {}, {})
+    saved_sequence = _mark_lookup_member(sequence, runtime, {}, {})
+    mapping["first"] = "new"
+    del mapping["second"]
+    sequence.reverse()
+    assert list(saved_mapping.values()) == ["alpha", "beta"]
+    assert list(saved_sequence) == ["alpha", "beta"]
+
+
+def test_nested_lookup_member_keeps_its_lazy_resolver():
+    from ansiroll.runtime import _LazyTplDict, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    calls = []
+    runtime.templater.env.globals["lookup"] = lambda name: calls.append(name) or name
+    source = _LazyTplDict({"used": "fixture", "unused": "{{ lookup('unused') }}"}, runtime, {})
+    saved = _mark_lookup_member(source, runtime, {}, {})
+    outer = _LazyTplDict({"nested": saved}, runtime, {})
+    assert outer["nested"] is saved
+    assert outer["nested"]["used"] == "fixture"
+    assert calls == []
+
+
+def test_reverse_mapping_entry_iterator_keeps_its_starting_index():
+    from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": 1, "second": 2}, runtime, {})
+    entries = _LazyMappingEntries(mapping, include_keys=False)
+    iterator = reversed(entries)
+    entries.append(3)
+    assert list(iterator) == [2, 1]
+
+
 @pytest.mark.parametrize("arguments, expected, seen", [
     ("'a', 0, 1", 0, ["a"]),
     ("'b', -2, -1", 1, ["b"]),
@@ -4959,6 +5492,34 @@ def test_lazy_list_index_resolves_only_the_window(arguments, expected, seen):
     else:
         assert runtime.template(expression, ctx) == expected
     assert calls == seen
+
+
+def test_lazy_snapshot_sort_reads_members_before_sorting(monkeypatch):
+    from ansiroll.runtime import _LazyListSnapshot, _LazyTplList
+
+    source = _LazyTplList(["length", 1], Runtime({}, "", {}), {})
+    rows = _LazyListSnapshot(source, list.copy(source))
+    monkeypatch.setattr(rows, "_read_member", lambda value: len(rows) if value == "length" else value)
+
+    rows.sort()
+
+    assert list.copy(rows) == [1, "length"]
+    assert list(rows) == [1, 2]
+
+
+def test_lazy_snapshot_index_sees_members_appended_during_search(monkeypatch):
+    from ansiroll.runtime import _LazyListSnapshot, _LazyTplList
+
+    source = _LazyTplList([1, 2], Runtime({}, "", {}), {})
+    rows = _LazyListSnapshot(source, list.copy(source))
+
+    def read(value):
+        if value == 1:
+            rows.append(3)
+        return value
+
+    monkeypatch.setattr(rows, "_read_member", read)
+    assert rows.index(3) == 2
 
 
 @pytest.mark.parametrize("settings, member, whole", [

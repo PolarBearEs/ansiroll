@@ -960,6 +960,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     config_names = _controller_config_names(lookup_sources)
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
+    if core_version < (2, 19):
+        config_names.add("STRING_TYPE_FILTERS")
     if setup_defaults or gather_defaults:
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
@@ -1605,7 +1607,7 @@ def _template_vars_file_name(play, filename, play_vars, all_vars, magic_vars):
     return rendered
 
 
-def _tag_untrusted(value, template_syntax_only=False):
+def _tag_untrusted(value, template_syntax_only=False, *, tag_values=True, native_text_type=None):
     """Mark strings that are explicitly not trusted (for example `!unsafe`)."""
     from .runtime import _FactKeyTemplate
 
@@ -1619,11 +1621,14 @@ def _tag_untrusted(value, template_syntax_only=False):
             return not TrustedAsTemplate.is_tagged_on(v)
 
     def walk(v):
-        if isinstance(v, str) and untrusted(v):
-            if not template_syntax_only or "{{" in v or "{%" in v:
+        if native_text_type is not None and isinstance(v, native_text_type):
+            return v
+        if tag_values and isinstance(v, str) and untrusted(v):
+            if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
         if isinstance(v, dict):
             return {_FactKeyTemplate(k) if isinstance(k, str) and ("{{" in k or "{%" in k)
+                    and (native_text_type is None or not isinstance(k, native_text_type))
                     and not untrusted(k) else k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
@@ -1838,6 +1843,8 @@ def _is_templated(value):
 
 def _loop_binding_names(loop_var, index_var, extended):
     names = {loop_var or "item", "ansible_loop_var"}
+    if isinstance(index_var, dict):
+        index_var = index_var.get("__ansiroll_unsafe__")
     if index_var:
         names.update((index_var, "ansible_index_var"))
     if extended:
@@ -1892,7 +1899,7 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches, *, callable_globals=()):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True):
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
@@ -1918,6 +1925,8 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=()):
             parsed = env.parse(value)
         except TemplateSyntaxError:
             return False
+        if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:
+            return True
         # Jinja uses its compiler to discover external names. Let it analyze
         # custom filters and tests without running any template code.
         for node in parsed.find_all(nodes.Filter):
@@ -2015,6 +2024,10 @@ class _AppliedExecutionFlag(str):
     """An inherited flag whose value is resolved by the include invocation."""
 
 
+def _is_execution_flag_template(value, keyword):
+    return _is_templated(value) or (keyword == "check_mode" and isinstance(value, str) and "{#" in value)
+
+
 def _include_apply_flags(task, keywords, *, role=False):
     # Looped include_tasks keeps the original apply mapping; include_role
     # finalizes it separately for each item before expanding the role.
@@ -2023,14 +2036,16 @@ def _include_apply_flags(task, keywords, *, role=False):
     applied = (task.args or {}).get("apply")
     if not isinstance(applied, dict):
         return {}
-    flags = {key: _tag_untrusted(applied[key]) for key in keywords if _is_templated(applied.get(key))}
+    flags = {key: _tag_untrusted(applied[key]) for key in keywords
+             if _is_execution_flag_template(applied.get(key), key)}
     if not flags:
         return {}
     fallbacks = {}
     for key in flags:
         inherited = task._get_parent_attribute(key, omit=True)
         fallback = _execution_omit_fallback(inherited, keyword=key)
-        if key == "check_mode" and _is_templated(inherited) and not isinstance(inherited, _AppliedExecutionFlag):
+        if (key == "check_mode" and _is_execution_flag_template(inherited, key)
+                and not isinstance(inherited, _AppliedExecutionFlag)):
             fallback = {"__ansiroll_raw_apply_check_mode__": fallback}
         fallbacks[key] = fallback
     return {"apply_flags": flags, "apply_omit_fallback": fallbacks}
@@ -3285,9 +3300,9 @@ def _convert_task(task, actions, basedir, *, controller_execution=False):
         "when": _conditions(task.when),
         "loop": _loop_of(task, basedir),
         "loop_var": _loop_var(task),
-        "index_var": _index_var(task),
+        "index_var": _tag_untrusted(_index_var(task, preserve_empty=True)),
         **_loop_control(task),
-        "loop_label": _loop_label(task),
+        "loop_label": _tag_untrusted(_loop_label(task)),
         "register": _register_of(task),
         "changed_when": _conditions(task.changed_when) or None,
         "failed_when": _conditions(task.failed_when) or None,
@@ -3665,7 +3680,7 @@ def _apply_file_source_defaults(task, action, node):
             entries.append(defaults[resolved])
     source_keys = {"decrypt", "remote_src", "src"}
     if action == "unarchive":
-        source_keys.add("copy")
+        source_keys.update(("copy", "creates"))
     else:
         source_keys.update(("content", "mode"))
     missing = source_keys - args.keys()
@@ -3758,6 +3773,9 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 continue  # may be a target path if remote_src renders true
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
+            if controller_execution and name == "unarchive" and not _is_templated(src):
+                # Core checks the target's creates guard before finding the archive.
+                node["_missing_literal_unarchive_source"] = True
             return
         source_is_plaintext = True
         with open(path, "rb") as fh:
@@ -4926,11 +4944,10 @@ def _loop_control(task):
     return out
 
 
-def _index_var(task):
+def _index_var(task, *, preserve_empty=False):
     lc = getattr(task, "loop_control", None)
-    if lc is not None and getattr(lc, "index_var", None):
-        return lc.index_var
-    return None
+    name = getattr(lc, "index_var", None)
+    return name if preserve_empty else name or None
 
 
 def _loop_var(task):
@@ -4978,6 +4995,11 @@ def _execution_keyword(task, keyword, *, node_key=None):
     value = getattr(task, keyword, None)
     if isinstance(value, _AppliedExecutionFlag):
         return {key: {"__ansiroll_apply_flag__": value.keyword}}
+    if keyword == "check_mode" and value is None and _core_version() >= (2, 14):
+        # The public value is None for both an unset keyword and an explicit
+        # null. Core 2.14+ dispatches modules using the task's flag directly.
+        if task._get_parent_attribute(keyword) is None:
+            return {key: None, "check_mode_null": True}
     value = _tag_untrusted(value)
     result = {key: value}
     if keyword == "check_mode" and isinstance(value, str):
@@ -5001,8 +5023,8 @@ def _execution_keyword(task, keyword, *, node_key=None):
                 result[key + "_on_omit"] = "invalid"
     elif _is_templated(value) and _core_version() >= (2, 19):
         inherited = task._get_parent_attribute(keyword, omit=True)
-        if inherited is not Sentinel:
-            result[key + "_on_omit"] = _execution_omit_fallback(inherited)
+        if inherited is not Sentinel or keyword == "become":
+            result[key + "_on_omit"] = _execution_omit_fallback(inherited, keyword=keyword)
     return result
 
 
@@ -5013,8 +5035,14 @@ def _execution_omit_fallback(value, *, keyword=None):
     if isinstance(value, _AppliedExecutionFlag):
         return {"__ansiroll_apply_flag__": value.keyword}
     if value is Sentinel:
-        return {"__ansiroll_invocation_check_mode__": True} if keyword == "check_mode" else None
-    if _is_templated(value):
+        if keyword == "check_mode":
+            return {"__ansiroll_invocation_check_mode__": True}
+        if keyword == "become":
+            from ansible import constants as C, context
+
+            return bool(context.CLIARGS.get("become", C.DEFAULT_BECOME))
+        return None
+    if _is_execution_flag_template(value, keyword):
         return _tag_untrusted(value)
     try:
         return boolean(value) if value is not None else False
