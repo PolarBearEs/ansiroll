@@ -7631,7 +7631,7 @@ class Runtime:
     def _baked_role_path(parts, directories, aliases):
         prefix = []
         omitted_depth = None
-        for part in parts[:-1]:
+        for index, part in enumerate(parts[:-1]):
             if part in ("", "."):
                 continue
             if part == "..":
@@ -7645,7 +7645,8 @@ class Runtime:
                     if omitted_depth is not None:
                         marker = Runtime._omitted_role_directory("/".join(prefix))
                         if marker + ":parent" in directories:
-                            return "\0live"
+                            return Runtime._baked_role_physical_path(
+                                parts[index + 1:], aliases.get(marker + ":parent"), directories, aliases)
                     prefix.pop()
                     if omitted_depth is not None and len(prefix) < omitted_depth:
                         omitted_depth = None
@@ -7672,6 +7673,26 @@ class Runtime:
                 return "\0live"
             return None
         return path
+
+    @staticmethod
+    def _baked_role_physical_path(parts, current, directories, aliases):
+        """Walk inspected parent routes without needing their original names."""
+        for part in parts[:-1]:
+            if current not in directories:
+                return "\0live"
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = aliases.get(current + ":parent")
+            else:
+                entry = Runtime._omitted_role_directory(current + "/" + part)
+                if entry not in aliases:
+                    return None
+                current = aliases[entry]
+        if current not in directories:
+            return "\0live"
+        entry = Runtime._omitted_role_directory(current + "/" + parts[-1])
+        return "\0live" if entry + ":entry" in directories else None
 
     @staticmethod
     def _baked_role_traversal(task, src):
