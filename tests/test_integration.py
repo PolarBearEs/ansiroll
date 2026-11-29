@@ -11930,7 +11930,7 @@ def test_vars_file_variant_writes_invalidate_an_earlier_include_path(tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "included-body", "later-task", "role-bridge", "omitted-binding", "own-register", "skipped-include",
+    "included-body", "later-task", "list-bridge", "role-bridge", "omitted-binding", "own-register", "skipped-include",
     "preceding-include", "loop-body", "recursive-body", "lookup", "public-role", "gathered-fact",
     "skipped-public-role", "public-role-default", "vars-member", "vars-attribute", "private-role-string",
     "public-role-child", "preceding-vars-member",
@@ -11965,6 +11965,15 @@ def test_nested_apply_filename_uses_values_at_outer_include(tmp_path, monkeypatc
     apply:
       vars:
         child_file: '{{ source_file }}'
+"""
+    elif case == "list-bridge":
+        invocation += write
+        (tmp_path / "bridge.yml").write_text(outer.replace("source_file", "paths[0]"))
+        outer = """- include_tasks:
+    file: bridge.yml
+    apply:
+      vars:
+        paths: ['{{ source_file }}']
 """
     elif case == "role-bridge":
         invocation += write
@@ -12064,7 +12073,8 @@ def test_nested_apply_filename_uses_values_at_outer_include(tmp_path, monkeypatc
         assert '"mode": "linear-fallback"' in result.stdout
     assert result.returncode == 0, result.stdout + result.stderr
     assert re.findall(r"selected-(initial|updated)", result.stdout) == expected
-    if case in ("included-body", "later-task", "role-bridge", "omitted-binding", "vars-member", "vars-attribute"):
+    if case in ("included-body", "later-task", "list-bridge", "role-bridge", "omitted-binding",
+                "vars-member", "vars-attribute"):
         env = {**os.environ, "ANSIROLL_EXTRA_VARS": json.dumps({"basename": "updated"})}
         override = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
                                   capture_output=True, text=True, timeout=30)
@@ -12103,6 +12113,47 @@ def test_strategy_defers_omitted_apply_binding_to_inventory(tmp_path, fallback):
         assert "selected-inventory" in result.stdout
         if strategy != "linear":
             assert '"mode": "linear-fallback"' in result.stdout
+
+
+@pytest.mark.parametrize("child", ["leaf", "relative", "absolute"])
+def test_templated_apply_include_requires_portability_only_for_ordered_descendants(tmp_path, monkeypatch, child):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    monkeypatch.setenv("ANSIROLL_TEST_APPLY_TASK_FILE", "outer.yml")
+    if child == "leaf":
+        (tmp_path / "outer.yml").write_text("- debug: {msg: '{{ label }}'}\n")
+        applied = {"label": "fixture body"}
+    else:
+        (tmp_path / "outer.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+        (tmp_path / "initial.yml").write_text("- debug: {msg: fixture body}\n")
+        directory = "{{ playbook_dir }}/" if child == "absolute" else ""
+        applied = {"source_file": directory + "{{ basename }}.yml"}
+    node = {
+        "file": "{{ lookup('env', 'ANSIROLL_TEST_APPLY_TASK_FILE') }}",
+        "apply": {"vars": applied},
+    }
+    play = json.dumps([{
+        "hosts": "localhost", "connection": "local", "gather_facts": False, "vars": {"basename": "initial"},
+        "tasks": [{"include_tasks": node}, {"set_fact": {"basename": "later"}}],
+    }])
+    path = tmp_path / "play.yml"
+    path.write_text(play)
+    source, manifest = compile_playbook(str(path))
+    assert bool(manifest["fallback_tasks"]) == (child == "relative")
+    if child == "relative":
+        assert "runtime apply variables" in manifest["fallback_tasks"][0]["reason"]
+        result = _run_strategy_play(tmp_path, play, environment={"ANSIROLL_PROVENANCE": "1"}, timeout=30)
+        assert '"mode": "linear-fallback"' in result.stdout
+    else:
+        script = tmp_path / "compiled.py"
+        script.write_text(source)
+        result = subprocess.run(
+            [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fixture body" in result.stdout
 
 
 @pytest.mark.parametrize("case", ["ancestor-directory", "nested-omit", "nested-vars"])
@@ -12175,7 +12226,7 @@ def test_nested_apply_selector_replays_native_child_scope(tmp_path, case):
         assert "target-initial" not in changed.stdout
 
 
-@pytest.mark.parametrize("case", ["nested-omit", "missing-suffix"])
+@pytest.mark.parametrize("case", ["nested-omit", "missing-suffix", "applied-suffix"])
 def test_strategy_defers_unfilled_ordered_include_inputs_to_inventory(tmp_path, monkeypatch, case):
     from ansiroll.loader import _core_version
 
@@ -12184,7 +12235,10 @@ def test_strategy_defers_unfilled_ordered_include_inputs_to_inventory(tmp_path, 
     inventory_vars = {"suffix": "-inventory"}
     applied = {"source_file": "{{ basename }}"}
     selector = "{{ source_file ~ (suffix | default('')) ~ '.yml' }}"
-    if case == "nested-omit":
+    if case == "applied-suffix":
+        applied = {"source_file": "{{ basename ~ (suffix | default('')) }}.yml"}
+        selector = "{{ source_file }}"
+    elif case == "nested-omit":
         monkeypatch.setenv("ANSIBLE_HASH_BEHAVIOUR", "merge")
         inventory_vars = {"route": {"source_file": "initial-inventory.yml"}}
         applied = {"route": {"source_file": "{{ omit if basename == 'initial' else basename ~ '.yml' }}"}}

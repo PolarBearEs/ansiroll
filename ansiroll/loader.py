@@ -2418,18 +2418,15 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
         role_defaults, role_vars = _role_vars(task)
         return _include_node(task, "include_tasks", raw_fname, basedir,
                              role_defaults, role_vars, [], None, None)
-    # A child uses the directory selected at its enclosing invocation.
-    # Check it before entering a body that can use ordered apply bindings.
-    checked_parent = includes.ordered_apply and task.loop is None and bool((args.get("apply") or {}).get("vars"))
-    checked_selector = _is_templated(raw_fname) and (
-        checked_parent or _uses_ordered_apply(task, raw_fname, includes))
+    templated = _is_templated(raw_fname)
+    checked_selector = templated and _uses_ordered_apply(task, raw_fname, includes)
     if (checked_selector and includes.controller_execution
-            and _include_selector_reads_inventory(task, raw_fname, includes)):
+            and _include_selector_reads_inventory(raw_fname, includes, _include_template_variables(task, includes))):
         return _deferred_apply_include_task(task, actions, basedir, includes)
     selector_reads = set() if checked_selector else None
     fname = (_template_include_filename(task, raw_fname, includes, runtime_portable=checked_selector,
                                         scope_reads=selector_reads)
-             if _is_templated(raw_fname) else raw_fname)
+             if templated else raw_fname)
     if fname is not None and (not isinstance(fname, str) or _is_templated(fname)):
         return _deferred_apply_include_task(task, actions, basedir, includes) if checked_selector else None
     if includes.build_only_selector_names and _is_templated(raw_fname):
@@ -2452,8 +2449,23 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
         if variants or fname is None:
             return _expand_include_variants(
                 task, sources, variants, inputs, actions, basedir, only_tags, skip_tags, includes)
+    # Save portability in the enclosing invocation scope, before expanding
+    # the body records its writes. Only a relative checked descendant needs it.
+    ancestor_reads = None
+    portable_filename = None
+    if templated and includes.ordered_apply and task.loop is None and not checked_selector:
+        ancestor_reads = set()
+        if not includes.controller_execution or not _include_selector_reads_inventory(
+                raw_fname, includes, _include_template_variables(task, includes)):
+            portable_filename = _template_include_filename(
+                task, raw_fname, includes, runtime_portable=True, scope_reads=ancestor_reads)
     path = _include_tasks_path(task, fname, includes)
     node = _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_tags, skip_tags, includes)
+    if ancestor_reads is not None and node is not None and _has_relative_checked_include(node.get("tasks", ())):
+        if portable_filename != fname:
+            return _deferred_apply_include_task(task, actions, basedir, includes)
+        selector_reads = ancestor_reads
+        checked_selector = True
     if checked_selector:
         if node is None:
             return _deferred_apply_include_task(task, actions, basedir, includes)
@@ -2463,6 +2475,17 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
     if node is None and includes.controller_execution and _has_templated_vars_files(_play_of(task)):
         return _expand_include_variants(task, (raw_fname,), {}, None, actions, basedir, only_tags, skip_tags, includes)
     return node
+
+
+def _has_relative_checked_include(nodes):
+    pending = list(nodes)
+    while pending:
+        node = pending.pop()
+        if "include_checked_selector" in node and not os.path.isabs(node["file"]):
+            return True
+        for key in ("block", "rescue", "always", "tasks", "handlers"):
+            pending.extend(node.get(key, ()))
+    return False
 
 
 def _deferred_apply_include_task(task, actions, basedir, includes):
@@ -3020,15 +3043,16 @@ def _uses_ordered_apply(task, selector, includes):
         selector, variables, lambda name: name == "vars" or name in ordered_vars, vars_members=True)
 
 
-def _include_selector_reads_inventory(task, selector, includes):
+def _include_selector_reads_inventory(value, includes, scope):
     from ansible.constants import DEFAULT_HASH_BEHAVIOUR
-    from .runtime import _clear_vars_file_blocks, _vars_file_reads_blocked
+    from .runtime import _clear_vars_file_blocks, _selector_template_sources, _vars_file_reads_blocked
 
-    variables, higher_layers = _include_template_variables(task, includes)
+    variables, higher_layers = scope
     paths, unknown_lookup = set(), set()
-    if (_gather_timeout_dependencies(selector, variables, selector=True, allow_controller=True,
-                                     paths=paths, unknown_lookup=unknown_lookup) is None or unknown_lookup):
-        return True
+    for source, _, _ in _selector_template_sources(_tag_untrusted(value)):
+        if (_gather_timeout_dependencies(source, variables, selector=True, allow_controller=True,
+                                         paths=paths, unknown_lookup=unknown_lookup) is None or unknown_lookup):
+            return True
     # These layers override live inventory. Under hash merge they can
     # replace just the particular members read by a child selector.
     reads = [(name, path[:path.index(None)] if None in path else path)
@@ -3132,11 +3156,13 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False, o
             continue
         if portable and isinstance(value, list):
             prefix = []
+            ordered_reads = set() if ordered_vars is not None else None
             for index, item in enumerate(value):
                 if not _contains_dynamic_value(item):
                     prefix.append(item)
                     continue
-                rendered = _template_include_value(task, {name: [item]}, includes, portable=True)
+                rendered = _template_include_value(task, {name: [item]}, includes, portable=True,
+                                                   ordered_reads=ordered_reads, scope_reads=scope_reads)
                 if rendered is _UNRESOLVED_INCLUDE_VALUE:
                     # An unresolved slot might become omit. Nothing to its
                     # right has a guaranteed index.
@@ -3144,6 +3170,8 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False, o
                     break
                 prefix.extend(rendered.get(name, ()))
             compiled[name] = prefix
+            if ordered_reads:
+                ordered_vars.add(name)
             continue
         # Templating a mapping lets Core drop an omitted value just as it does
         # when finalizing the original apply arguments.
@@ -3395,6 +3423,9 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
                         defer_unknown_lookups=controller_vars_files,
                         vars_members=includes.ordered_apply):
+        return _UNRESOLVED_INCLUDE_VALUE
+    if (ordered_reads is not None and includes.ordered_apply and includes.controller_execution
+            and _include_selector_reads_inventory(value, includes, (variables, higher_layers))):
         return _UNRESOLVED_INCLUDE_VALUE
     deferred_apply = _has_deferred_apply_values(higher_layers[1])
     if runtime_portable or includes.compile_selected_vars is None or portable or deferred_apply:
