@@ -400,11 +400,13 @@ class FilterModule:
 
 
 @pytest.mark.parametrize("method", ["extend", "__iadd__"])
-def test_datetime_filter_list_can_extend_itself(monkeypatch, method):
+@pytest.mark.parametrize("location", ["template", "filter"])
+def test_datetime_filter_list_can_extend_itself(monkeypatch, method, location):
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
     rt = runtime.Runtime({}, "", {})
     rt.templater._datetime_filter_lists = {}
-    dates = runtime._LazyTplList(["present", "{{ undefined }}"], rt, {})
+    source = runtime._LazyTplList(["present", "{{ undefined }}"], rt, {})
+    dates = source if location == "template" else source._datetime_view()
     assert dates[0] == "present"
     original_iter = runtime._LazyTplList.__iter__
 
@@ -415,8 +417,14 @@ def test_datetime_filter_list_can_extend_itself(monkeypatch, method):
     monkeypatch.setattr(runtime._LazyTplList, "__iter__", bounded_iter)
     result = getattr(dates, method)(dates)
     assert result is (dates if method == "__iadd__" else None)
-    assert list.copy(dates) == ["present", "{{ undefined }}"] * 2
-    assert dates._datetime_view().count("present") == 2
+    assert len(dates) == 4
+    if location == "template":
+        assert list.copy(dates) == ["present", "{{ undefined }}"] * 2
+        view = dates._datetime_view()
+    else:
+        view = dates
+    assert list.__getitem__(view, 1) is list.__getitem__(view, 3)
+    assert view.count("present") == 2
 
 
 @pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])

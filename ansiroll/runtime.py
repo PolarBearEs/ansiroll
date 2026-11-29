@@ -3378,12 +3378,12 @@ class _LazyTplList(list):
 
     def _mutate_datetime_list(self, method, *args, **kwargs):
         view = self._datetime_view()
+        if method in (list.extend, list.__iadd__) and len(args) == 1 and args[0] is self:
+            # Copy raw slots since older Python versions can iterate a list subclass here.
+            args = (list.copy(self if view is None else view),)
         if view is None:
             return method(self, *args, **kwargs)
         lists = self._rt.templater._datetime_filter_lists
-        if method in (list.extend, list.__iadd__) and len(args) == 1 and args[0] is self:
-            # Copy raw slots since older Python versions can iterate a list subclass here.
-            args = (list.copy(view),)
         try:
             result = method(view, *args, **kwargs)
         finally:
