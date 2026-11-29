@@ -75,6 +75,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 _LEGACY_SETUP_TEMPLATE = "__ansiroll_legacy_setup_template"
 
@@ -118,7 +119,7 @@ def _vars_snapshot(ctx):
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LEGACY_SETUP_TEMPLATE}
+                _LEGACY_SETUP_TEMPLATE, _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -1283,12 +1284,13 @@ class _LoopItemResult(dict):
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
+    executor_fields = getattr(result, "executor_fields", ())
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
+        projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        executor_fields = getattr(result, "executor_fields", ())
         projected = {**result, **{key: value for key, value in bindings.items()
                                  if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
         projected.update(getattr(result, "module_fields", {}))
@@ -2117,7 +2119,7 @@ def _setup_builtin_lookup(name):
     return None
 
 
-class _UncapturedSetupLookup(ValueError):
+class _SetupLookupError(ValueError):
     pass
 
 
@@ -2137,15 +2139,18 @@ def _warn_setup_template(ctx, message, *, key=None):
     sys.stderr.write("[WARNING]: %s\n" % message)
 
 
-def _ignore_legacy_lookup_error(ctx, name, kwargs, error):
+def _recover_legacy_lookup_error(ctx, name, kwargs, error):
     if _LEGACY_SETUP_TEMPLATE not in ctx:
         return False
-    if isinstance(error, (jinja2.UndefinedError, _UncapturedSetupLookup)):
+    if isinstance(error, (jinja2.UndefinedError, _SetupLookupError)):
         return False
     mode = kwargs.get("errors")
+    message = "lookup plugin %r failed: %s" % (name, error)
     if mode == "warn":
-        _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
-    return mode in ("warn", "ignore")
+        _warn_setup_template(ctx, message)
+    elif mode != "ignore":
+        raise _SetupLookupError(message) from error
+    return True
 
 
 def _lookup_values(name, args, kwargs, ctx=None):
@@ -2157,7 +2162,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
     setup_lookups = ctx.get("__ansiroll_setup_controller_lookups")
     if _LEGACY_SETUP_TEMPLATE in ctx:
         if not _legacy_setup_supports_lookup(qualified_name):
-            raise _UncapturedSetupLookup("setup requires an uncaptured controller lookup %r" % qualified_name)
+            raise _SetupLookupError("setup requires an uncaptured controller lookup %r" % qualified_name)
         setup_lookups = setup_lookups or {}
     if setup_lookups is not None and name in ("env", "config", "file") and not _setup_builtin_lookup(qualified_name):
         raise _UnsupportedLookup(qualified_name)
@@ -2254,7 +2259,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
     except _UnsupportedLookup:
         raise
     except Exception as error:
-        if _ignore_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+        if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
             return None
         raise
 
@@ -3902,7 +3907,7 @@ def _wrap_filter(fn):
     def wrapped(*a, **k):
         try:
             return fn(*a, **k)
-        except _UncapturedSetupLookup:
+        except _SetupLookupError:
             raise
         except Exception as e:
             return _captured_jinja_error(e)
@@ -4227,6 +4232,17 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+class _AnsirollTemplate(jinja2.Template):
+    def new_context(self, vars=None, shared=False, locals=None):
+        # Ansible through 2.14 can bind a typed loop index. Jinja's
+        # default context constructor unpacks the mapping as keywords.
+        if (not shared and vars and not _core_at_least(2, 15)
+                and any(not isinstance(key, str) for key in vars)):
+            vars = {**self.globals, **vars}
+            shared = True
+        return super().new_context(vars, shared, locals)
+
+
 class _Templater:
     """Thin wrapper over the Jinja2 runtime."""
 
@@ -4257,6 +4273,7 @@ class _Templater:
         )
         self.env.context_class = _AnsirollContext
         self.env.code_generator_class = _AnsirollCodeGenerator
+        self.env.template_class = _AnsirollTemplate
         self.env._ansiroll_templater = self
         self._resolving = []        # variable templates being rendered (cycles)
         self._runtime = None        # bound by Runtime for lazy containers
@@ -4365,7 +4382,7 @@ class _Templater:
             if _is_undef(vals):
                 return vals
             return self._mark_lookup_result(_lookup_result(vals, self._current_ctx, k, k.get("wantlist", False)), k)
-        except _UncapturedSetupLookup:
+        except _SetupLookupError:
             raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
@@ -4382,7 +4399,7 @@ class _Templater:
             if vals is None:
                 return []
             return vals if _is_undef(vals) else self._mark_lookup_result(vals, k)
-        except _UncapturedSetupLookup:
+        except _SetupLookupError:
             raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
@@ -4448,13 +4465,15 @@ class _Templater:
                 converted = {}
                 with self._plugin_arg_scope(converted):
                     terms = _custom_plugin_arg(list(args), converted)
-                    options = _custom_plugin_arg(kwargs, converted)
+                    plugin_options = {key: value for key, value in kwargs.items()
+                                      if key not in ("errors", "wantlist", "allow_unsafe")}
+                    options = _custom_plugin_arg(plugin_options, converted)
                     result = list(self._lookup_loaded[name](terms, variables, **options))
                 return _restore_plugin_result(result, converted)
-            except _UncapturedSetupLookup:
+            except _SetupLookupError:
                 raise
             except Exception as e:
-                if _ignore_legacy_lookup_error(self._current_ctx, name, kwargs, e):
+                if _recover_legacy_lookup_error(self._current_ctx, name, kwargs, e):
                     return None
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
         if name in self._lookup_errors:
@@ -4548,13 +4567,15 @@ class _Templater:
             return _PlayVarScope(ctx, self, strict)
         return ctx
 
-    def render_string(self, text, ctx, _depth=0, strict=False, *, file_newline=None, file_options=(), file_header=False):
+    def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
+                      file_newline=None, file_options=(), file_header=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         legacy_setup = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx
         if file_newline is None:
+            comments = comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None
             templated = (_looks_setup_template(text) if legacy_setup else
-                         _looks_templated(text, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None))
+                         _looks_templated(text, comments=comments))
         else:
             settings = dict(file_options)
             starts = [
@@ -4641,7 +4662,7 @@ class _Templater:
             previous = self._untrusted_task_interpolation
             self._untrusted_task_interpolation = False
             try:
-                value = _concretize(expression(**ctx))
+                value = _concretize(expression(ctx))
                 if self._untrusted_task_interpolation and isinstance(value, (str, dict, list, tuple)):
                     value = self._observe_derived_value(_mark_unsafe(value, condition_text=True), ctx)
                 return value
@@ -4820,6 +4841,9 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
+        legacy_loop_control = loop_control and _legacy_templating()
+        non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES)) or _LEGACY_SETUP_TEMPLATE in ctx
@@ -4882,7 +4906,8 @@ class _Templater:
         legacy_bare = native_bare = False
         if expr is not None:
             try:
-                legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
+                legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
+                               and _legacy_templating())
                 if legacy_bare and text != stripped:
                     tokens = list(env.lex(text))
                     # Core's lexer drops one final newline before concatenation.
@@ -4891,7 +4916,7 @@ class _Templater:
                     legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
-                if native_bare:
+                if native_bare or non_native_loop_control:
                     string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
                     key = (env, string_filters)
                     if key not in self._legacy_native_expression_environments:
@@ -4912,15 +4937,15 @@ class _Templater:
                     previous_unsafe = self._native_inline_unsafe
                     self._native_inline_unsafe = False
                     try:
-                        result = compiled(**ctx)
+                        result = compiled(ctx)
                         if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
                             result = _LegacyNativeUnsafeText(result)
                     finally:
                         self._native_inline_unsafe = (None if previous_unsafe is None
                                                      else previous_unsafe or self._native_inline_unsafe)
                 else:
-                    result = compiled(**ctx)
-            except _UncapturedSetupLookup:
+                    result = compiled(ctx)
+            except _SetupLookupError:
                 raise
             except Exception as e:
                 # Capture evaluation errors without replaying lookups.
@@ -4958,16 +4983,16 @@ class _Templater:
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
-                    result = _concat_keyword_segments(tmpl.generate(**ctx))
+                    result = _concat_keyword_segments(tmpl.generate(ctx))
                 elif legacy_setup:
                     result = tmpl.environment.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
-                    result = tmpl.render(**ctx)
+                    result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
                 return _captured_jinja_error(
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
                 )
-            except _UncapturedSetupLookup:
+            except _SetupLookupError:
                 raise
             except Exception as e:
                 if not has_lookup:
@@ -4977,10 +5002,18 @@ class _Templater:
             result = _concretize(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
-            if native_bare:
+            if native_bare or (legacy_loop_control and expr is None
+                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if legacy_setup and not native_setup and not _core_at_least(2, 13):
                 result = _convert_legacy_setup_result(result)
+            if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
+                if result in ("True", "False"):
+                    result = result == "True"
+            if loop_control and isinstance(result, str) and not isinstance(result, _Omit):
+                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
+                if missing > 0:
+                    result = type(result)(result + "\n" * missing)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
             if file_newline is not None and expr is not None:
@@ -5043,7 +5076,7 @@ class _Templater:
                     env = self._strict_env if strict else self.env
                 compiled = env.compile_expression(expr, undefined_to_none=False)
                 self._expr_cache[expr_key] = compiled
-            return compiled(**ctx)
+            return compiled(ctx)
         finally:
             self._current_ctx = previous
 
@@ -5289,7 +5322,7 @@ class Runtime:
             # set_fact: they outrank play/role/block/task vars.
             self._set_fact_overrides[name] = self.vars[name]
 
-    def template(self, value, ctx, _seen=None, strict=False, *, fail_fast=False):
+    def template(self, value, ctx, _seen=None, strict=False, *, fail_fast=False, comment_only=False):
         if isinstance(value, (dict, list, tuple)):
             if _seen is None:
                 _seen = set()
@@ -5311,7 +5344,7 @@ class Runtime:
         if isinstance(value, tuple):
             return tuple(self.template(v, ctx, _seen, strict, fail_fast=fail_fast) for v in value)
         if isinstance(value, str):
-            out = self.templater.render_string(value, ctx, strict=strict)
+            out = self.templater.render_string(value, ctx, strict=strict, comment_only=comment_only)
             if isinstance(out, (dict, list, tuple, _RawSnapshotMapping, _RawSnapshotList)) and out is not value:
                 # A bare expression returned a container that may hold lazy
                 # variable views -- resolve them now that it is used.  The
@@ -5580,8 +5613,11 @@ class Runtime:
                     emitted_result = _loop_item_result(result, public_loop_item)
                     if loop_label is not _NO_LOOP_LABEL:
                         emitted_result.setdefault("_ansible_item_label", loop_label)
-                elif _core_at_least(2, 21) and getattr(result, "executor_fields", None):
-                    executor_fields = {key: result[key] for key in sorted(result.executor_fields)}
+                elif getattr(result, "executor_fields", None):
+                    fields = result.executor_fields
+                    if not _core_at_least(2, 21):
+                        fields = fields & {"failed", "msg"}
+                    executor_fields = {key: result[key] for key in sorted(fields)}
                     emitted_result = {key: value for key, value in result.items() if key not in executor_fields}
                     emitted_result.update(result.module_fields)
             elif node.get("loop") is not None:
@@ -6679,14 +6715,16 @@ class Runtime:
 
         notifications = []
         no_log = bool(task.get("no_log"))
+        loop_failed = None
         rescue_overrides = ([] if self.on_rescue_overrides is not None
                             and task["action"].rsplit(".", 1)[-1] == "set_fact" else None)
         if task.get("loop") is not None:
             items, res, ignore = self._resolve_task_loop(task, base_ctx)
             if res is None:
                 try:
-                    res, ignore = self._run_loop(task, items, base_ctx, effective_become, notifications,
-                                                 rescue_overrides=rescue_overrides)
+                    res, ignore, loop_failed = self._run_loop(
+                        task, items, base_ctx, effective_become, notifications, rescue_overrides=rescue_overrides
+                    )
                 except TaskFailed:
                     raise
                 except Exception as ex:
@@ -6708,9 +6746,9 @@ class Runtime:
             self._store_register(task, res)
 
         tally_changed = res.pop("_ansiroll_tally_changed", res.get("changed", False))
-        if res.get("changed") and not (_result_failed(res) or res.get("unreachable")):
+        status = _status_of(res, failed=loop_failed)
+        if res.get("changed") and status not in ("failed", "unreachable"):
             self._queue_notify(notifications)
-        status = _status_of(res)
         if rescue_overrides:
             if status not in ("ok", "changed"):
                 # Public item facts are visible even when a later item fails.
@@ -6732,7 +6770,7 @@ class Runtime:
             else:
                 self._tally("skipped")
                 self._tally("unreachable")
-        elif _result_failed(res):
+        elif status == "failed":
             if ignore:
                 self._tally("changed" if tally_changed else "ok")
                 self._tally("ignored")
@@ -6802,10 +6840,15 @@ class Runtime:
     def _loop_item_vars(self, task, items, i, ctx=None, *, metadata_flags=None):
         return self._loop_item(task, items, i, ctx, metadata_flags=metadata_flags).variables()
 
-    def _loop_item(self, task, items, i, ctx, *, metadata_flags):
+    def _loop_var_name(self, task, ctx):
         loop_var = task.get("loop_var") or "item"
         if "{{" in loop_var and ctx is not None:
             loop_var = _as_text(self.template(loop_var, ctx))
+        return loop_var
+
+    def _loop_item(self, task, items, i, ctx, *, metadata_flags, loop_var=None):
+        if loop_var is None:
+            loop_var = self._loop_var_name(task, ctx)
         loop_info = None
         extended, allitems = metadata_flags or self._loop_metadata_flags(task, ctx)
         if extended:
@@ -6832,25 +6875,78 @@ class Runtime:
         return (self._loop_control_bool(task, "loop_extended", False, ctx),
                 self._loop_control_bool(task, "loop_extended_allitems", True, ctx))
 
+    def _resolve_loop_index_var(self, source, ctx):
+        try:
+            name = _fail_on_undef(self.template(source, self._loop_control_template_context(ctx), strict=True))
+        except jinja2.UndefinedError as ex:
+            if _core_at_least(2, 19):
+                raise ValueError("Error processing keyword 'index_var': %s" % ex)
+            raise
+        if name is None or not _core_at_least(2, 14):
+            return name
+        if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
+                or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
+            return None
+        if not _core_at_least(2, 15):
+            return name
+        if not isinstance(name, str):
+            if _core_at_least(2, 19) and isinstance(name, range):
+                raise ValueError("Error processing keyword 'index_var': Type 'range' is unsupported for variable storage.")
+            name = str(_setup_omit(name) if _core_at_least(2, 19) else name)
+        if _core_at_least(2, 21) and (
+            name in {"true", "false", "none", "True", "False", "None", "not"}
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+        ):
+            raise ValueError("Invalid 'index_var': Invalid variable name %r." % name)
+        return name
+
+    def _loop_control_template_context(self, ctx):
+        ctx = self._check_mode_template_context(ctx)
+        ctx[_LOOP_CONTROL_TEMPLATE] = True
+        return ctx
+
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
         agg = {"changed": False, "failed": False, "msg": "All items completed"}
         item_results = []
         all_items_skipped = True
         ignore_loop = False
         failed_items_ignored = True
+        loop_task = task
+        if items and task.get("index_var") is not None:
+            loop_task = dict(task, index_var=self._resolve_loop_index_var(task["index_var"], base_ctx))
+        loop_var = self._loop_var_name(task, base_ctx) if items else None
+        index_var = loop_task.get("index_var") if items else None
+        if index_var and _core_at_least(2, 21) and self.on_warning and not task.get("no_log"):
+            if index_var in base_ctx:
+                conflict = "already in use"
+            elif index_var in ("ansible_index_var", "ansible_loop", "ansible_loop_var"):
+                conflict = "reserved"
+            elif index_var == loop_var:
+                conflict = "used more than once"
+            else:
+                conflict = None
+            if conflict:
+                self.on_warning("The variable %r is %s. Set loop_control.index_var to a different name."
+                                % (index_var, conflict))
         metadata_flags = self._loop_metadata_flags(task, base_ctx) if items else None
+        label_source = task.get("loop_label")
+        modern_labels = _core_at_least(2, 21)
         commits_delegated_facts = task.get("delegate_to") and (
             task.get("action", "").rsplit(".", 1)[-1] == "set_fact"
         )
         pending_facts = []
         loop_succeeded = False
+        legacy_label_failed = False
         aggregate_no_log = False
         try:
             for i, it in enumerate(items):
                 fact_host = None
                 ctx = dict(base_ctx)
-                loop_item = self._loop_item(task, items, i, base_ctx, metadata_flags=metadata_flags)
-                ctx.update(loop_item.variables())
+                loop_item = self._loop_item(
+                    loop_task, items, i, base_ctx, metadata_flags=metadata_flags, loop_var=loop_var
+                )
+                loop_vars = loop_item.variables()
+                ctx.update(loop_vars)
                 if i > 0 and task.get("loop_pause"):
                     time.sleep(float(self.template(task["loop_pause"], ctx) or 0))
                 res, ignore = self._task_gate(task, ctx)
@@ -6877,21 +6973,40 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
-                loop_label = _NO_LOOP_LABEL
-                if task.get("loop_label") is not None:
-                    label_ctx = dict(ctx)
+                loop_label = (loop_vars[loop_var] if label_source is None and loop_var == index_var else _NO_LOOP_LABEL)
+                if label_source is not None:
+                    label_ctx = self._loop_control_template_context(ctx)
                     if task.get("register"):
                         label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
-                        label = self.template(task["loop_label"], label_ctx)
-                        if _is_undef(label):
-                            label._fail_with_undefined_error()
-                        loop_label = label
-                        if not _core_at_least(2, 21):
-                            res["_ansible_item_label"] = label
+                        loop_label = _fail_on_undef(self.template(
+                            label_source, label_ctx, strict=modern_labels, comment_only=True
+                        ))
+                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
+                            raise ValueError("A template was resolved to an Omit scalar.")
+                        if _core_at_least(2, 19):
+                            loop_label = _setup_omit(loop_label)
+                        if not modern_labels:
+                            res["_ansible_item_label"] = loop_label
                     except Exception as ex:
-                        res = {"failed": True, "changed": False,
-                               "msg": "Failed to template loop_control.label: %s" % ex}
+                        if modern_labels:
+                            loop_label = loop_vars[loop_var]
+                            message = "Failed to template loop_control label: %s" % ex
+                            warnings = res.get("warnings")
+                            res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            agg.setdefault("warnings", []).append(message)
+                            if not no_log:
+                                self.on_warning(message)
+                        elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("failed", True)
+                            res.set_executor_field("msg", "Failed to template loop_control.label: %s" % ex)
+                            legacy_label_failed = True
+                            agg["failed"] = True
+                            failed_items_ignored = failed_items_ignored and ignore
+                        else:
+                            raise
                 stop = False
                 bw = task.get("loop_break_when")
                 if bw:
@@ -6908,7 +7023,7 @@ class Runtime:
                                       ignored=ignore, is_item=True, no_log=no_log, loop_item=loop_item,
                                       loop_label=loop_label)
                             return {"failed": True, "changed": False, "msg": str(ex),
-                                    "_ansiroll_no_log": aggregate_no_log}, ignore
+                                    "_ansiroll_no_log": aggregate_no_log}, ignore, True
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
@@ -6944,7 +7059,15 @@ class Runtime:
                           loop_item=loop_item, loop_label=loop_label)
                 if stop:
                     break
-            loop_succeeded = not (agg["failed"] or agg.get("unreachable"))
+            loop_failed = agg["failed"]
+            if legacy_label_failed:
+                # Core exposes the raw failure fields but uses a nested
+                # failed_when_result, when present, for the task outcome.
+                decisions = [result["failed_when_result"] for result, _ in item_results
+                             if "failed_when_result" in result]
+                if decisions:
+                    loop_failed = any(decisions)
+            loop_succeeded = not (loop_failed or agg.get("unreachable"))
         finally:
             for fact_host, result, no_log in pending_facts:
                 if fact_host is None or loop_succeeded:
@@ -6964,7 +7087,7 @@ class Runtime:
             agg["msg"] = "One or more items were unreachable"
         if items:
             agg["_ansiroll_no_log"] = aggregate_no_log
-        return agg, ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+        return agg, ignore_loop if modern_labels else failed_items_ignored, loop_failed
 
     def _resolve_task_loop(self, task, ctx):
         loop = task.get("loop")
@@ -9461,8 +9584,10 @@ def _result_failed(res):
     return bool(res.get("failed"))
 
 
-def _status_of(res):
-    if _result_failed(res):
+def _status_of(res, *, failed=None):
+    if failed is None:
+        failed = _result_failed(res)
+    if failed:
         return "failed"
     if res.get("unreachable"):
         return "unreachable"
