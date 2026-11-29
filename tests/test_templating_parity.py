@@ -174,6 +174,23 @@ def test_padded_inline_collections_reject_undefined_members(tmp_path, monkeypatc
     assert recap[3] == "1"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_output_reads_shared_containers_once(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    data:
+      stamp: "{{ lookup('pipe', 'printf x >> ' ~ ((playbook_dir ~ '/lookups') | quote) ~ '; printf ready') }}"
+  tasks:
+    - debug:
+        msg: " {{ [data] * 2 }} "
+""", use_strategy=use_strategy)
+    assert messages == [" [{'stamp': 'ready'}, {'stamp': 'ready'}] "]
+    assert (tmp_path / "lookups").read_text() == "xx"
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_padded_boolean_conditions_match_linear(tmp_path, use_strategy):
     messages, recap = _assert_parity(tmp_path, """

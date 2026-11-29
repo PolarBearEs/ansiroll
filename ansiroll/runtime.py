@@ -3538,22 +3538,30 @@ def _finalize_padded_legacy_segment(context, value):
     return _fail_on_undef(_finalize_text_segment(context, value), allow_missing=allow_missing)
 
 
-def _modern_inline_collection(value):
+def _modern_inline_collection(value, seen):
+    identity = id(value)
+    if identity in seen:
+        return seen[identity][1]
     if isinstance(value, dict):
-        return {_modern_inline_collection(key): _modern_inline_collection(member)
-                for key, member in value.items() if not isinstance(member, _Omit)}
-    if isinstance(value, (list, tuple)):
-        return [_modern_inline_collection(member) for member in value if not isinstance(member, _Omit)]
-    if isinstance(value, _Omit):
+        result = {
+            _modern_inline_collection(key, seen): _modern_inline_collection(member, seen)
+            for key, member in value.items() if not isinstance(member, _Omit)
+        }
+    elif isinstance(value, (list, tuple)):
+        result = [_modern_inline_collection(member, seen) for member in value if not isinstance(member, _Omit)]
+    elif isinstance(value, _Omit):
         # Omit mapping keys survive, using Core's representation in text.
         return _KEYWORD_OMIT
-    return _fail_on_undef(value)
+    else:
+        return _fail_on_undef(value)
+    seen[identity] = (value, result)
+    return result
 
 
 def _finalize_padded_inline_segment(value):
     if isinstance(value, _Omit) or (value is None and _core_at_least(2, 19, 1)):
         return ""
-    return _modern_inline_collection(_concretize(value))
+    return _modern_inline_collection(_concretize(value), {})
 
 
 def _legacy_padded_expression_value(result, source, ctx):
