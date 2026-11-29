@@ -6227,6 +6227,7 @@ class Runtime:
         include_no_log = None
         apply_flags = {}
         apply_vars = {}
+        private_neighbors = overlay.get(_INCLUDE_PRIVATE_NEIGHBORS, False)
         items, result, ignore = self._resolve_task_loop(node, base_ctx)
         metadata_flags = None
         loop_var = None
@@ -6257,8 +6258,12 @@ class Runtime:
         if result is not None:
             if include_no_log is None:
                 include_no_log, _ = self._resolve_task_no_log(node, base_ctx)
+            status = _status_of(result)
+            callback_result = None
+            if private_neighbors and status == "failed" and "msg" in result:
+                callback_result = {**result, "msg": "Include failed: details censored due to no_log"}
             self._store_register(node, result)
-            self.emit(node, _status_of(result), result, ignored=ignore, no_log=include_no_log)
+            self.emit(node, status, result, ignored=ignore, no_log=include_no_log, callback_result=callback_result)
             if result.get("skipped"):
                 self._tally("skipped")
             elif ignore:
@@ -6425,7 +6430,6 @@ class Runtime:
                 break
 
         failure = None
-        private_neighbors = overlay.get(_INCLUDE_PRIVATE_NEIGHBORS, False)
         if looped:
             callback_result = None
             aggregate_no_log = any(hidden for _, _, _, hidden in results)

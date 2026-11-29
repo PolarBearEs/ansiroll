@@ -3838,6 +3838,37 @@ def test_nested_include_labels_keep_enclosing_neighbors_private(monkeypatch, ver
     assert by_name(frames, "sibling")[0]["result"]["_ansible_item_label"] == "visible label"
 
 
+@pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
+def test_nested_include_validation_keeps_enclosing_diagnostics_private(monkeypatch, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    inner = _task(
+        "3", "inner", "include_tasks", type="include", file="inner.yml",
+        loop=["inner item"], index_var="{{ ansible_loop.nextitem }}", register="inner_result", tasks=[],
+    )
+    parent = _task(
+        "2", "parent", "include_tasks", type="include", file="parent.yml",
+        when=["outer_item == 'first'"], tasks=[inner],
+    )
+    outer = _task(
+        "1", "outer", "include_tasks", type="include", file="outer.yml",
+        loop=["first", "private fixture"], loop_var="outer_item", loop_extended=True,
+        no_log=no_log, tasks=[parent],
+    )
+    rt, frames = run([outer])
+    assert rt.failed
+    raw = rt.vars["inner_result"]
+    assert "private fixture" in raw["msg"]
+    public = by_name(frames, "inner")[0]
+    if no_log:
+        assert "private fixture" not in repr(public["result"])
+        assert "details censored due to no_log" in public["result"]["msg"]
+        assert public["include_register"]["value"]["msg"] == raw["msg"]
+    else:
+        assert public["result"]["msg"] == raw["msg"]
+
+
 def test_include_loop_index_cannot_replace_deferred_label_warning(monkeypatch, capsys):
     from ansiroll import runtime
 
