@@ -7676,7 +7676,7 @@ class Runtime:
         for key in params:
             if key not in raw or not modern:
                 value = finalize(params[key])
-                if value is not _OMIT:
+                if not modern or value is not _OMIT:
                     args[key] = value
         if not modern and any(isinstance(key, _FactKeyTemplate) and "{#" in key for key in args):
             # Legacy Templar marks the result of expanding a mapping unsafe
@@ -7697,6 +7697,9 @@ class Runtime:
                                  and _contains_wire_types(normalized, _UnsafeText)))):
                     normalized = self._preserve_authored_native_fact(value, normalized)
                 args[_FactKeyTemplate(key) if key in explicit_templates else key] = normalized
+        if not modern:
+            # The inherited key object survives an explicit value override.
+            args = {key: value for key, value in args.items() if value is not _OMIT}
         return _mark_unsafe(args)
 
     def _preserve_authored_native_fact(self, source, value):

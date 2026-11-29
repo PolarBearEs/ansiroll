@@ -5115,20 +5115,22 @@ def test_legacy_set_fact_does_not_render_keys_from_unsafe_args(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy result-level unsafe wrapping")
-def test_legacy_set_fact_keeps_unsafe_key_when_explicit_value_overrides(tmp_path):
+@pytest.mark.parametrize("inherited", ["!unsafe inherited", "'{{ omit }}'"])
+def test_legacy_set_fact_keeps_unsafe_key_when_explicit_value_overrides(tmp_path, inherited):
     messages, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_facts: false
   vars:
     fact_args:
-      '{# note #}status': !unsafe inherited
+      '{# note #}status': INHERITED
+      marker: !unsafe fixture
   tasks:
     - set_fact:
         '{# note #}status': explicit
       args: '{{ fact_args }}'
       ignore_errors: true
     - debug: {msg: '{{ "present" if status is defined else "absent" }}'}
-""")
+""".replace("INHERITED", inherited))
     assert messages == ["absent"]
     assert recap[-1] == "1"
 
