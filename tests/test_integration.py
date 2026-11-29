@@ -6270,6 +6270,18 @@ def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
         assert "outside its task's source directories" in result["error"]
 
 
+def test_strategy_requires_original_inferred_archive_spelling_before_lookup(tmp_path):
+    selected = str(tmp_path / "staging" / ".." / "fixture.zip")
+    canonical = str(tmp_path / "fixture.zip")
+    task = SimpleNamespace(
+        _loader=SimpleNamespace(path_dwim_relative_stack=lambda *_: pytest.fail("unlisted path reached lookup")),
+        get_search_path=lambda: [str(tmp_path)],
+    )
+    result = _load_strategy_module().StrategyModule._read_controller_source(
+        canonical, role_task=task, archive_decrypt=False, archive_patterns=selected)
+    assert "does not match the task's src" in result["error"]
+
+
 @pytest.mark.parametrize("requested_path", ["files/unlisted.zip", "./files/first.zip"])
 @pytest.mark.parametrize("selector", ["loop", "conditional"])
 def test_strategy_denies_archive_outside_exact_paths_before_lookup(monkeypatch, requested_path, selector):

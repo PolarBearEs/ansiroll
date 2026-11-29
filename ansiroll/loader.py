@@ -825,8 +825,15 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         all_vars = scope.get_variable_manager().get_vars(play=scope)
     else:
         scope = play
+    authored_source_vars = {}
     play_vars = _resolved_play_vars(
-        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope)
+        scope, all_vars, basedir, unresolved_vars_files, ordered_vars_files, order_deferred, hash_scope,
+        authored_source_vars=authored_source_vars)
+    if controller_vars_files:
+        # Authored literal files may supply archive candidates, but their
+        # variables still enter the strategy through Core's per-host replay.
+        _resolved_play_vars(play, {}, basedir, authored_source_vars=authored_source_vars,
+                            literal_source_prefixes=True)
     deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
@@ -851,6 +858,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         for host_vars in getattr(manager, cache_name, {}).values():
             known_writes.update(host_vars)
     includes = _IncludeVariables(play_vars, all_vars, known_writes, controller_execution=gather_facts is not None)
+    includes.authored_source_vars = authored_source_vars
     includes.tag_vars = tag_vars
     includes.incomplete = controller_vars_files or any(
         index not in order_deferred or entry.get("unmodeled") for index, entry in enumerate(deferred))
@@ -1202,7 +1210,24 @@ def _fact_schema():
     return "2.10"
 
 
-def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, order_deferred=None, hash_scope=None):
+_UNAUTHORED_ARCHIVE_SOURCE_VALUE = object()
+
+
+def _mask_dynamic_source_members(value, memo):
+    """Keep mergeable mapping shape without treating dynamic file values as authored."""
+    if not isinstance(value, dict):
+        return _UNAUTHORED_ARCHIVE_SOURCE_VALUE
+    identity = id(value)
+    if identity in memo:
+        return memo[identity]
+    masked = memo[identity] = {}
+    for key, member in value.items():
+        masked[key] = _mask_dynamic_source_members(member, memo)
+    return masked
+
+
+def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, order_deferred=None, hash_scope=None,
+                        *, authored_source_vars=None, literal_source_prefixes=False):
     """Merge static vars_files at their play-var precedence.
 
     Templated names are rendered like Ansible does, with play vars and extra vars. Names that stay unknown are
@@ -1213,6 +1238,7 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
     from ansible.utils.vars import combine_vars
 
     out = dict(play.vars or {})
+    source_vars = dict(out) if authored_source_vars is not None else None
     use_search_stack = _core_version() >= (2, 12)
     compile_extra_vars = {}
     selector_magic = {}
@@ -1238,6 +1264,10 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 continue
             raw = filename
             filename = _PLAYBOOK_DIR_RE.sub(lambda _m: basedir, filename)
+            authored_filename = not _is_templated(filename)
+            if literal_source_prefixes and not authored_filename:
+                # An earlier dynamic candidate may win on the controller.
+                break
             candidate_source = filename
             controller_inputs = None
             if _is_templated(filename):
@@ -1314,6 +1344,9 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 continue
             mappings = [item for item in _as_list(loaded) if isinstance(item, dict)]
             for item in mappings:
+                if source_vars is not None:
+                    source_layer = item if authored_filename else _mask_dynamic_source_members(item, {})
+                    source_vars = combine_vars(source_vars, source_layer)
                 out = combine_vars(out, item)
                 if hash_scope is not None:
                     hash_scope.update(combine_vars(hash_scope, item))
@@ -1329,6 +1362,10 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 order_deferred[len(unresolved)] = (selected, checked_paths, controller_candidates)
             ordered.append(len(unresolved))
             unresolved.append(entry)
+    # Candidate paths can come from authored vars and literal vars files.
+    # Capture those values before inventory and extra vars can overlay them.
+    if authored_source_vars is not None:
+        authored_source_vars.update(source_vars)
     # The variable manager has already applied extra vars and any parser-level
     # transformations. Restrict it to actual play/vars-file keys so magic vars
     # and unrelated inventory state are not baked into every play.
@@ -1870,7 +1907,7 @@ def _convert_node(node, actions, basedir,
             if inc is not None:
                 return inc
         return _convert_task(node, actions, basedir, controller_execution=includes.controller_execution,
-                             source_walk_cache=includes.source_walk_cache)
+                             source_vars=includes.authored_source_vars, source_walk_cache=includes.source_walk_cache)
     return None
 
 
@@ -2037,6 +2074,7 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
 class _IncludeVariables:
     def __init__(self, play_vars, all_vars, runtime_writes, *, controller_execution=False):
         self.play_vars = play_vars
+        self.authored_source_vars = None
         self.compile_selected_vars = play_vars
         self.all_vars = all_vars
         self.tag_vars = all_vars
@@ -2306,6 +2344,7 @@ def _include_variant_branch(includes, base_scope, candidates):
     branch = _IncludeVariables(
         _native_include_values(base_scope), includes.all_vars, includes.runtime_writes | includes.variant_writes,
         controller_execution=includes.controller_execution)
+    branch.authored_source_vars = includes.authored_source_vars
     branch.source_walk_cache = includes.source_walk_cache
     branch.vars_file_scopes = candidates
     branch.vars_file_writes = {
@@ -2383,6 +2422,7 @@ def _expand_include_variants(task, sources, variants, inputs, actions, basedir, 
             includes.compile_selected_vars, includes.all_vars, includes.runtime_writes | includes.variant_writes,
             controller_execution=includes.controller_execution)
         default.source_walk_cache = includes.source_walk_cache
+        default.authored_source_vars = includes.authored_source_vars
         default_key = _include_variant_key(task, sources, default)
         if default_key is not None and (default_key not in variants or
                                         _include_variant_key(task, sources, default, portable=True) != default_key):
@@ -3347,7 +3387,7 @@ def _matches_tags(task, only_tags=None, skip_tags=None, all_vars=None):
         return True
 
 
-def _convert_task(task, actions, basedir, *, controller_execution=False, source_walk_cache=None):
+def _convert_task(task, actions, basedir, *, controller_execution=False, source_vars=None, source_walk_cache=None):
     action = task.action
 
     if action in ("meta", "ansible.builtin.meta"):
@@ -3473,7 +3513,8 @@ def _convert_task(task, actions, basedir, *, controller_execution=False, source_
                 node["fallback"] = True
                 node["fallback_reason"] = "templated file source arguments require controller selection"
         _bake_sources(node, task, basedir, controller_execution=controller_execution,
-                      unknown_defaults=unknown_defaults or bool(argument_layers), source_walk_cache=source_walk_cache)
+                      unknown_defaults=unknown_defaults or bool(argument_layers), source_vars=source_vars,
+                      source_walk_cache=source_walk_cache)
         decrypt = node["args"].get("decrypt", True)
         # With Vault secrets available, a live dynamic source may need decryption.
         # Let Core select the source on the controller in that case.
@@ -3789,7 +3830,7 @@ def _apply_file_source_defaults(task, action, node):
 
 
 def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_defaults=False,
-                  source_walk_cache=None):
+                  source_vars=None, source_walk_cache=None):
     """Bake controller-side src file(s) for template/copy/unarchive.
 
     Stores node['_baked'] = {rendered_src: text}. Resolves src using Ansible's
@@ -3798,10 +3839,18 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     back when src is dynamic in a way we cannot resolve, or the file is missing.
     """
     args = node.get("args") or {}
+    name = node.get("action", "").split(".")[-1]
+    inferred = (name == "unarchive" and "src" not in args and node.get("_file_source_defaults")
+                and not node.get("_file_source_argument_layers"))
+    if inferred:
+        try:
+            args = _unarchive_default_source_args(
+                task, node, args, source_vars, basedir, controller_execution=controller_execution)
+        except RecursionError:
+            return
     src = args.get("src")
     if not src:
         return  # copy with `content:` -- nothing to bake, templated at runtime
-    name = node.get("action", "").split(".")[-1]
     remote = _remote_src(args, unarchive=name == "unarchive") if name in ("copy", "unarchive") else False
     if remote is True:
         inherited = node.get("_file_source_inherited_args", ())
@@ -3828,6 +3877,8 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     role_path = getattr(getattr(task, "_role", None), "_role_path", None)
     if role_path:
         src = _ROLE_PATH_RE.sub(lambda _m: role_path, src)
+    if inferred and (remote is not False or _contains_dynamic_value(src)):
+        return  # Only bake an identifiable controller archive from templated defaults.
 
     decrypt = args.get("decrypt", True)
     decrypt_selected = (
@@ -3890,10 +3941,11 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
 
     baked = {}
     meta = {}
+    find_source = _find_role_source_path if inferred else _find_needle
     for rel in candidates:
-        path = _find_needle(task, subdir, rel)
+        path = find_source(task, subdir, rel)
         if path is None:
-            if remote is None or live_archive:
+            if inferred or remote is None or live_archive:
                 continue  # The path may be on the target or created later on the controller.
             node["fallback"] = True
             node["fallback_reason"] = "baked src not found: %s" % rel
@@ -3903,39 +3955,49 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
             return
         source_is_plaintext = True
         try:
-            # The loader opens the normalized path, while template metadata
-            # and the copy destination basename still use the lookup path.
-            read_path = task._loader.path_dwim(path) if role_path else path
-            source_path = read_path
-            opener = None
-            normalized_stat = lookup_stat = None
-            if read_path != path:
-                # A non-strict realpath alone does not prove that the spelling resolves.
-                normalized_stat = os.stat(read_path)
-                resolved = os.path.realpath(read_path)
-                different_target = resolved != os.path.realpath(path)
-                if different_target:
-                    roots = _role_source_roots(task, basedir)
-                    leaf = os.path.basename(rel)
-                    hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
-                                   and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
-                    if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
-                            and any(_visible_below(resolved, os.path.realpath(root), hidden_leaf=hidden_leaf)
-                                    for root in roots)):
-                        raise OSError("normalized source is outside the visible role and playbook roots")
-                    if name == "template":
-                        lookup_stat = os.stat(path)
-                if different_target or _ROLE_DIRECTORY_SEARCH_FLAG is not None:
-                    source_path = resolved
-                    opener = partial(_open_role_source, opener=_open_linked_role_source)
-            with _checked_role_source(source_path, opener=opener) as (fh, st):
-                if normalized_stat is not None and not os.path.samestat(normalized_stat, st):
-                    raise OSError("normalized source changed during lookup")
-                raw = fh.read()
-            if lookup_stat is not None and not os.path.samestat(lookup_stat, st):
-                st = lookup_stat
+            if inferred:
+                raw, st, _ = _read_inferred_archive_source(task, basedir, path)
+            else:
+                # The loader opens the normalized path, while template metadata
+                # and the copy destination basename still use the lookup path.
+                read_path = task._loader.path_dwim(path) if role_path else path
+                source_path = read_path
+                opener = None
+                normalized_stat = lookup_stat = None
+                if read_path != path:
+                    # Check that the selected spelling still names the opened file.
+                    normalized_stat = os.stat(read_path)
+                    resolved = os.path.realpath(read_path)
+                    different_target = resolved != os.path.realpath(path)
+                    if different_target:
+                        roots = _role_source_roots(task, basedir)
+                        leaf = os.path.basename(rel)
+                        hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
+                                       and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
+                        if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
+                                and any(_visible_below(resolved, os.path.realpath(root), hidden_leaf=hidden_leaf)
+                                        for root in roots)):
+                            raise OSError("normalized source is outside the visible role and playbook roots")
+                        if name == "template":
+                            lookup_stat = os.stat(path)
+                    if different_target or _ROLE_DIRECTORY_SEARCH_FLAG is not None:
+                        source_path = resolved
+                        opener = partial(_open_role_source, opener=_open_linked_role_source)
+                with _checked_role_source(source_path, opener=opener) as (fh, st):
+                    if normalized_stat is not None and not os.path.samestat(normalized_stat, st):
+                        raise OSError("normalized source changed during lookup")
+                    raw = fh.read()
+                if lookup_stat is not None and not os.path.samestat(lookup_stat, st):
+                    st = lookup_stat
         except (OSError, _RoleSourceLeaseError) as ex:
+            if inferred:
+                continue
             baked[rel] = {"__ansiroll_source_error__": "cannot load source %r: %s" % (rel, ex)}
+            continue
+        if inferred and controller_execution and raw.startswith(b"$ANSIBLE_VAULT;"):
+            # The candidate is advisory. Only request this exact file if the
+            # runtime actually chooses it as a controller-side archive.
+            node["_live_archive_source"] = rel
             continue
         if decrypt_selected and raw.startswith(b"$ANSIBLE_VAULT;"):
             if controller_execution:
@@ -3963,6 +4025,108 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
     node["_baked"] = baked
     if meta:
         node["_baked_meta"] = meta
+
+
+def _unarchive_default_source_args(task, node, explicit, source_vars, basedir, *, controller_execution=False):
+    """Find a candidate in authored defaults without evaluating controller templates."""
+    from ansible.utils.vars import combine_vars
+    from jinja2 import Environment, TemplateSyntaxError, nodes
+
+    play = _play_of(task)
+    if source_vars is None:
+        source_vars = getattr(play, "vars", None) or {}
+    roles = list(_gather_public_roles(play)) if play is not None else ()
+    public_defaults = _gather_role_defaults(roles)
+    public_exports = {}
+    for export in _gather_role_exports(roles):
+        public_exports = combine_vars(public_exports, export)
+    role_defaults, role_vars = _role_vars(task)
+    variables = {}
+    for layer in (public_defaults, role_defaults, source_vars, public_exports, role_vars,
+                  task.get_vars(), _role_params(task), task.get_include_params()):
+        variables = combine_vars(variables, layer)
+    variables["playbook_dir"] = basedir
+    role_path = getattr(getattr(task, "_role", None), "_role_path", None)
+    if role_path:
+        variables["role_path"] = role_path
+    keys = {"src", "copy", "remote_src"} - explicit.keys()
+    env = Environment(keep_trailing_newline=True, trim_blocks=True)
+    unresolved = object()
+    omitted = object()
+    reads = set()
+
+    def project(value, seen, *, mapping=False):
+        templates = set()
+        while True:
+            if _is_templated(value):
+                if value in templates or not isinstance(_tag_untrusted(value, template_syntax_only=True), str):
+                    return unresolved
+                templates.add(value)
+                try:
+                    output, = env.parse(value).body
+                except (TemplateSyntaxError, ValueError):
+                    return unresolved
+                if not isinstance(output, nodes.Output):
+                    return unresolved
+                if len(output.nodes) != 1:
+                    parts = [part.data if isinstance(part, nodes.TemplateData) else project(part, seen)
+                             for part in output.nodes]
+                    if all(isinstance(part, (str, int, float)) for part in parts):
+                        return "".join(str(part) for part in parts)
+                    return unresolved
+                value = output.nodes[0]
+            if isinstance(value, (nodes.Getattr, nodes.Getitem)):
+                base = project(value.node, seen)
+                if not isinstance(base, dict):
+                    return unresolved
+                if isinstance(value, nodes.Getattr):
+                    key = value.attr
+                    if hasattr(type(base), key):
+                        return unresolved
+                elif isinstance(value.arg, nodes.Const) and isinstance(value.arg.value, str):
+                    key = value.arg.value
+                else:
+                    return unresolved
+                value = base.get(key, unresolved)
+                continue
+            if not isinstance(value, nodes.Name):
+                break
+            if value.name == "omit" and value.name not in variables:
+                return omitted
+            if value.name in seen or value.name not in variables:
+                return unresolved
+            reads.add(value.name)
+            seen = seen | {value.name}
+            value = variables[value.name]
+        if value is _UNAUTHORED_ARCHIVE_SOURCE_VALUE:
+            return unresolved
+        if isinstance(value, nodes.Const):
+            return unresolved if _is_templated(value.value) else value.value
+        if mapping and isinstance(value, nodes.Dict) and all(isinstance(pair.key, nodes.Const) for pair in value.items):
+            return {pair.key.value: project(pair.value, seen) for pair in value.items if pair.key.value in keys}
+        return unresolved if isinstance(value, nodes.Node) else value
+
+    selected = {}
+    for entry in node["_file_source_defaults"]:
+        layer = project(entry, set(), mapping=True)
+        if not isinstance(layer, dict) or "__ansiroll_unsafe__" in layer:
+            return {}
+        selected.update({key: layer[key] for key in keys & layer.keys()})
+    # Evaluate authored source flags for baking while the runtime keeps the
+    # original task arguments and chooses the effective source itself.
+    selected.update({key: explicit[key] for key in ("copy", "remote_src") if key in explicit})
+    selected = {key: project(value, set()) for key, value in selected.items()}
+    if any(value is unresolved for value in selected.values()) or not isinstance(selected.get("src"), str):
+        return {}
+    if not controller_execution:
+        # The strategy gets public role values from Core. Standalone needs
+        # only the bindings consulted by this source projection.
+        for name, public, local in (("role_defaults", public_defaults, role_defaults),
+                                    ("role_vars", public_exports, role_vars)):
+            relevant = {key: public[key] for key in reads & public.keys()}
+            if relevant:
+                node[name] = _tag_untrusted(combine_vars(relevant, local))
+    return {key: value for key, value in {**explicit, **selected}.items() if value is not omitted}
 
 
 def _is_builtin_unarchive(action):
@@ -4074,6 +4238,38 @@ def _checked_role_source(path, *, opener=None):
             yield source, info
     finally:
         os.close(fd)
+
+
+def _read_inferred_archive_source(task, basedir, lookup_path):
+    """Read the validated Core-normalized archive, retaining its descriptor identity."""
+    selected_path = task._loader.path_dwim(lookup_path)
+    if "\0" in selected_path:
+        raise OSError("normalized archive source has an invalid path")
+    resolved = os.path.realpath(selected_path)
+    for root in _role_source_roots(task, basedir):
+        if _visible_below(lookup_path, root) and _visible_below(selected_path, root):
+            canonical_root = os.path.realpath(root)
+            if _visible_below(resolved, canonical_root):
+                break
+    else:
+        raise OSError("archive source is outside its task's source directories")
+
+    selected = os.stat(selected_path)
+    if not stat.S_ISREG(selected.st_mode):
+        raise _NonregularRoleSource(selected_path, selected.st_mode)
+    source_opener = _open_linked_role_source
+    if _ROLE_DIRECTORY_SEARCH_FLAG is None:
+        anchor_info = os.stat(canonical_root, follow_symlinks=False)
+        source_opener = partial(_open_portable_absolute_tree_source, authored=selected_path, selected=selected,
+                                root=canonical_root, anchor=canonical_root, anchor_info=anchor_info)
+    opener = partial(_open_role_source, opener=source_opener)
+    try:
+        with _checked_role_source(resolved, opener=opener) as (source, info):
+            if not os.path.samestat(selected, info) or not os.path.samestat(os.stat(selected_path), info):
+                raise OSError("normalized archive source changed during lookup")
+            return source.read(), info, selected_path
+    except _RoleSourceLeaseError as error:
+        raise OSError(str(error)) from error
 
 
 def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
