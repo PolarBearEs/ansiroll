@@ -399,6 +399,26 @@ class FilterModule:
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("method", ["extend", "__iadd__"])
+def test_datetime_filter_list_can_extend_itself(monkeypatch, method):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    rt = runtime.Runtime({}, "", {})
+    rt.templater._datetime_filter_lists = {}
+    dates = runtime._LazyTplList(["present", "{{ undefined }}"], rt, {})
+    assert dates[0] == "present"
+    original_iter = runtime._LazyTplList.__iter__
+
+    def bounded_iter(value):
+        assert value is not dates, "self-extension iterated over the list being extended"
+        return original_iter(value)
+
+    monkeypatch.setattr(runtime._LazyTplList, "__iter__", bounded_iter)
+    result = getattr(dates, method)(dates)
+    assert result is (dates if method == "__iadd__" else None)
+    assert list.copy(dates) == ["present", "{{ undefined }}"] * 2
+    assert dates._datetime_view().count("present") == 2
+
+
 @pytest.mark.parametrize("core_version", ["2.14", "2.18", "2.19", "2.21"])
 @pytest.mark.parametrize(("result", "expected"), [
     ("iter([1, 2])", [1, 2]),

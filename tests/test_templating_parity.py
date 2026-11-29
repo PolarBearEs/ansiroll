@@ -1925,9 +1925,13 @@ def test_legacy_to_datetime_finds_import_root_and_configured_filters(tmp_path, m
         msg: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}"
 """,
         def_directory + "/date_filters.py": """
+from pathlib import Path
+
+source = Path(__file__).stem
+
 class FilterModule:
     def filters(self):
-        return {"to_datetime": lambda value: "custom fixture date"}
+        return {"to_datetime": lambda value: "custom fixture date from " + source}
 """,
     })
     if configured:
@@ -1939,7 +1943,7 @@ class FilterModule:
     seen = (_ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if use_strategy
             else _ansiroll(path, tmp_path))
     assert seen == wanted
-    assert seen[0] == ["custom fixture date"]
+    assert seen[0] == ["custom fixture date from date_filters"]
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")

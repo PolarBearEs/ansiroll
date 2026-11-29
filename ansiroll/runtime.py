@@ -3319,6 +3319,9 @@ class _LazyTplList(list):
         if view is None:
             return method(self, *args, **kwargs)
         lists = self._rt.templater._datetime_filter_lists
+        if method in (list.extend, list.__iadd__) and len(args) == 1 and args[0] is self:
+            # Let list's self-extension copy its slots without iterating the growing view.
+            args = (view,)
         try:
             result = method(view, *args, **kwargs)
         finally:
@@ -4972,9 +4975,9 @@ class _Templater:
     def _load_jinja_plugin(plugin, method):
         kind, name = plugin.get("kind"), plugin.get("name")
         try:
-            ns = {"__name__": "ansiroll_%s_%s" % (kind, name)}
-            path = "<%s_plugins/%s.py>" % (kind, name)
-            exec(compile(plugin.get("source"), path, "exec"), ns)
+            path = "%s_plugins/%s.py" % (kind, name)
+            ns = {"__name__": "ansiroll_%s_%s" % (kind, name), "__file__": path}
+            exec(compile(plugin.get("source"), "<%s>" % path, "exec"), ns)
             module_cls = ns.get("FilterModule" if kind == "filter" else "TestModule")
             return getattr(module_cls(), method)() if module_cls is not None else {}
         except Exception:
