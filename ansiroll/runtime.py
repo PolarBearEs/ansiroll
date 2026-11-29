@@ -340,6 +340,10 @@ def _legacy_native_text(value, unsafe=False):
     return (_LegacyNativeUnsafeText if _core_at_least(2, 11) else _UntrustedConditionValue)(value)
 
 
+class _LegacyPlainLookupText(_UntrustedConditionValue):
+    """Plain legacy lookup text for type tests, with untrusted provenance."""
+
+
 class _UnsafeText(str):
     """Text that must never be templated again.
 
@@ -1093,6 +1097,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         return value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
+            if condition_text is _LegacyPlainLookupText and type(value) is str:
+                return _LegacyPlainLookupText(value)
             return _UntrustedConditionValue(value)
         if _looks_templated(value, comments=True) and not isinstance(value, _NO_TEMPLATE):
             return _UnsafeText(value)
@@ -2293,6 +2299,10 @@ def _jinja_now(utc=False, fmt=None):
     return dt.strftime(fmt) if fmt else dt
 
 
+def _legacy_setup_plain_lookup(ctx, kwargs):
+    return _LEGACY_SETUP_TEMPLATE in (ctx or {}) and kwargs.get("allow_unsafe") is True
+
+
 def _lookup(name, *args, **kwargs):
     # Ansible's lookup(): single value as-is, several joined with commas
     # (unless wantlist=True).
@@ -2301,7 +2311,7 @@ def _lookup(name, *args, **kwargs):
     vals = _lookup_values(name, args, kwargs, ctx)
     if vals is None:
         return [] if wantlist else None
-    if wantlist:
+    if wantlist or _legacy_setup_plain_lookup(ctx, kwargs):
         return vals
     if len(vals) == 1:
         return vals[0]
@@ -3511,6 +3521,8 @@ def _type_name(value):
 
 
 def _type_debug(value):
+    if isinstance(value, _LegacyPlainLookupText):
+        return "str"
     if (not isinstance(value, _LegacyNativeUnsafeText)
             and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
@@ -4030,10 +4042,14 @@ def _concat_legacy_setup_text(nodes):
 
 def _convert_legacy_setup_result(text):
     converted = _convert_legacy_setup_text(text)
+    if converted is text:
+        return text
     return _mark_unsafe(converted, condition_text=True) if isinstance(text, _UntrustedConditionValue) else converted
 
 
 def _join_legacy_setup_text(values):
+    if len(values) == 1 and isinstance(values[0], _LegacyPlainLookupText):
+        return values[0]
     text = "".join(map(str, values))
     if any(isinstance(value, _UntrustedConditionValue) for value in values):
         return _UntrustedConditionValue(text)
@@ -4328,6 +4344,13 @@ class _Templater:
     def _keyword_member(self, access, container, key):
         return _keyword_omit_value(access(container, key), self._current_ctx)
 
+    def _mark_lookup_result(self, value, kwargs):
+        # Expose the requested legacy type without granting lookup text trust.
+        condition_text = _LEGACY_SETUP_TEMPLATE in self._current_ctx
+        if _legacy_setup_plain_lookup(self._current_ctx, kwargs):
+            condition_text = _LegacyPlainLookupText
+        return _mark_unsafe(value, preserve_lookup_hostvars=True, condition_text=condition_text)
+
     def _g_lookup(self, name, *a, **k):
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
@@ -4336,9 +4359,7 @@ class _Templater:
             if ctx is None:
                 return [] if k.get("wantlist", False) else None
             # Lookup output is data and is never templated again.
-            return _mark_unsafe(
-                _lookup(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True,
-                condition_text=_LEGACY_SETUP_TEMPLATE in self._current_ctx)
+            return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=ctx, **k), k)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             if _is_undef(vals):
@@ -4361,9 +4382,7 @@ class _Templater:
             ctx = self._lookup_ctx(name, a, k)
             if ctx is None:
                 return []
-            return _mark_unsafe(
-                _query(name, *a, _ansiroll_ctx=ctx, **k), preserve_lookup_hostvars=True,
-                condition_text=_LEGACY_SETUP_TEMPLATE in self._current_ctx)
+            return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=ctx, **k), k)
         except _UnsupportedLookup:
             vals = self._plugin_lookup(name, a, k)
             return vals if _is_undef(vals) else _mark_unsafe(vals)
@@ -4927,6 +4946,14 @@ class _Templater:
                                 if _core_at_least(2, 14):
                                     filters.setdefault("ansible.legacy." + name, builtin)
                         env.filters = _LegacyNativeFilters(filters, setup_string_filters)
+                        tests = _PluginDict("test", self._plugin_errors["test"])
+                        tests.update(env.tests)
+                        for name, fn in _ANSIBLE_TESTS.items():
+                            if "." not in name:
+                                builtin = tests.setdefault("ansible.builtin." + name, fn)
+                                if _core_at_least(2, 14):
+                                    tests.setdefault("ansible.legacy." + name, builtin)
+                        env.tests = tests
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
                 if native_file:

@@ -97,6 +97,36 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+def test_now_alias_respects_native_templating(tmp_path, monkeypatch, use_strategy, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    stamp: "{{ now(utc=true).replace(year=2024, month=2, day=29, hour=1, minute=2, second=3, microsecond=456000) }}"
+    alias: "{{ stamp }}"
+  tasks:
+    - debug:
+        msg: "alias={{ alias.split()[0] if alias is string else alias.year }}"
+    - debug:
+        msg: "inline={{ now(utc=true).replace(year=2024).year }}"
+    - debug:
+        msg: "time={{ alias }}"
+    - debug:
+        msg: "loop={{ item.split()[0] if item is string else item.year }}"
+      loop:
+        - "{{ alias }}"
+      loop_control:
+        label: "time={{ item }}"
+""", use_strategy=use_strategy)
+    part = "2024" if MODERN_TEMPLATING or native else "2024-02-29"
+    assert messages == ["alias=" + part, "inline=2024", "time=2024-02-29 01:02:03.456000", "loop=" + part]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_to_datetime_filter_supports_formats_and_arithmetic(tmp_path, use_strategy):
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost
@@ -729,22 +759,40 @@ def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core setup lookup wrapping")
 @pytest.mark.parametrize("native", [False, True])
-def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native):
+@pytest.mark.parametrize("plain", [False, True])
+def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native, plain):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
     monkeypatch.setenv("ANSIROLL_SETUP_UNSAFE_FIXTURE", "synthetic")
     _, recap = _assert_parity(tmp_path, """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
   vars:
-    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') }}"
+    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)MEMBER }}"
   module_defaults:
     COPY_ACTION:
       content: >-
-        {{ 'valid' if alias | type_debug == 'AnsibleUnsafeText'
-           and lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE') | type_debug == 'AnsibleUnsafeText'
+        {{ 'valid' if alias | type_debug == 'EXPECTED'
+           and query('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE', allow_unsafe=PLAIN)[0] | type_debug == 'EXPECTED'
            else missing | mandatory }}
   tasks: []
-""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("PLAIN", str(plain).lower()).replace("MEMBER", "[0]" if plain else "")
+       .replace("EXPECTED", "str" if plain else "AnsibleUnsafeText"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14"),
+                    reason="legacy defaults with qualified Ansible tests")
+@pytest.mark.parametrize("namespace", ["ansible.builtin", "ansible.legacy"])
+def test_legacy_setup_resolves_qualified_tests(tmp_path, namespace):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ 'valid' if 'foo' is NAMESPACE.match('f') else missing | mandatory }}"
+  tasks: []
+""".replace("NAMESPACE", namespace))
     assert recap[3] == "0"
 
 
