@@ -6279,6 +6279,8 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
+        if task.get("special") == "template" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _default_omit())
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -10102,7 +10104,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None, mapping_keys=None):
+                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None,
+                   template_modern=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -10133,24 +10136,19 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
             if templater is not None and (resolve_keys is None or key in resolve_keys):
+                materialize = template_modern
                 if isinstance(value, _PlayVarTemplate):
                     value = scope[key]
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    materialize = True
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    materialize = True
+                if resolve_keys is None and materialize:
+                    value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
-            if mapping_keys is not None and _has_omit_mapping_key(value):
-                packed = _pack_delegated_value(value)
-                if packed["undefined"] or packed.get("errors"):
-                    continue
-                safe[key] = packed["value"]
-                mapping_keys.extend(([key, *path], keys) for path, keys in packed["mapping_keys"])
-            elif metadata is not None:
+            if metadata is not None:
                 packed = _pack_delegated_value(value, preserve_scalars=True)
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
@@ -10286,6 +10284,8 @@ def agent_main():
         native_action = action == "synchronize" or missing_archive
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
+            if template_modern and ctx.get("omit") is _OMIT:
+                ctx["omit"] = _NATIVE_OMIT
         templater = rt.templater if action == "template" or native_action else None
         resolve_keys = None
         if native_action:
@@ -10306,7 +10306,8 @@ def agent_main():
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   metadata=var_metadata, template_metadata=template_metadata),
+                                   metadata=var_metadata, template_metadata=template_metadata,
+                                   template_modern=template_modern),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -10316,9 +10317,9 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
-        if template_modern and isinstance(dict.get(scope, "omit"), _Omit):
-            frame["vars"].pop("omit", None)
-            frame["template_builtin_omit"] = True
+        if action == "add_host" and _has_omit_mapping_key(args):
+            frame["inventory_args"] = _pack_delegated_value(args, preserve_scalars=True)
+            frame["args"] = None
         if missing_archive:
             frame["var_metadata"] = var_metadata
             host_metadata = {}
@@ -10377,6 +10378,8 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
+        if action == "add_host" and reply.get("inventory_result") is not None:
+            return _restore_agent_rescue_value(reply["inventory_result"])
         return reply.get("result", {})
 
     rt.unarchive_fallback_fn = _delegate

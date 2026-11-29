@@ -878,7 +878,13 @@ class StrategyModule(StrategyBase):
         return its raw module result (the agent re-emits the framed result)."""
         action = str(frame.get("action") or "").rsplit(".", 1)[-1]
         if action in ("add_host", "group_by"):
-            return self._run_inventory_action(action, frame, host, hv)
+            result = self._run_inventory_action(action, frame, host, hv)
+            if action == "add_host" and frame.get("inventory_args") is not None and reply is not None:
+                from ansiroll.runtime import _pack_delegated_value
+
+                reply["inventory_result"] = _pack_delegated_value(result, preserve_scalars=True)
+                return {}
+            return result
         if action == "include_vars":
             result = self._run_include_vars(frame)
             facts = result.pop("ansible_facts", None)
@@ -1304,14 +1310,6 @@ class StrategyModule(StrategyBase):
                 }},
             }
             job_vars = dict(frame.get("vars") or {})
-            if mapping_keys := frame.get("var_mapping_keys"):
-                from ansiroll.runtime import _restore_delegated_mapping_keys
-
-                _restore_delegated_mapping_keys(job_vars, mapping_keys)
-            if frame.get("template_builtin_omit"):
-                from ansiroll.runtime import _default_omit
-
-                job_vars["omit"] = _default_omit()
             template_vars = {}
             names = frame.get("lazy_template_vars") or ()
             metadata = frame.get("template_metadata") or {}
@@ -1418,6 +1416,8 @@ class StrategyModule(StrategyBase):
         """add_host / group_by mutate the controller's in-memory inventory;
         mirror the core action plugins + strategy result processing."""
         args = dict(frame.get("args") or {})
+        if action == "add_host" and frame.get("inventory_args") is not None:
+            args = self._restore_rescue_value(frame["inventory_args"])
         raw = args.pop("_raw_params", None)
         if isinstance(raw, dict):
             args.update(raw)
@@ -2688,7 +2688,7 @@ def _enable_private_rescue_task_vars(manager):
 
 
 def _hostvars_snapshot(hostvars, *, preserve_keys=False):
-    from ansiroll.runtime import _contains_typed_mapping_keys, _pack_delegated_value
+    from ansiroll.runtime import _contains_typed_mapping_keys, _has_omit_mapping_key, _pack_delegated_value
 
     if hostvars is None:
         return {}
@@ -2712,14 +2712,17 @@ def _hostvars_snapshot(hostvars, *, preserve_keys=False):
         for key in keys:
             if key in ("hostvars", "vars"):
                 continue
+            raw_value = raw.get(key) if isinstance(raw, dict) else None
             try:
-                value = source[key]
+                # Core can read an omit-keyed fact successfully while
+                # coercing its key into a string and collapsing two entries.
+                value = raw_value if preserve_keys and _has_omit_mapping_key(raw_value) else source[key]
                 if not preserve_keys or not _contains_typed_mapping_keys(value):
                     json.dumps(value, default=str)
             except Exception:
                 # Core can reject typed keys when reading a register. Keep
                 # raw data only when its ordinary source-host view failed.
-                value = raw.get(key) if isinstance(raw, dict) else None
+                value = raw_value
                 if not preserve_keys or not _contains_typed_mapping_keys(value):
                     continue
                 try:

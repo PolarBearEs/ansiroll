@@ -2038,7 +2038,7 @@ def test_delegated_template_alias_uses_agent_filters():
     assert sent["sequence"] == ["TASK"]
 
 
-def test_delegated_template_mapping_key_scan_does_not_resolve_lazy_values():
+def test_delegated_template_encodes_mapping_key_created_by_lazy_value_once():
     from ansiroll import runtime as runtime_mod
 
     runtime = Runtime({}, "", {})
@@ -2049,12 +2049,15 @@ def test_delegated_template_mapping_key_scan_does_not_resolve_lazy_values():
         return "call-%d" % len(calls)
 
     runtime.templater.env.globals["lookup"] = lookup
-    data = runtime_mod._LazyTplDict({"stamp": "{{ lookup('counting') }}"}, runtime, {})
-    mapping_keys = []
-    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, mapping_keys=mapping_keys)
-    assert sent == {"data": {"stamp": "call-1"}}
+    data = runtime_mod._LazyTplDict(
+        {"stamp": "{{ {omit: lookup('counting')} }}"}, runtime, {"omit": runtime_mod._NATIVE_OMIT})
+    metadata = {}
+    sent = runtime_mod._delegate_vars({"data": data}, runtime.templater, template_metadata=metadata,
+                                      template_modern=True)
+    assert sent == {"data": {"stamp": {"0": "call-1"}}}
     assert calls == ["counting"]
-    assert mapping_keys == []
+    value = runtime_mod._restore_delegated_mapping_keys(sent["data"], metadata["data"]["mapping_keys"])
+    assert value == {"stamp": {runtime_mod._NATIVE_OMIT: "call-1"}}
 
 
 def test_explicit_native_omit_blocks_gather_default_before_setup_default(monkeypatch):
