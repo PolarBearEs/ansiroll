@@ -440,8 +440,9 @@ def test_controller_lookup_names_combines_guards_before_an_authored_overflow_loo
     }
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["plain", "short-circuit"])
-def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(guarded):
+@pytest.mark.parametrize(("guarded", "prefix_count"), [(False, 6), (True, 6), (True, 7)],
+                         ids=["plain", "short-circuit", "short-circuit-overflow"])
+def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(guarded, prefix_count):
     from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
 
     prefix = "{% if pre_INDEX %}true and {% else %}(true) and {% endif %}"
@@ -451,7 +452,7 @@ def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(g
     first = prefix.replace("INDEX", "0")
     if guarded:
         first = first.replace("%}true and", "%}false and")
-    source = first + "".join(prefix.replace("INDEX", str(i)) for i in range(1, 6)) + term
+    source = first + "".join(prefix.replace("INDEX", str(i)) for i in range(1, prefix_count)) + term
     source += "".join(suffix.replace("INDEX", str(i)) for i in range(7))
     assert _controller_lookup_names(_lookup_expression_source(source)) == {
         "env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set(),
@@ -499,6 +500,19 @@ def test_controller_lookup_names_preserves_scoped_defaults(source):
     from ansiroll.loader import _controller_lookup_names
 
     assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"}, "config": set()}
+
+
+@pytest.mark.parametrize(("entries", "expected"), [
+    ("dynamic_key: 'unknown', 'chosen': VALUE", {"SYNTHETIC_MISS", "SYNTHETIC_SELECTED"}),
+    ("'chosen': VALUE, dynamic_key: 'unknown'", {"SYNTHETIC_MISS"}),
+], ids=["known-last", "computed-last"])
+def test_controller_lookup_names_respects_order_of_computed_mapping_keys(entries, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    template = """{% set options = {ENTRIES} %}
+        {{ lookup('env', 'SYNTHETIC_MISS', default=options['chosen']) }}"""
+    entries = entries.replace("VALUE", "\"{{ lookup('env', 'SYNTHETIC_SELECTED') }}\"")
+    assert _controller_lookup_names(template.replace("ENTRIES", entries)) == {"env": expected, "config": set()}
 
 
 def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():
@@ -553,32 +567,38 @@ def test_controller_lookup_names_drops_rebound_closure_values():
     assert _controller_lookup_names([rebound, stable]) == {"env": {"SYNTHETIC_STABLE"}, "config": set()}
 
 
-@pytest.mark.parametrize("caller", ["direct", "nested", "forwarded", "unused-forward"])
+@pytest.mark.parametrize("caller", ["direct", "nested", "forwarded", "forward-declared", "unused-forward",
+                                    "forward-shadowed"])
 @pytest.mark.parametrize("expand", [False, True], ids=["keyword", "kwargs"])
 def test_controller_lookup_names_recovers_macro_defaults_from_the_direct_call_scope(caller, expand):
     from ansiroll.loader import _controller_lookup_names
 
+    reader = "{% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', OPTION) }}{% endmacro %}"
+    forward = "{% macro forward() %}{{ read() }}{% endmacro %}"
+    macros = (forward, reader) if caller in ("forward-declared", "forward-shadowed") else (reader, forward)
     template = """{% set fallback = "{{ lookup('env', 'SYNTHETIC_STALE') }}" %}
-       {% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', OPTION) }}{% endmacro %}
-       {% macro forward() %}{{ read() }}{% endmacro %}
+       MACRO_DEFINITIONS
        {% set fallback = "{{ lookup('env', 'SYNTHETIC_OVERWRITTEN') }}" %}
        {% set fallback = "{{ lookup('env', 'SYNTHETIC_REACHED') }}" %}
        {% if false %}{% set fallback = "{{ lookup('env', 'SYNTHETIC_UNREACHABLE') }}" %}{% endif %}
        MACRO_INVOCATION
        {% set fallback = "{{ lookup('env', 'SYNTHETIC_AFTER_CALL') }}" %}"""
+    template = template.replace("MACRO_DEFINITIONS", "\n".join(macros))
     if expand:
         template = template.replace("OPTION", "**fallback").replace(
             '{% set fallback = "', '{% set fallback = {"default": "').replace(' }}" %}', ' }}"} %}')
     else:
         template = template.replace("OPTION", "default=fallback")
-    call = "{{ forward() }}" if caller == "forwarded" else "{{ read() }}"
+    call = "{{ forward() }}" if caller.startswith("forward") else "{{ read() }}"
+    if caller == "forward-shadowed":
+        call = "{% set read = 'not a macro' %}{{ forward() }}"
     if caller == "nested":
         call = """{% with fallback = "{{ lookup('env', 'SYNTHETIC_SHADOW') }}" %}{{ read() }}{% endwith %}"""
     elif caller == "unused-forward":
         call = ""
     template = template.replace("MACRO_INVOCATION", call)
     expected = {"SYNTHETIC_MISS"}
-    if call:
+    if call and caller != "forward-shadowed":
         expected.add("SYNTHETIC_REACHED")
     assert _controller_lookup_names(template) == {"env": expected, "config": set()}
 

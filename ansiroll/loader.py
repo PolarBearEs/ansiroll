@@ -18,6 +18,7 @@ from collections import deque
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache
+from itertools import product
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -1324,12 +1325,14 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     if -len(node.items) <= index < len(node.items):
                         pending.append((node.items[index], rest, decisions))
                 elif isinstance(node, nodes.Dict):
-                    pairs = [(literal_key(pair.key), pair.value) for pair in node.items]
-                    if all(key is not _UNRESOLVED_SELECTOR_KEY for key, _ in pairs):
-                        for key, value in reversed(pairs):
-                            if key == index:
-                                pending.append((value, rest, decisions))
-                                break
+                    for pair in reversed(node.items):
+                        key = literal_key(pair.key)
+                        if key is _UNRESOLVED_SELECTOR_KEY:
+                            # A later computed key may replace the earlier entry.
+                            break
+                        if key == index:
+                            pending.append((pair.value, rest, decisions))
+                            break
             elif containers and isinstance(node, (nodes.List, nodes.Tuple)):
                 pending.extend((item, (), decisions) for item in node.items)
             elif containers and isinstance(node, nodes.Dict):
@@ -1412,22 +1415,26 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 segments.append(((unknown, empty),))
         return combine(segments)
 
-    def bounded_projections(segments, truncated, *, required=frozenset()):
+    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False):
         # Limit viable prefixes at each step. Filtering a Cartesian product
         # after generation would still visit exponentially many conflicts.
         outputs = [("", required)]
         for choices in segments:
+            if spread:
+                # Extend every prior prefix before retrying any of them.
+                # Rotate the first choice to retain alternatives in this guard too.
+                candidates = ((prefix, choices[(index + rank) % len(choices)])
+                              for rank in range(len(choices)) for index, prefix in enumerate(outputs))
+            else:
+                candidates = product(outputs, choices)
             extended = {}
-            for prefix, decisions in outputs:
-                for suffix, required in choices:
-                    merged = merge_projection_decisions(decisions, required)
-                    if merged is not None:
-                        extended[prefix + suffix, merged] = None
-                        if len(extended) > 64:
-                            break
-                if len(extended) > 64:
-                    truncated.append(True)
-                    break
+            for (prefix, decisions), (suffix, required) in candidates:
+                merged = merge_projection_decisions(decisions, required)
+                if merged is not None:
+                    extended[prefix + suffix, merged] = None
+                    if len(extended) > 64:
+                        truncated.append(True)
+                        break
             outputs = list(extended)[:64]
         return outputs
 
@@ -1463,7 +1470,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
 
         def prefix_projections(index, seed):
             text, required = seed
-            prefixes = bounded_projections(segments[:index], [], required=required)
+            prefixes = bounded_projections(segments[:index], [], required=required, spread=True)
             # Alternate the ends so a late variant of an early guard can
             # enter the sample before suffix-only differences use the cap.
             for rank in range(len(prefixes)):

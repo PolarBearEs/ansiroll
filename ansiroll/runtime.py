@@ -500,13 +500,14 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
         if len(local_targets) != 1:
             return
         target, = local_targets
-        if not isinstance(target, nodes.Macro):
-            return
-        if None in targets:
-            if active_macro is not None:
-                # The enclosing closure is analyzed before it runs. Recheck
-                # this captured macro name at the actual outer call site.
-                forwarded_calls.setdefault(id(active_macro), []).append((call, target))
+        if active_macro is not None:
+            deferred = closure_bindings[id(active_macro)][0].get(call.node.name)
+            if target is deferred or (None in targets and isinstance(target, nodes.Macro)):
+                # The closure may call a macro defined or rebound later in
+                # its lexical scope. Resolve the name when the closure runs.
+                forwarded_calls.setdefault(id(active_macro), []).append(call)
+                return
+        if None in targets or not isinstance(target, nodes.Macro):
             return
         pending = [(call, target)]
         visited = set()
@@ -524,9 +525,12 @@ def _selector_scope(expression, variables, *, retain_mutable=False, lookup_input
             for name, binding in rebound.items():
                 binding.sources.update(definition.get(name, ()))
             record_macro_defaults(invocation, defaults)
-            for forwarded, callee in forwarded_calls.get(id(macro), ()):
-                if definition.get(forwarded.node.name) == {callee}:
-                    pending.append((forwarded, callee))
+            for forwarded in forwarded_calls.get(id(macro), ()):
+                callees = definition.get(forwarded.node.name, ())
+                if len(callees) == 1:
+                    callee, = callees
+                    if isinstance(callee, nodes.Macro):
+                        pending.append((forwarded, callee))
 
     def visit(node, names, top=None):
         if not lookup_inputs:
