@@ -30,11 +30,13 @@ import hashlib
 import re
 import shlex
 from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections.abc import Generator, ItemsView, KeysView, MappingView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
+from threading import local
 from numbers import Number
+from types import BuiltinMethodType, MethodType
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -3604,6 +3606,11 @@ def _type_name(value):
 
 
 def _type_debug(value):
+    if isinstance(value, _DeferredFileError):
+        return ("CapturedExceptionMarker" if value._undefined_exception is _CapturedTemplateError
+                else "UndefinedMarker")
+    if type(value) is _CapturedUndefined:
+        return jinja2.StrictUndefined.__name__
     if (not isinstance(value, _LegacyNativeUnsafeText)
             and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
@@ -3719,7 +3726,7 @@ def _native_output_value(value, plain_strings=False, seen=None):
     if id(original) in seen:
         return seen[id(original)][1]
     value = _concretize(value)
-    if isinstance(value, (KeysView, type({}.keys()))):
+    if isinstance(value, MappingView):
         value = list(value)
     if isinstance(value, (dict, _RawSnapshotMapping)):
         result = {
@@ -3777,12 +3784,19 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
+class _CapturedUndefined(jinja2.StrictUndefined):
+    def __repr__(self):
+        if getattr(_file_marker_context, "active", False):
+            self._fail_with_undefined_error()
+        return super().__repr__()
+
+
 def _captured(msg, *, missing=False):
     """An error captured as an Undefined: raises with `msg` when actually used
     (strict: even stringification raises), but inspectable via
     `ansible._protomatter.dump_object` (like Ansible 2.19's captured errors)."""
     error_type = jinja2.UndefinedError if missing else _CapturedTemplateError
-    return jinja2.StrictUndefined(hint=msg, exc=error_type)
+    return _CapturedUndefined(hint=msg, exc=error_type)
 
 
 def _raise_captured_template_error(value):
@@ -3803,6 +3817,9 @@ def _dump_object(v):
         msg = getattr(v, "_undefined_hint", None) or "undefined value"
         return {"exception": {"message": msg}}
     return {"value": v}
+
+
+_dump_object.accept_args_markers = True
 
 
 def _jinja_undef(hint=None):
@@ -4148,13 +4165,14 @@ def _resume_scoped_generator(generator, templater, converted):
     return (yield from _ScopedGenerator(generator, templater, converted))
 
 
-def _wrap_filter(fn):
+def _wrap_filter(fn, *, accept_args_markers=False):
     """Filter errors are captured, not raised (they surface when used)."""
     def wrapped(*a, **k):
         try:
             return fn(*a, **k)
         except Exception as e:
             return _captured_jinja_error(e)
+    wrapped.accept_args_markers = accept_args_markers
     return wrapped
 
 
@@ -4169,6 +4187,9 @@ def _undefined_hint(hint, obj, name):
         else:
             hint = "%s object has no element %r" % (type_name, name)
     return hint
+
+
+_file_marker_context = local()
 
 
 class _AnsirollUndefined(jinja2.ChainableUndefined):
@@ -4191,6 +4212,8 @@ class _AnsirollUndefined(jinja2.ChainableUndefined):
         self._fail_with_undefined_error()
 
     def __repr__(self):
+        if getattr(_file_marker_context, "active", False):
+            self._fail_with_undefined_error()
         if _core_at_least(2, 10) and not _core_at_least(2, 13):
             return "AnsibleUndefined"
         return jinja2.Undefined.__repr__(self)
@@ -4205,6 +4228,30 @@ class _StrictAnsirollUndefined(jinja2.StrictUndefined):
     def __init__(self, hint=None, obj=jinja2.utils.missing, name=None,
                  exc=jinja2.exceptions.UndefinedError):
         jinja2.StrictUndefined.__init__(self, _undefined_hint(hint, obj, name), obj, name, exc)
+
+
+class _DeferredFileError(_AnsirollUndefined):
+    def __repr__(self):
+        self._fail_with_undefined_error()
+
+
+def _deferred_file_error(error):
+    exception = type(error) if isinstance(error, jinja2.UndefinedError) else _CapturedTemplateError
+    return _DeferredFileError(hint=str(error), exc=exception)
+
+
+def _propagate_file_error(function):
+    if getattr(function, "accept_args_markers", False):
+        return function
+
+    @wraps(function)
+    def checked(*args, **kwargs):
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, _DeferredFileError):
+                return value
+        return function(*args, **kwargs)
+
+    return checked
 
 
 class _ConditionalName:
@@ -4279,7 +4326,11 @@ def _concat_file_output(nodes):
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
-    return "".join(map(str, _native_output_value(values)))
+    try:
+        return "".join(map(str, _native_output_value(values)))
+    except jinja2.UndefinedError as error:
+        # Jinja also concatenates intermediate buffers that may never be used.
+        return _deferred_file_error(error)
 
 
 def _native_file_text(value):
@@ -4373,6 +4424,80 @@ class _AnsirollContext(jinja2.runtime.Context):
 class _KeywordContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
+
+
+def _file_undefined(value):
+    if _is_undef(value) and not isinstance(value, _DeferredFileError):
+        # Markers from play variables and globals must also fail when seen
+        # through the Python repr of a file-template container.
+        return _DeferredFileError(hint=value._undefined_message, exc=value._undefined_exception)
+    return value
+
+
+def _file_update_source(mapping, source):
+    # Dict update consumes positional entries one at a time. A self-reference
+    # sees the entries already applied, unlike keyword arguments.
+    if isinstance(source, dict) and type(source).__iter__ is dict.__iter__:
+        if not any(value is mapping for value in dict.values(source)):
+            # Native dict-to-dict updates can reuse stored hashes.
+            return source
+        pairs = dict.items(source)
+    elif hasattr(source, "keys"):
+        keys = source.keys()
+        if type(keys) is not list:
+            keys = list(keys)
+        pairs = ((key, source[key]) for key in keys)
+    else:
+        pairs = source
+
+    def update_pairs():
+        for pair in pairs:
+            members = tuple(pair)
+            if len(members) == 2 and members[1] is mapping:
+                yield members[0], mapping.copy()
+            else:
+                yield members
+
+    return update_pairs()
+
+
+class _FileContext(_AnsirollContext):
+    def resolve_or_missing(self, key):
+        return _file_undefined(super().resolve_or_missing(key))
+
+    def call(__self, __obj, *args, **kwargs):
+        if _is_undef(__obj):
+            return _file_undefined(__obj)
+        templater = __self.environment._ansiroll_templater
+        lookup = (isinstance(__obj, MethodType) and __obj.__self__ is templater
+                  and (__obj.__func__ is _Templater._g_lookup or __obj.__func__ is _Templater._g_query))
+        if not (lookup or isinstance(__obj, jinja2.runtime.Macro) or __obj is _jinja_undef):
+            for arg in (*args, *kwargs.values()):
+                if _is_undef(arg):
+                    return _file_undefined(arg)
+        try:
+            if isinstance(__obj, BuiltinMethodType) and type(__obj.__self__) is dict:
+                mapping = __obj.__self__
+                if __obj.__name__ == "update" and len(args) <= 1:
+                    if any(value is mapping for value in kwargs.values()):
+                        snapshot = mapping.copy()
+                        kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}
+                    if args and args[0] is not mapping:
+                        args = (_file_update_source(mapping, args[0]),)
+                elif (__obj.__name__ == "setdefault" and len(args) == 2 and not kwargs
+                      and args[1] is mapping):
+                    args = (args[0], mapping.copy())
+            result = super().call(__obj, *args, **kwargs)
+        except jinja2.UndefinedError as error:
+            return _deferred_file_error(error)
+        if isinstance(result, MappingView) and not isinstance(result, (_DeferredVarItems, _DeferredVarValues)):
+            try:
+                # Snapshot the entries without copying the members. A
+                # captured view can outlive a mutation of one of its values.
+                return [_file_undefined(member) for member in result]
+            except Exception as error:
+                return _deferred_file_error(error)
+        return _file_undefined(result)
 
 
 class _PluginDict(dict):
@@ -4531,7 +4656,8 @@ class _Templater:
             self.env.tests[name] = _preserve_captured_errors(self.env.tests[name])
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
-            self.env.filters.setdefault(fname, _wrap_filter(func))
+            self.env.filters.setdefault(
+                fname, _wrap_filter(func, accept_args_markers=func in (_f_ternary, _f_mandatory)))
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4674,6 +4800,7 @@ class _Templater:
 
     def register_plugins(self, plugins):
         """Load baked role/playbook-adjacent Jinja plugin sources."""
+        registered = False
         for p in (plugins or []):
             kind, name, source = p.get("kind"), p.get("name"), p.get("source")
             if kind == "lookup":
@@ -4694,12 +4821,26 @@ class _Templater:
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
-                    getattr(fn, "accept_args_markers", None)
+                    accept_args_markers = bool(getattr(fn, "accept_args_markers", False))
                 except Exception as e:
                     self._plugin_errors[kind][pname] = str(e)
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
-                target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if kind == "filter":
+                    wrapped = _wrap_filter(wrapped, accept_args_markers=accept_args_markers)
+                else:
+                    wrapped.accept_args_markers = accept_args_markers
+                target[pname] = wrapped
+                registered = True
+        if registered:
+            # A later play can replace plugins in the same agent. Recompile
+            # native file templates that captured the earlier registration.
+            stale = {env for key, env in self._file_environments.items() if key[-1]}
+            if stale:
+                self._file_environments = {k: v for k, v in self._file_environments.items() if v not in stale}
+                self._template_cache = {k: v for k, v in self._template_cache.items() if v.environment not in stale}
+                self._expr_cache = {k: v for k, v in self._expr_cache.items() if k[1] not in stale}
+                self._condition_list_cache = {k: v for k, v in self._condition_list_cache.items() if k[1] not in stale}
 
     def _plugin_lookup(self, name, args, kwargs):
         """Run a baked lookup plugin; errors come back captured."""
@@ -4840,6 +4981,10 @@ class _Templater:
         alias = previous_interpolation is not None and isinstance(text, (_TaskVarTemplate, _PlayVarTemplate))
         if alias:
             self._untrusted_task_interpolation = False
+        native_file = file_newline is not None and not _legacy_templating()
+        if native_file:
+            previous_file_marker = getattr(_file_marker_context, "active", False)
+            _file_marker_context.active = True
         try:
             # A Python plugin can read an alias that starts a nested template.
             # Its Jinja expressions still need lazy hostvars entries.
@@ -4857,6 +5002,8 @@ class _Templater:
                 else:
                     self._observe_untrusted(result)
         finally:
+            if native_file:
+                _file_marker_context.active = previous_file_marker
             if alias:
                 self._untrusted_task_interpolation |= previous_interpolation
             # A nested render (a lazily templated variable, a lookup term)
@@ -5115,6 +5262,12 @@ class _Templater:
                 for option, value in settings.items():
                     setattr(file_env, option, value)
                 if native_file:
+                    file_env.context_class = _FileContext
+                    file_env.undefined = _DeferredFileError
+                    file_env.tests = ChainMap({
+                        name: _propagate_file_error(function) for name, function in env.tests.items()
+                        if name not in ("defined", "undefined", "filter", "test")
+                    }, env.tests)
                     file_env.code_generator_class = _ConditionalFileCodeGenerator if lazy_names else _FileCodeGenerator
                     file_env.concat = _concat_file_output
                     file_env.finalize = _concretize
@@ -5124,6 +5277,10 @@ class _Templater:
                     first = jinja2.filters.FILTERS["first"]
                     if env.filters.get("first") is first:
                         file_filters["first"] = wraps(first)(_wrap_filter(first))
+                    file_filters = {
+                        name: _propagate_file_error(file_filters.get(name, function))
+                        for name, function in env.filters.items() if name not in ("default", "d", "type_debug")
+                    }
                     file_env.filters = ChainMap(file_filters, env.filters)
                     file_env._ansiroll_concat_expression = _concat_file_expression
                 self._file_environments[key] = file_env

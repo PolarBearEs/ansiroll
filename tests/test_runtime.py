@@ -1676,6 +1676,252 @@ def test_template_does_not_repeat_lookup_after_a_render_error(text):
     assert calls == ["source"]
 
 
+@pytest.mark.parametrize("version", ["2.18.20", "2.21.1"])
+def test_inline_undef_keeps_strict_undefined_type_name(monkeypatch, version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    templater = Runtime({}, "", {}).templater
+    assert templater.render_string("{{ undef() | type_debug }}", {}) == "StrictUndefined"
+
+
+@pytest.mark.parametrize("alias,format_expression,message", [
+    ("{{ [missing] }}", "{'mode': nested_alias}.values().copy()", "missing"),
+    ("{{ {'key': [missing]} }}", "{'mode': nested_alias}.items().copy()", "missing"),
+    ("{{ [undef(123)] }}", "{'mode': nested_alias}.values().copy()", "hint argument"),
+])
+def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, format_expression, message):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    result = templater.render_string(
+        "{{ '%r' % " + format_expression + " }}", {"nested_alias": alias}, file_newline="\n")
+    assert runtime._is_undef(result)
+    assert message in result._undefined_message
+
+    unused = "{% set view = {'mode': nested_alias}.values() %}{{ view | length }}"
+    assert templater.render_string(unused, {"nested_alias": alias}, file_newline="\n") == 1
+
+
+def test_modern_file_calls_do_not_compare_custom_callables(monkeypatch):
+    from ansiroll import runtime
+
+    class Callable:
+        def __call__(self):
+            return "called"
+
+        def __eq__(self, other):
+            raise TypeError("callable equality is undefined")
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    templater.env.filters["make_callable"] = lambda value: Callable()
+    assert templater.render_string("{{ (0 | make_callable)() }}", {}, file_newline="\n") == "called"
+
+
+def test_modern_file_view_preserves_mutable_member_with_undefined(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    text = (
+        "{% set saved = {'mode': nested_alias}.values() | list %}"
+        "{% set _ = nested_alias.append('later') %}"
+        "{{ saved[0][-1] | default('safe') }}"
+    )
+    assert templater.render_string(text, {"nested_alias": "{{ [missing] }}"}, file_newline="\n") == "later"
+
+
+def test_modern_file_view_does_not_visit_shared_nested_values(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    seen = []
+    original = runtime._file_undefined
+
+    def file_undefined(value):
+        if type(value) is int:
+            seen.append(value)
+        return original(value)
+
+    monkeypatch.setattr(runtime, "_file_undefined", file_undefined)
+    text = (
+        "{% set ns = namespace(x=[0]) %}"
+        "{% for _ in range(5) %}{% set ns.x = [ns.x, ns.x] %}{% endfor %}"
+        "{{ {'x': ns.x}.values() | length }}"
+    )
+    assert templater.render_string(text, {}, file_newline="\n") == 1
+    assert not seen
+
+
+def test_modern_file_update_preserves_native_dict_subclass_reads(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class StoredValues(dict):
+        def __getitem__(self, key):
+            return "overridden"
+
+    source = StoredValues(mode="stored")
+    assert templater.render_string(
+        "{% set data = {} %}{% set _ = data.update(source) %}{{ data.mode }}",
+        {"source": source}, file_newline="\n") == "stored"
+
+
+def test_modern_file_update_snapshots_keywords_before_reading_positional_keys(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Source:
+        def __init__(self, destination):
+            self.destination = destination
+
+        def keys(self):
+            self.destination["touched"] = True
+            return ["mode"]
+
+        def __getitem__(self, key):
+            return "ready"
+
+    templater.env.globals["make_source"] = Source
+    text = ("{% set data = {} %}{% set _ = data.update(make_source(data), before=data) %}"
+            "{{ [data.before, data.mode, data.touched] }}")
+    assert templater.render_string(text, {}, file_newline="\n") == [{}, "ready", True]
+
+
+def test_modern_file_update_preserves_entries_appended_to_a_key_list(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Source:
+        def __init__(self):
+            self.names = ["first"]
+
+        def keys(self):
+            return self.names
+
+        def __getitem__(self, key):
+            if key == "first":
+                self.names.append("second")
+            return key
+
+    expected = {}
+    expected.update(Source())
+    templater.env.globals["make_source"] = Source
+    text = "{% set data = {} %}{% set _ = data.update(make_source()) %}{{ data }}"
+    assert templater.render_string(text, {}, file_newline="\n") == expected
+
+
+def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class StatefulPair:
+        attempts = 0
+
+        def __iter__(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TypeError("pair is unavailable on the first read")
+            return iter(("mode", "ready"))
+
+    pair = StatefulPair()
+    with pytest.raises(TypeError, match="pair is unavailable on the first read"):
+        templater.render_string(
+            "{% set data = {} %}{% set _ = data.update([pair]) %}{{ data }}",
+            {"pair": pair}, file_newline="\n")
+    assert pair.attempts == 1
+
+
+def test_modern_file_update_reuses_native_dict_key_hashes(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Key:
+        calls = 0
+
+        def __hash__(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise TypeError("key cannot be hashed twice")
+            return 42
+
+    key = Key()
+    source = {key: "stored"}
+    templater.env.globals["fixture_source"] = lambda: source
+    assert templater.render_string(
+        "{% set data = {} %}{% set _ = data.update(fixture_source()) %}{{ data.values() | first }}",
+        {}, file_newline="\n") == "stored"
+    assert key.calls == 1
+
+
+def test_modern_file_dump_object_accepts_error_markers(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+    text = "{{ (undef(123) | ansible._protomatter.dump_object).exception is defined }}"
+    assert templater.render_string(text, {}, file_newline="\n") is True
+
+
+def test_modern_file_templates_use_current_marker_aware_plugins(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    def register(label):
+        templater.register_plugins([
+            {"kind": "filter", "name": "choose", "source": """
+def choose(value, unused=None):
+    return value + %r
+
+choose.accept_args_markers = True
+
+class FilterModule:
+    def filters(self):
+        return {"choose": choose}
+""" % label},
+            {"kind": "test", "name": "matches", "source": """
+from jinja2 import Undefined
+
+class HandlesMarker:
+    accept_args_markers = True
+
+    def __call__(self, value):
+        return isinstance(value, Undefined)
+
+class TestModule:
+    def tests(self):
+        return {"matches": lambda value: value == %r, "handles_marker": HandlesMarker()}
+""" % label},
+        ])
+
+    register("first")
+    bare = "{{ '' | choose(missing) }}"
+    block = "{% if 'first' is matches %}{{ '' | choose }}{% endif %}"
+    assert templater.render_string(bare, {}, file_newline="\n") == "first"
+    assert templater.render_string(block, {}, file_newline="\n") == "first"
+    assert templater.render_string("{{ missing is handles_marker }}", {}, file_newline="\n") is True
+
+    register("second")
+    assert templater.render_string(bare, {}, file_newline="\n") == "second"
+    assert templater.render_string(block, {}, file_newline="\n") is None
+    assert templater.render_string("now {{ '' | choose }}", {}, file_newline="\n") == "now second"
+
+
 @pytest.mark.parametrize("plugin,expression", [
     ("filter", "'x' | broken"),
     ("test", "'x' is broken"),

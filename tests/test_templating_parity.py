@@ -2434,6 +2434,118 @@ def test_template_file_serializes_nested_markup_as_text(tmp_path):
     assert output.read_bytes() == b"['{{ placeholder }}', '&lt;x&gt;']"
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern mapping-view finalization")
+def test_modern_template_file_mapping_views(tmp_path):
+    successful = {
+        "keys": ("{{ data.keys() }}", b"['mode']"),
+        "marker_type": ("{{ dict(mode=missing_member).items() | type_debug }}", b"UndefinedMarker"),
+        "unused_filter_branch": ("{{ true | ternary('ready', missing_member) }}", b"ready"),
+        "items": ("{{ dict(mode='ready').items() }}", b"[['mode', 'ready']]"),
+        "mixed_values": ("prefix {{ dict(mode='ready').values() }}\n", b"prefix ['ready']\n"),
+        "nested_items": ("{{ [dict(mode='ready').items()] }}", b"[[['mode', 'ready']]]"),
+        "items_alias": ("{{ good_alias }}", b"[['mode', 'ready']]"),
+        "omit": ("{{ [dict(mode=omit).items(), dict(mode=omit).values()] }}", b"[[['mode']], []]"),
+        "snapshot": (
+            "{% set data = dict(mode='ready') %}{% set view = data.items() %}"
+            "{% set _ = data.update(extra='later') %}{{ view }}", b"[['mode', 'ready']]",
+        ),
+        "self_update": (
+            "{% set d = {} %}{% set _ = d.update({'loop': d}) %}{{ d.items() }}",
+            b"[['loop', {}]]",
+        ),
+        "keyword_self_update": (
+            "{% set d = {'mode': 'ready'} %}{% set _ = d.update(wrapped=d) %}{{ d.items() }}",
+            b"[['mode', 'ready'], ['wrapped', {'mode': 'ready'}]]",
+        ),
+        "ordered_self_update": (
+            "{% set d = {} %}{% set _ = d.update({'first': 1, 'loop': d}, last=d) %}{{ d.items() }}",
+            b"[['first', 1], ['loop', {'first': 1}], ['last', {}]]",
+        ),
+        "pair_self_update": (
+            "{% set d = {} %}{% set _ = d.update([('first', 1), ('loop', d)]) %}{{ d.items() }}",
+            b"[['first', 1], ['loop', {'first': 1}]]",
+        ),
+        "self_setdefault": (
+            "{% set d = {'first': 1} %}{% set old = d.setdefault('first', d) %}"
+            "{% set new = d.setdefault('loop', d) %}{{ [old, new, d.items()] }}",
+            b"[1, {'first': 1}, [['first', 1], ['loop', {'first': 1}]]]",
+        ),
+        "unused_member": ("{% set view = {'mode': missing_member}.items() %}{{ view | length }}", b"1"),
+        "unused_hard_error": ("{% set unused = vars.items() %}static", b"static"),
+        "unused_buffer": (
+            "{% set unused %}prefix {{ {'mode': missing_member}.items() }}{% endset %}"
+            "{% macro buffered() %}prefix {{ {'mode': missing_member}.values() }}{% endmacro %}"
+            "{{ buffered().missing_attr | default('macro') }} "
+            "{{ dict(mode=missing_member).keys() | default('default') }}", b"macro default",
+        ),
+        "undefined_default": (
+            "{% set unused = dict(mode=undef(123)).keys() %}"
+            "{{ dict(mode=undef()).items() | default('ready') }}", b"ready",
+        ),
+        "inspect_error": ("{{ (undef(123) | ansible._protomatter.dump_object).exception is defined }}", b"True"),
+    }
+    rejected = {
+        "undefined_call": "{{ dict(mode=missing_member).keys() }}",
+        "used_filter_branch": "{{ false | ternary('ready', missing_member) }}",
+        "undefined_copy": "{{ {'mode': missing_member}.values().copy() | string }}",
+        "undefined_external_repr": "{{ '%r' % {'mode': undef(123)}.values().copy() }}",
+        "undefined_item_repr": "{{ '%r' % {'mode': undef()}.items().copy() }}",
+        "undefined_alias_repr": "{{ '%r' % {'mode': missing_alias}.values().copy() }}",
+        "undefined_nested_repr": "{{ '%r' % {'mode': [undef()]}.values().copy() }}",
+        "undefined_nested_alias_repr": "{{ '%r' % {'mode': nested_alias}.values().copy() }}",
+        "undefined_dict_items": "{{ dict(mode=missing_member).items() }}",
+        "hard_error": "{{ dict(mode=undef(123)).keys() | default('ready') }}",
+        "invalid_undef_hint": "{{ undef(missing_member) | default('ready') }}",
+        "undefined_item": "{{ {'mode': missing_member}.items() }}",
+        "undefined_value": "{{ {'mode': missing_member}.values() }}",
+        "undefined_nested_item": "{{ [{'mode': missing_member}.items()] }}",
+        "undefined_mixed_value": "prefix {{ {'mode': [missing_member]}.values() }}\n",
+        "undefined_alias": "{{ bad_alias }}",
+        "discarded_argument": "{{ dict(mode='ready').get('mode', mode_factory()) }}",
+        "buffer_test": "{% set x %}prefix {{ missing }}{% endset %}{{ x is string }}",
+        "buffer_filter": "{% set x %}prefix {{ missing }}{% endset %}{{ [1] | batch(1, x) | list }}",
+        "buffer_repr": "{% set x %}prefix {{ undef(123) }}{% endset %}{{ '%r' % [x] }}",
+        "undefined_buffer": "{% set captured %}prefix {{ {'mode': missing_member}.items() }}{% endset %}{{ captured }}",
+    }
+    sources = {name: source for name, (source, _) in successful.items()}
+    sources.update(rejected)
+    play = {
+        "hosts": "localhost",
+        "gather_facts": False,
+        "vars": {
+            "data": {"mode": "{{ missing_member }}"},
+            "demo": "ready",
+            "broken": "prefix {{ dict(vars.demo) }}",
+            "good_alias": "{{ dict(mode='ready').items() }}",
+            "missing_alias": "{{ absent_alias_value }}",
+            "nested_alias": "{{ {'data': [missing_member]} }}",
+            "bad_alias": "{{ {'mode': missing_member}.items() }}",
+        },
+        "tasks": [
+            {"name": name, "template": {"src": name + ".j2", "dest": str(tmp_path / name)},
+             "ignore_errors": name in rejected}
+            for name in sources
+        ],
+    }
+    path = _write(tmp_path, json.dumps([play]), {name + ".j2": source for name, source in sources.items()})
+    for name in rejected:
+        (tmp_path / name).write_bytes(b"existing content\n")
+
+    def render_and_check(render):
+        summary = render(path, tmp_path)
+        assert summary[1][6] == str(len(rejected))
+        for name, (_, expected) in successful.items():
+            output = tmp_path / name
+            assert output.read_bytes() == expected, name
+            output.unlink()
+        for name in rejected:
+            assert (tmp_path / name).read_bytes() == b"existing content\n", name
+        return summary
+
+    native = render_and_check(_ansible)
+    assert render_and_check(_ansiroll) == native
+
+
 @pytest.mark.parametrize(("task_options", "header"), [
     ("", 'trim_blocks: "False"'),
     ("", 'newline_sequence: "X"'),
