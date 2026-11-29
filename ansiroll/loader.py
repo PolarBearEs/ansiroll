@@ -4079,12 +4079,12 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
     if not _visible_below(tree_root, root):
         return False
     tree_info = None
-    if _ROLE_DIRECTORY_SEARCH_FLAG is None and os.path.abspath(tree_dir) == tree_root:
-        # os.walk already reads the fixed tree directory. Open ordinary
-        # candidates from there when opening its searchable ancestors for
-        # reading is unavailable. Verify the anchor and payload identities.
+    if _ROLE_DIRECTORY_SEARCH_FLAG is None:
+        # os.walk already reads the fixed tree directory. Open contained
+        # candidates from its canonical path if ancestors are only searchable.
+        # The original spelling must still identify the opened directory.
         try:
-            tree_info = os.stat(tree_dir, follow_symlinks=False)
+            tree_info = os.stat(tree_dir)
         except OSError:
             return False
     pattern = re.compile(".*".join(re.escape(part) for part in _JINJA_RE.split(src)) + r"\Z", re.S)
@@ -4110,8 +4110,9 @@ def _bake_absolute_tree(node, src, basedir, with_meta, *, newline=None):
             try:
                 opener = _open_linked_role_source
                 selected = None
-                if tree_info is not None and os.path.abspath(path) == resolved and _visible_below(resolved, tree_root):
-                    selected = os.stat(path, follow_symlinks=False)
+                if tree_info is not None and _visible_below(resolved, tree_root):
+                    # Match the candidate selected through the authored path.
+                    selected = os.stat(path)
                     opener = partial(opener, anchor=tree_root, anchor_info=tree_info)
                 with _checked_role_source(resolved, opener=opener) as (fh, st):
                     if selected is not None and not os.path.samestat(selected, st):

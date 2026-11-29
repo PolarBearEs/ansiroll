@@ -985,7 +985,7 @@ def test_baked_source_checks_descriptor_type_before_reading(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("changed", [None, "directory", "source"])
-@pytest.mark.parametrize("spelling", ["", "/."], ids=["canonical", "dot"])
+@pytest.mark.parametrize("spelling", ["canonical", "dot", "linked-file", "linked-tree"])
 def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, monkeypatch, changed, spelling):
     import errno
 
@@ -994,7 +994,17 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
     anchor = tmp_path / "search-only" / "templates"
     anchor.mkdir(parents=True)
     source = anchor / "app.j2"
-    source.write_text("ordinary fixture")
+    if spelling == "linked-file":
+        target = anchor / "payload.txt"
+        target.write_text("ordinary fixture")
+        source.symlink_to(target.name)
+    else:
+        source.write_text("ordinary fixture")
+    if spelling == "linked-tree":
+        logical_tree = anchor.with_name("alias")
+        logical_tree.symlink_to(anchor.name, target_is_directory=True)
+    else:
+        logical_tree = anchor
     checks = {"directory": anchor.stat(), "source": source.stat()}
     original_open, original_fstat = os.open, os.fstat
 
@@ -1013,7 +1023,7 @@ def test_baked_absolute_tree_can_anchor_below_search_only_ancestor(tmp_path, mon
     monkeypatch.setattr(os, "open", open_search_only)
     monkeypatch.setattr(os, "fstat", fstat_descriptor)
     node = {"action": "template"}
-    prefix = str(anchor) + spelling + "/"
+    prefix = str(logical_tree) + ("/./" if spelling == "dot" else "/")
     assert loader._bake_absolute_tree(node, prefix + "{{ selection }}.j2", str(tmp_path), True)
     baked = node["_baked"][prefix + source.name]
     if changed is None:
