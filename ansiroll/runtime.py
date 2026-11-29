@@ -74,6 +74,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
 
 
@@ -99,7 +100,8 @@ def _vars_snapshot(ctx):
     excluded = {"vars", "__ansiroll_controller_config", "__ansiroll_controller_env",
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
-                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE}
+                _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
+                _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -1188,12 +1190,13 @@ class _LoopItemResult(dict):
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
+    executor_fields = getattr(result, "executor_fields", ())
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
+        projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        executor_fields = getattr(result, "executor_fields", ())
         projected = {**result, **{key: value for key, value in bindings.items()
                                  if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
         projected.update(getattr(result, "module_fields", {}))
@@ -3982,6 +3985,17 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+class _AnsirollTemplate(jinja2.Template):
+    def new_context(self, vars=None, shared=False, locals=None):
+        # Ansible through 2.14 can bind a typed loop index. Jinja's
+        # default context constructor unpacks the mapping as keywords.
+        if (not shared and vars and not _core_at_least(2, 15)
+                and any(not isinstance(key, str) for key in vars)):
+            vars = {**self.globals, **vars}
+            shared = True
+        return super().new_context(vars, shared, locals)
+
+
 class _Templater:
     """Thin wrapper over the Jinja2 runtime."""
 
@@ -4012,6 +4026,7 @@ class _Templater:
         )
         self.env.context_class = _AnsirollContext
         self.env.code_generator_class = _AnsirollCodeGenerator
+        self.env.template_class = _AnsirollTemplate
         self.env._ansiroll_templater = self
         self._resolving = []        # variable templates being rendered (cycles)
         self._runtime = None        # bound by Runtime for lazy containers
@@ -4359,7 +4374,7 @@ class _Templater:
             previous = self._untrusted_task_interpolation
             self._untrusted_task_interpolation = False
             try:
-                value = _concretize(expression(**ctx))
+                value = _concretize(expression(ctx))
                 if self._untrusted_task_interpolation and isinstance(value, (str, dict, list, tuple)):
                     value = self._observe_derived_value(_mark_unsafe(value, condition_text=True), ctx)
                 return value
@@ -4538,6 +4553,7 @@ class _Templater:
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
         stripped = text.strip()
         check_mode_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        legacy_loop_control = (file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE) and _legacy_templating())
         native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
@@ -4585,7 +4601,8 @@ class _Templater:
         legacy_bare = native_bare = False
         if expr is not None:
             try:
-                legacy_bare = file_newline is None and check_mode_template is None and _legacy_templating()
+                legacy_bare = (file_newline is None and (check_mode_template is None or legacy_loop_control)
+                               and _legacy_templating())
                 if legacy_bare and text != stripped:
                     tokens = list(env.lex(text))
                     # Core's lexer drops one final newline before concatenation.
@@ -4615,14 +4632,14 @@ class _Templater:
                     previous_unsafe = self._native_inline_unsafe
                     self._native_inline_unsafe = False
                     try:
-                        result = compiled(**ctx)
+                        result = compiled(ctx)
                         if self._native_inline_unsafe and isinstance(result, _LegacyNativeText):
                             result = _LegacyNativeUnsafeText(result)
                     finally:
                         self._native_inline_unsafe = (None if previous_unsafe is None
                                                      else previous_unsafe or self._native_inline_unsafe)
                 else:
-                    result = compiled(**ctx)
+                    result = compiled(ctx)
             except Exception as e:
                 # Capture evaluation errors without replaying lookups.
                 return _captured_jinja_error(e, syntax=isinstance(e, jinja2.TemplateSyntaxError))
@@ -4637,9 +4654,9 @@ class _Templater:
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
-                    result = _concat_keyword_segments(tmpl.generate(**ctx))
+                    result = _concat_keyword_segments(tmpl.generate(ctx))
                 else:
-                    result = tmpl.render(**ctx)
+                    result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
                 return _captured_jinja_error(
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
@@ -4652,7 +4669,8 @@ class _Templater:
             result = _concretize(result)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
-            if native_bare:
+            if native_bare or (legacy_loop_control and expr is None
+                               and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
             if _legacy_non_native(ctx) and _contains_datetime_value(result):
                 result = str(_fail_on_undef(result, allow_missing=not _core_at_least(2, 13)))
@@ -4711,7 +4729,7 @@ class _Templater:
                     env = self._strict_env if strict else self.env
                 compiled = env.compile_expression(expr, undefined_to_none=False)
                 self._expr_cache[expr_key] = compiled
-            return compiled(**ctx)
+            return compiled(ctx)
         finally:
             self._current_ctx = previous
 
@@ -5248,8 +5266,11 @@ class Runtime:
                     emitted_result = _loop_item_result(result, public_loop_item)
                     if loop_label is not _NO_LOOP_LABEL:
                         emitted_result.setdefault("_ansible_item_label", loop_label)
-                elif _core_at_least(2, 21) and getattr(result, "executor_fields", None):
-                    executor_fields = {key: result[key] for key in sorted(result.executor_fields)}
+                elif getattr(result, "executor_fields", None):
+                    fields = result.executor_fields
+                    if not _core_at_least(2, 21):
+                        fields = fields & {"failed", "msg"}
+                    executor_fields = {key: result[key] for key in sorted(fields)}
                     emitted_result = {key: value for key, value in result.items() if key not in executor_fields}
                     emitted_result.update(result.module_fields)
             elif node.get("loop") is not None:
@@ -6490,12 +6511,12 @@ class Runtime:
 
     def _resolve_loop_index_var(self, source, ctx):
         try:
-            name = _fail_on_undef(self.template(source, self._check_mode_template_context(ctx), strict=True))
+            name = _fail_on_undef(self.template(source, self._loop_control_template_context(ctx), strict=True))
         except jinja2.UndefinedError as ex:
             if _core_at_least(2, 19):
                 raise ValueError("Error processing keyword 'index_var': %s" % ex)
             raise
-        if name is None or not _core_at_least(2, 14):
+        if name is None or not _core_at_least(2, 15):
             return name
         if (isinstance(name, _Omit) or name is _KEYWORD_OMIT
                 or (not _core_at_least(2, 19) and name == self._legacy_omit_token)):
@@ -6511,6 +6532,11 @@ class Runtime:
             raise ValueError("Invalid 'index_var': Invalid variable name %r." % name)
         return name
 
+    def _loop_control_template_context(self, ctx):
+        ctx = self._check_mode_template_context(ctx)
+        ctx[_LOOP_CONTROL_TEMPLATE] = True
+        return ctx
+
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
         agg = {"changed": False, "failed": False, "msg": "All items completed"}
         item_results = []
@@ -6521,6 +6547,19 @@ class Runtime:
         if items and task.get("index_var") is not None:
             loop_task = dict(task, index_var=self._resolve_loop_index_var(task["index_var"], base_ctx))
         loop_var = self._loop_var_name(task, base_ctx) if items else None
+        index_var = loop_task.get("index_var") if items else None
+        if index_var and _core_at_least(2, 21) and self.on_warning and not task.get("no_log"):
+            if index_var in base_ctx:
+                conflict = "already in use"
+            elif index_var in ("ansible_index_var", "ansible_loop", "ansible_loop_var"):
+                conflict = "reserved"
+            elif index_var == loop_var:
+                conflict = "used more than once"
+            else:
+                conflict = None
+            if conflict:
+                self.on_warning("The variable %r is %s. Set loop_control.index_var to a different name."
+                                % (index_var, conflict))
         metadata_flags = self._loop_metadata_flags(task, base_ctx) if items else None
         label_source = task.get("loop_label")
         modern_labels = _core_at_least(2, 21)
@@ -6566,17 +6605,19 @@ class Runtime:
                                     **_normalized_facts(facts, preserve_local=True),
                                 }
                 aggregate_no_log = aggregate_no_log or no_log
-                loop_label = _NO_LOOP_LABEL
+                loop_label = (loop_vars[loop_var] if label_source is None and loop_var == index_var else _NO_LOOP_LABEL)
                 if label_source is not None:
-                    label_ctx = dict(ctx)
+                    label_ctx = self._loop_control_template_context(ctx)
                     if task.get("register"):
                         label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
                         loop_label = _fail_on_undef(self.template(
                             label_source, label_ctx, strict=modern_labels, comment_only=True
                         ))
-                        if modern_labels and isinstance(loop_label, _Omit):
+                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
                             raise ValueError("A template was resolved to an Omit scalar.")
+                        if _core_at_least(2, 19):
+                            loop_label = _setup_omit(loop_label)
                         if not modern_labels:
                             res["_ansible_item_label"] = loop_label
                     except Exception as ex:
@@ -6589,7 +6630,10 @@ class Runtime:
                             if not no_log:
                                 self.on_warning(message)
                         elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
-                            res.update(failed=True, msg="Failed to template loop_control.label: %s" % ex)
+                            if not isinstance(res, _ExecutorResult):
+                                res = _ExecutorResult(res)
+                            res.set_executor_field("failed", True)
+                            res.set_executor_field("msg", "Failed to template loop_control.label: %s" % ex)
                             legacy_label_failed = True
                             agg["failed"] = True
                             failed_items_ignored = failed_items_ignored and ignore

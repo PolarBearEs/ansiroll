@@ -2477,6 +2477,126 @@ def test_tree_shake_preserves_ordinary_comment_only_loop_controls(tmp_path):
     assert _summary(proc.stdout)[0] == ["index=0"]
 
 
+@pytest.mark.parametrize("freeze", [False, True], ids=["tree-shake", "freeze"])
+def test_compiler_keeps_conditions_that_read_dynamic_loop_index(tmp_path, freeze):
+    condition = "alias == 0" if freeze else "position == 0"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    position: -1
+    alias: '{{ position }}'
+  tasks:
+    - block:
+        - debug: {msg: "index={{ position }}"}
+          loop: [one, two]
+          loop_control:
+            index_var: "{{ 'position' }}"
+      when: CONDITION
+""".replace("CONDITION", condition))
+    source, _ = compile_playbook(str(path), freeze_playbook_vars=freeze, tree_shake=not freeze,
+                                 extra_vars={} if freeze else {"position": -1})
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _summary(proc.stdout, proc.stderr) == _ansible(path, tmp_path)
+
+
+@pytest.mark.parametrize("source", ["23", "'{{ authored_index }}'"])
+def test_ordinary_loop_keeps_typed_index_until_core_215(tmp_path, source):
+    if Version(__version__) >= Version("2.21"):
+        pytest.skip("Core 2.21 requires identifiers")
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    authored_index: 23
+  tasks:
+    - set_fact:
+        observed_index: "{{ ansible_index_var | type_debug }}={{ ansible_index_var }}"
+      loop: [one]
+      loop_control:
+        index_var: INDEX
+    - debug: {msg: "{{ observed_index }}"}
+""".replace("INDEX", source))
+    assert messages == ["int=23" if Version(__version__) < Version("2.15") else "str=23"]
+
+
+@pytest.mark.skipif(not Version("2.15") <= Version(__version__) < Version("2.19"),
+                    reason="legacy native Core stringifies index names after conversion")
+def test_ordinary_loop_finalizes_native_index_name(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "index={{ ansible_index_var }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ '[1,2]' }}"
+""")
+    assert messages == ["index=[1, 2]"]
+
+
+@pytest.mark.skipif(Version(__version__) < Version("2.21"), reason="modern loop metadata")
+def test_ordinary_loop_uses_live_implicit_label_and_warns_on_collision(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "item={{ item }}"}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'item' }}"
+""")
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=0)" in proc.stdout
+        assert "The variable 'item' is used more than once." in proc.stderr
+
+
+def test_ordinary_loop_preserves_label_padding(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        label: "{{ 'chosen' }} "
+""")
+    for proc in (_ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "ok: [localhost] => (item=chosen )" in proc.stdout
+
+
+@pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy label errors fail the item")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_loop_label_error_preserves_failure_with_colliding_index(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: sample}
+      loop: [one]
+      loop_control:
+        index_var: "{{ 'failed' }}"
+        label: "{{ missing_label }}"
+      register: recorded
+      ignore_errors: true
+    - debug: {msg: "failed={{ recorded.results[0].failed }}"}
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        assert _summary(proc.stdout, proc.stderr)[0][-1:] == ["failed=True"]
+
+
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_undefined_loop_label_uses_version_specific_outcome(tmp_path, use_strategy):
     modern_labels = Version(__version__) >= Version("2.21")
@@ -2535,7 +2655,7 @@ def test_undefined_loop_label_uses_live_loop_binding(tmp_path, binding):
 @pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="checks legacy label failure flags")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_legacy_loop_label_failure_retains_raw_failed_flags(tmp_path, use_strategy):
-    messages, recap = _assert_parity(tmp_path, """
+    path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
   tasks:
@@ -2547,9 +2667,15 @@ def test_legacy_loop_label_failure_retains_raw_failed_flags(tmp_path, use_strate
         label: "{{ missing_label }}"
     - debug:
         msg: "{{ result.failed }}/{{ result.results[0].failed }}/{{ result.results[0].failed_when_result }}"
-""", use_strategy=use_strategy)
-    assert messages[-1:] == ["True/True/False"]
-    assert recap == ("2", "0", "0", "0", "0", "0", "0")
+""")
+    for proc in (_ansible(path, tmp_path, raw=True),
+                 _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+                 if use_strategy else _ansiroll(path, tmp_path, raw=True)):
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "Failed to template loop_control.label" in proc.stdout + proc.stderr
+        messages, recap = _summary(proc.stdout, proc.stderr)
+        assert messages[-1:] == ["True/True/False"]
+        assert recap == ("2", "0", "0", "0", "0", "0", "0")
 
 
 @pytest.mark.skipif(Version(__version__) >= Version("2.21"), reason="legacy labels abort on rendering errors")
