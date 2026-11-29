@@ -605,7 +605,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_LEGACY_SETUP_TEMPLATE, _has_template_delimiter, _is_literal_vars_lookup,
+    from .runtime import (_LEGACY_SETUP_TEMPLATE, _UNRESOLVED_SELECTOR_KEY, _has_template_delimiter, _is_literal_vars_lookup,
                           _legacy_setup_template_parts,
                           _selector_input_paths, _selector_local_values, _selector_projection_cycle, _selector_scope,
                           _selector_template_sources, _selector_truth, _selector_vars_key, _setup_builtin_lookup,
@@ -691,13 +691,15 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
                     if plugin == "file" and "file_bindings" in lookups:
                         candidates = lookups["file_bindings"].setdefault(alias, set())
+                        bindings = analysis[0]
+                        local_values = _selector_local_values(bindings.get(id(call), {}), bindings) if legacy_setup else {}
                         for arg in call.args[1:]:
                             candidates.update(_setup_file_binding_values(
-                                arg, analysis[0], key_scope, alternate_values, legacy_setup=legacy_setup))
+                                arg, bindings, key_scope, alternate_values, legacy_setup=legacy_setup))
                             if legacy_setup and not isinstance(arg, nodes.Const):
-                                # Fold only deterministic authored expressions. File bindings
-                                # still pass through the local-root check before being read.
-                                name = _selector_vars_key(arg, {})
+                                # Unknown runtime names are not necessarily undefined.
+                                name = _selector_vars_key(arg, local_values, resolve_name=lambda node: local_values.get(
+                                    node.name, _UNRESOLVED_SELECTOR_KEY))
                                 if isinstance(name, str) and not _has_template_delimiter(name, parse_env):
                                     candidates.add(name)
         for name, path in _selector_input_paths(expression, remaining, key_scope, computed, unknown_lookup,

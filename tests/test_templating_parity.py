@@ -1332,6 +1332,25 @@ def test_legacy_setup_magic_vars_captures_computed_file_sibling(tmp_path):
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+def test_legacy_setup_captures_only_the_assigned_file_lookup_name(tmp_path):
+    expression = ("{% set filename = 'selected.txt' %}"
+                  "{{ 'ready' if lookup('file', filename | default('unused.txt')) == 'selected' "
+                  "else missing | mandatory }}")
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {"content": expression}},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    files = {"files/selected.txt": "selected\n", "files/unused.txt": "unused\n"}
+    path = _write(tmp_path, json.dumps([play]), files)
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"selected.txt"}
+    assert _assert_parity(tmp_path, json.dumps([play]), files)[0] == ["gathered"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
 @pytest.mark.parametrize(("method", "mode"), [
     ("items", None), ("values", None), ("items", "warn"), ("values", "ignore"),
 ])
