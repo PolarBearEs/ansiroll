@@ -7587,6 +7587,7 @@ def test_compile_skips_include_apply_lookups(tmp_path, monkeypatch, nested, incl
     (tasks / "child.yml").write_text("- debug: {msg: nested}\n")
     play = tmp_path / "play.yml"
     play.write_text("""- hosts: localhost
+  connection: local
   gather_facts: false
   vars:
     file_alias: "{{ lookup('env', 'ANSIROLL_ROLE_APPLY_FILENAME') }}"
@@ -7606,9 +7607,17 @@ def test_compile_skips_include_apply_lookups(tmp_path, monkeypatch, nested, incl
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "skipped=1" in proc.stdout
+    if include == "include_tasks" and nested:
+        native_only = _run_strategy_play(tmp_path, play.read_text(), environment={"ANSIROLL_NATIVE_ONLY": "1"})
+        assert native_only.returncode == 0, native_only.stdout + native_only.stderr
+        assert "skipped=1" in native_only.stdout
 
 
-def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selector", [
+    "{{ chosen_name }}.yml",
+    "{{ basename.replace('raw', 'chosen') }}.yml",
+])
+def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monkeypatch, selector):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
 
@@ -7624,15 +7633,15 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     play = tmp_path / "play.yml"
     play.write_text("""- hosts: localhost
   gather_facts: false
-  vars: {basename: chosen}
+  vars: {basename: raw, chosen_name: chosen}
   tasks:
     - include_tasks:
         file: main.yml
         apply:
           vars:
-            source_file: '{{ basename }}.yml'
+            source_file: SELECTOR
             value: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_VALUE') }}"
-""")
+""".replace("SELECTOR", json.dumps(selector)))
     source, manifest = compile_playbook(str(play))
     assert not calls
     assert not manifest["fallback_tasks"]
@@ -7643,6 +7652,124 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "nested-runtime" in proc.stdout
+
+
+def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypatch):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["child.yml"])
+    (tmp_path / "main.yml").write_text("- import_tasks: '{{ source_file }}'\n")
+    (tmp_path / "child.yml").write_text("- debug: {msg: unreachable-child}\n")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: "{{ lookup('env', 'ANSIROLL_TASK_IMPORT_FILENAME') }}"
+      when: false
+""")
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipped=1" in proc.stdout
+    assert "unreachable-child" not in proc.stdout
+
+
+@pytest.mark.parametrize("selector", ["{{ options.filename }}", "{{ 'chosen.yml' if true else options.unused }}"])
+def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["unused.yml"])
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_UNUSED", "unused.yml")
+    (tmp_path / "main.yml").write_text("- include_tasks: " + json.dumps(selector) + "\n")
+    (tmp_path / "chosen.yml").write_text("- debug: {msg: chose-static-member}\n")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            options:
+              filename: chosen.yml
+              unused: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"
+""")
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "chose-static-member" in proc.stdout
+
+
+@pytest.mark.parametrize("rebinding", ["selected", "other"])
+def test_compile_keeps_selected_directory_for_nested_apply_include(tmp_path, monkeypatch, rebinding):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply and include path semantics")
+    (tmp_path / "selected").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "selected" / "main.yml").write_text("- include_tasks: child.yml\n")
+    (tmp_path / "selected" / "child.yml").write_text("- debug: {msg: selected-child}\n")
+    (tmp_path / "other" / "child.yml").write_text("- debug: {msg: rebound-child}\n")
+    (tmp_path / "child.yml").write_text("- debug: {msg: root-child}\n")
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_FOLDER", rebinding)
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or [rebinding])
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars: {folder: selected}
+  tasks:
+    - include_tasks:
+        file: '{{ folder }}/main.yml'
+        apply:
+          vars:
+            folder: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_FOLDER') }}"
+"""
+    native = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": "linear"})
+    assert native.returncode == 0, native.stdout + native.stderr
+    assert "selected-child" in native.stdout
+    source, manifest = compile_playbook(str(tmp_path / "play.yml"))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "selected-child" in proc.stdout
+    assert "root-child" not in proc.stdout
 
 
 @pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])

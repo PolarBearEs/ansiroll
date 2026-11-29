@@ -2334,6 +2334,12 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
     raw_fname = args.get("_raw_params") or args.get("file")
     if not isinstance(raw_fname, str):
         return None
+    if (args.get("apply") and task.loop is None and _core_version() >= (2, 19)
+            and (task.when or [None])[0] is False):
+        # Core skips the invocation before it loads static imports in its body.
+        role_defaults, role_vars = _role_vars(task)
+        return _include_node(task, "include_tasks", raw_fname, basedir,
+                             role_defaults, role_vars, [], None, None)
     fname = _template_include_filename(task, raw_fname, includes) if _is_templated(raw_fname) else raw_fname
     if fname is not None and (not isinstance(fname, str) or _is_templated(fname)):
         return None
@@ -2350,8 +2356,7 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
     if fname is None or (parents and includes.vars_file_scopes is not None):
         sources = (raw_fname, *parents)
         variants, inputs = _vars_file_include_variants(task, sources, includes)
-        if fname is None and not variants and any(
-                value is _UNRESOLVED_INCLUDE_VALUE for value in _include_scope(task)[0].values()):
+        if fname is None and not variants and _has_deferred_apply_values(_include_scope(task)[0]):
             node = _convert_task(task, actions, basedir, controller_execution=includes.controller_execution)
             node["_deferred_apply_include"] = True
             node["fallback_reason"] = "include_tasks with runtime apply variables requires core linear"
@@ -2679,6 +2684,8 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                 include = task.copy(exclude_parent=True)
                 include._parent = task._parent
                 include.args = dict(args, apply=dict(args["apply"]))
+                if render_apply:
+                    include._ansiroll_include_variant_filename = fname
                 parent = include.build_parent_block()
             roots = [os.path.realpath(basedir)]
             if role is not None:
@@ -2953,6 +2960,9 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
         if not _contains_dynamic_value(value):
             compiled[name] = value
             continue
+        if portable and isinstance(value, dict) and all(not _is_templated(key) for key in value):
+            compiled[name] = _compile_apply_filename_vars(task, value, includes, portable=True)
+            continue
         # Templating a mapping lets Core drop an omitted value just as it does
         # when finalizing the original apply arguments.
         rendered = _template_include_value(task, {name: value}, includes, portable=portable)
@@ -2961,6 +2971,19 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
         else:
             compiled.update(rendered)
     return compiled
+
+
+def _has_deferred_apply_values(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if member is _UNRESOLVED_INCLUDE_VALUE:
+            return True
+        if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
+            seen.add(id(member))
+            pending.extend(member.values() if isinstance(member, dict) else member)
+    return False
 
 
 def _include_template_variables(task, includes):
@@ -2983,7 +3006,7 @@ def _portable_include_scope(task, sources, variables):
     from ansible.plugins.loader import filter_loader, lookup_loader, test_loader
     from ansible.plugins.lookup import vars as builtin_vars
 
-    from .runtime import _GATHER_STRING_METHODS
+    from .runtime import _GATHER_STRING_METHODS, _vars_input_at
 
     roots = [*task.get_search_path(), task._loader.get_basedir()]
 
@@ -3020,14 +3043,19 @@ def _portable_include_scope(task, sources, variables):
         return namespace in ("", "ansible.builtin", "ansible.legacy") and builtin_jinja_path(kind)
 
     reads = {}
+    filename_methods = _GATHER_STRING_METHODS | {"replace"}
     for source in sources:
         paths = set()
         dependencies = _gather_timeout_dependencies(
-            source, variables, _GATHER_STRING_METHODS, selector=True, paths=paths, vars_lookup_allowed=builtin_lookup)
+            source, variables, filename_methods, selector=True, paths=paths, vars_lookup_allowed=builtin_lookup)
         if dependencies is None or _vars_filename_controller_requirements(
                 source, dependencies, paths=paths, jinja_plugin_allowed=builtin_jinja_plugin)[0]:
             return None
         for name, path in paths:
+            probe = None in path
+            selected = _vars_input_at(variables, name, path[:path.index(None)] if probe else path)
+            if selected is _UNRESOLVED_INCLUDE_VALUE or (not probe and _has_deferred_apply_values(selected)):
+                return None
             reads.setdefault(name, []).append(path)
     if _core_version() >= (2, 19):
         return variables
@@ -3111,7 +3139,7 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
         parent = _include_parent(parent)
 
     def is_runtime(name):
-        if name in loop_names or variables.get(name) is _UNRESOLVED_INCLUDE_VALUE:
+        if name in loop_names:
             return True
         if ((name == "vars" and includes.controller_execution and incomplete_scope)
                 or (name in ("vars", "hostvars") and controller_vars_files)):
@@ -3131,7 +3159,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
                         defer_unknown_lookups=controller_vars_files):
         return _UNRESOLVED_INCLUDE_VALUE
-    if runtime_portable or includes.compile_selected_vars is None or portable:
+    deferred_apply = _has_deferred_apply_values(higher_layers[1])
+    if runtime_portable or includes.compile_selected_vars is None or portable or deferred_apply:
         from .runtime import _selector_template_sources
 
         sources = [source for source, _, _ in _selector_template_sources(_tag_untrusted(value))]
