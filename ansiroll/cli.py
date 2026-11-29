@@ -576,7 +576,7 @@ def _file_diagnostic_stats(paths):
             # Missing and invalid paths cannot identify an open destination.
             info = None
         except OSError as ex:
-            if ex.errno != errno.ENAMETOOLONG:
+            if ex.errno not in (errno.ENAMETOOLONG, errno.ELOOP):
                 raise
             # Finish checking the other destinations before reporting this error.
             path_error = path_error or ex

@@ -253,15 +253,16 @@ def test_file_compile_rechecks_stderr_on_caught_error(monkeypatch, cli_os, tmp_p
 
 
 @pytest.mark.parametrize("alias_manifest", [False, True])
-def test_file_compile_reports_overlong_destination_only_with_separate_stderr(monkeypatch, cli_os, tmp_path,
-                                                                           alias_manifest):
+@pytest.mark.parametrize("path_error", [errno.ENAMETOOLONG, errno.ELOOP])
+def test_file_compile_reports_invalid_path_only_with_separate_stderr(monkeypatch, cli_os, tmp_path,
+                                                                    alias_manifest, path_error):
     output = str(tmp_path / "compiled.py")
     log_path = tmp_path / "compile.log"
     manifest = log_path if alias_manifest else tmp_path / "manifest.json"
 
     def path_stat(path):
         if path == output:
-            raise OSError(errno.ENAMETOOLONG, "File name too long", path)
+            raise OSError(path_error, os.strerror(path_error), path)
         return os.stat(path)
 
     monkeypatch.setattr(cli_os, "stat", path_stat)
@@ -274,7 +275,7 @@ def test_file_compile_reports_overlong_destination_only_with_separate_stderr(mon
     if alias_manifest:
         assert report == ""
     else:
-        assert "File name too long" in report and output in report
+        assert os.strerror(path_error) in report and output in report
 
 
 @pytest.mark.parametrize("destination", ["output", "manifest"])
