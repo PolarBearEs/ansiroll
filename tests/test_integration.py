@@ -5934,6 +5934,43 @@ def test_standalone_debug_matches_native_verbosity_conversion(tmp_path, monkeypa
         assert ("conversion fixture" in proc.stdout) == ("conversion fixture" in linear.stdout)
 
 
+@pytest.mark.parametrize(("arguments", "kind"), [
+    pytest.param("msg: fixture message, var: omitted_fixture", "conflict", id="conflicting-options"),
+    pytest.param("var: true", "type", id="boolean-name"),
+    pytest.param("var: [one, two]", "type", id="list-name"),
+    pytest.param("fixture_option: fixture", "unsupported", id="unsupported-option"),
+    pytest.param('msg: fixture message, var: "{{ omit }}"', None, id="omit-before-validation"),
+    pytest.param("var: null", None, id="null-name"),
+])
+def test_standalone_debug_validates_finalized_arguments_before_verbosity(tmp_path, monkeypatch, arguments, kind):
+    from ansiroll.loader import _core_version
+
+    playbook = f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug: {{{arguments}, verbosity: 1}}
+"""
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    compiled = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+
+    failures = {
+        "conflict": "mutually exclusive" if _core_version() >= (2, 15) else "incompatible options",
+        "type": "is not a string" if _core_version() >= (2, 19) else None,
+        "unsupported": "fixture_option",
+    }
+    message = failures.get(kind)
+    if message:
+        assert linear.returncode == 2, linear.stdout + linear.stderr
+        assert compiled.returncode == 1, compiled.stdout + compiled.stderr
+        assert message in linear.stdout and message in compiled.stdout
+    else:
+        assert linear.returncode == compiled.returncode == 0
+        assert "skipping:" in linear.stdout and "skipping:" in compiled.stdout
+
+
 def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_token(tmp_path, monkeypatch):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost

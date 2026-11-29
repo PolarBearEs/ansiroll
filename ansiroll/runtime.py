@@ -1349,6 +1349,24 @@ def _fail_on_undef(value, *, allow_missing=False):
     return value
 
 
+def _debug_argument_error(args):
+    if "msg" in args and "var" in args:
+        if _core_at_least(2, 15):
+            return "parameters are mutually exclusive: msg|var"
+        return "'msg' and 'var' are incompatible options"
+    name = args.get("var")
+    if _core_at_least(2, 19) and name is not None and not isinstance(name, str):
+        return "debug argument 'var' is not a string (got %s)" % type(name).__name__
+    # The parser can use internal fields for a standalone argument mapping.
+    unsupported = args.keys() - {"msg", "var", "verbosity", "_raw_params", "_variable_params"}
+    if unsupported:
+        names = ", ".join(sorted(map(str, unsupported)))
+        if _core_at_least(2, 15):
+            return "Unsupported parameters for (debug) module: %s. Supported parameters include: msg, var, verbosity." % names
+        return "Invalid options for debug: %s" % names
+    return None
+
+
 def _debug_verbosity(args):
     value = args.get("verbosity", 0)
     if _core_at_least(2, 18) and not isinstance(value, int):
@@ -6840,10 +6858,13 @@ class Runtime:
             for value in (higher_vars.get(name) for name in overlay.get(_INCLUDE_PARAMS_KEY, ()))
         )
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
+        # Native legacy scalars normally render eagerly. Debug must keep their
+        # sources until its argument renderer can preserve omit padding.
+        debug_aliases = special == "debug" and _legacy_templating() and not _legacy_non_native(ctx)
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
                                       or lazy_template_vars or include_aliases or check_mode_aliases
-                                      or task.get("_missing_literal_unarchive_source")))
+                                      or task.get("_missing_literal_unarchive_source") or debug_aliases))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -8331,6 +8352,9 @@ class Runtime:
                                     "resolving value for %r: %s" % (key, ex)),
                         }
                     raise
+            argument_error = _debug_argument_error(args)
+            if argument_error is not None:
+                return {"changed": False, "failed": True, "msg": argument_error}
             # Standalone artifacts run at verbosity zero.
             if self.on_result is None and _debug_verbosity(args) > 0:
                 return {"changed": False, "failed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
