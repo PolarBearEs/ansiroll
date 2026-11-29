@@ -5285,6 +5285,17 @@ def _assembled_agent():
 _TARGET_SIDE_SOURCES = list(_target_side_sources()) + [("assembled agent", None)]
 
 
+def test_prepared_include_drops_nested_omits_without_controller_version(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "unknown")
+    rt = Runtime({}, "", {})
+    node = {"apply_vars": {"route": {"source_file": "{{ omit }}"}, "paths": ["{{ omit }}", "kept"]}}
+    _, _, applied, failure = rt._prepare_include(node, rt.ctx())
+    assert failure is None
+    assert applied == {"route": {}, "paths": ["kept"]}
+
+
 @pytest.mark.parametrize("name, source", _TARGET_SIDE_SOURCES, ids=[name for name, _ in _TARGET_SIDE_SOURCES])
 def test_target_side_code_parses_on_python_35(name, source):
     # Gateways still run Python 3.5 (stretch) and 3.7 (buster); one walrus broke every deploy to them. Best-effort, not

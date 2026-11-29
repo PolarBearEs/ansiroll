@@ -2418,9 +2418,13 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
         role_defaults, role_vars = _role_vars(task)
         return _include_node(task, "include_tasks", raw_fname, basedir,
                              role_defaults, role_vars, [], None, None)
-    checked_selector = _is_templated(raw_fname) and _uses_ordered_apply(task, raw_fname, includes)
+    # A child uses the directory selected at its enclosing invocation.
+    # Check it before entering a body that can use ordered apply bindings.
+    checked_parent = includes.ordered_apply and task.loop is None and bool((args.get("apply") or {}).get("vars"))
+    checked_selector = _is_templated(raw_fname) and (
+        checked_parent or _uses_ordered_apply(task, raw_fname, includes))
     if (checked_selector and includes.controller_execution
-            and _uses_ordered_apply(task, raw_fname, includes, omitted_only=True)):
+            and _include_selector_reads_inventory(task, raw_fname, includes)):
         return _deferred_apply_include_task(task, actions, basedir, includes)
     selector_reads = set() if checked_selector else None
     fname = (_template_include_filename(task, raw_fname, includes, runtime_portable=checked_selector,
@@ -3007,15 +3011,32 @@ def _ordered_apply_inputs(task, higher_layers):
     return ordered_vars
 
 
-def _uses_ordered_apply(task, selector, includes, *, omitted_only=False):
+def _uses_ordered_apply(task, selector, includes):
     if not includes.ordered_apply:
         return False
     variables, higher_layers = _include_template_variables(task, includes)
     ordered_vars = _ordered_apply_inputs(task, higher_layers)
-    if omitted_only:
-        ordered_vars.difference_update(higher_layers[1])
     return bool(ordered_vars) and _depends_on_vars(
         selector, variables, lambda name: name == "vars" or name in ordered_vars, vars_members=True)
+
+
+def _include_selector_reads_inventory(task, selector, includes):
+    from ansible.constants import DEFAULT_HASH_BEHAVIOUR
+    from .runtime import _clear_vars_file_blocks, _vars_file_reads_blocked
+
+    variables, higher_layers = _include_template_variables(task, includes)
+    paths, unknown_lookup = set(), set()
+    if (_gather_timeout_dependencies(selector, variables, selector=True, allow_controller=True,
+                                     paths=paths, unknown_lookup=unknown_lookup) is None or unknown_lookup):
+        return True
+    # These layers override live inventory. Under hash merge they can
+    # replace just the particular members read by a child selector.
+    reads = [(name, path[:path.index(None)] if None in path else path)
+             for name, path in paths if name != "playbook_dir"]
+    inventory_inputs = dict.fromkeys((name for name, _ in reads), frozenset())
+    for layer in (includes.play_vars, *higher_layers):
+        _clear_vars_file_blocks(inventory_inputs, layer, DEFAULT_HASH_BEHAVIOUR == "merge")
+    return _vars_file_reads_blocked(inventory_inputs, reads)
 
 
 def _include_scope_key(task):
@@ -3155,6 +3176,7 @@ def _has_deferred_apply_values(value):
 
 def _include_template_variables(task, includes):
     from ansible.utils.vars import combine_vars
+    from .runtime import _vars_snapshot
 
     role_defaults, role_vars = _role_vars(task)
     extra_vars = task.get_variable_manager().extra_vars
@@ -3166,7 +3188,7 @@ def _include_template_variables(task, includes):
         variables = combine_vars(variables, layer)
     variables["playbook_dir"] = task._loader.get_basedir()
     if includes.ordered_apply:
-        variables["vars"] = {name: value for name, value in variables.items() if name != "vars"}
+        variables["vars"] = _vars_snapshot(variables)
     return variables, (role_vars, task_vars, role_params, include_params, extra_vars)
 
 

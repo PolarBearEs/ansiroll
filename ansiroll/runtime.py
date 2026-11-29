@@ -680,6 +680,8 @@ def _selector_input_paths(expression, remaining=(), variables=None, computed=Non
             if local and None not in local:
                 continue
             if root.name == "vars" and path and isinstance(path[0], str):
+                if path[0] == "vars" and len(path) > 1 and isinstance(path[1], str) and _core_at_least(2, 20):
+                    path = path[1:]
                 yield path[0], path[1:]
             else:
                 yield root.name, path
@@ -1317,11 +1319,17 @@ def _strip_omit(args):
 def _setup_omit(args):
     if not _core_at_least(2, 19):
         return _fail_on_undef(_strip_omit(args))
-    if isinstance(args, dict):
-        return {key: _setup_omit(value) for key, value in args.items() if value != _OMIT and value is not _KEYWORD_OMIT}
-    if isinstance(args, (list, tuple)):
-        return [_setup_omit(value) for value in args if value != _OMIT and value is not _KEYWORD_OMIT]
-    return _fail_on_undef(args)
+    return _strip_nested_omit(args)
+
+
+def _strip_nested_omit(value):
+    if isinstance(value, dict):
+        return {key: _strip_nested_omit(member) for key, member in value.items()
+                if member != _OMIT and member is not _KEYWORD_OMIT}
+    if isinstance(value, (list, tuple)):
+        return [_strip_nested_omit(member) for member in value
+                if member != _OMIT and member is not _KEYWORD_OMIT]
+    return _fail_on_undef(value)
 
 
 def _fail_on_undef(value, *, allow_missing=False):
@@ -6503,7 +6511,8 @@ class Runtime:
                 elif key == "become" and isinstance(value, str):
                     # Rendered apply values can contain template delimiters as data.
                     flags[key] = _UnsafeText(value)
-            applied_vars = _setup_omit(self.template(authored_vars, apply_ctx))
+            # Prepared apply.vars are a modern plan field.
+            applied_vars = _strip_nested_omit(self.template(authored_vars, apply_ctx))
         except Exception as ex:
             return no_log or "no_log" in authored_flags, {}, {}, {
                 "failed": True, "changed": False, "msg": str(ex),
