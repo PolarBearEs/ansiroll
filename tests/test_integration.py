@@ -7829,33 +7829,399 @@ def test_role_apply_check_mode_matches_native_include_scope(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_compile_skips_role_apply_lookups(tmp_path, monkeypatch, nested):
+@pytest.mark.parametrize("include", ["include_tasks", "include_role"])
+def test_compile_skips_include_apply_lookups(tmp_path, monkeypatch, nested, include):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
 
     if _core_version() < (2, 19):
-        pytest.skip("requires native role apply rendering")
+        pytest.skip("requires native include apply rendering")
     calls = []
     lookup_type = type(lookup_loader.get("env"))
     monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["child.yml"])
-    tasks = tmp_path / "roles" / "child" / "tasks"
-    tasks.mkdir(parents=True)
+    if include == "include_role":
+        tasks = tmp_path / "roles" / "child" / "tasks"
+        tasks.mkdir(parents=True)
+        target = "name: child"
+    else:
+        tasks = tmp_path
+        target = "file: main.yml"
     (tasks / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n" if nested else "- debug: {msg: child}\n")
     (tasks / "child.yml").write_text("- debug: {msg: nested}\n")
     play = tmp_path / "play.yml"
     play.write_text("""- hosts: localhost
+  connection: local
   gather_facts: false
   vars:
     file_alias: "{{ lookup('env', 'ANSIROLL_ROLE_APPLY_FILENAME') }}"
   tasks:
-    - include_role:
-        name: child
+    - INCLUDE:
+        TARGET
         apply:
           vars: {source_file: '{{ file_alias }}'}
       when: false
-""")
-    compile_playbook(str(play))
+""".replace("INCLUDE", include).replace("TARGET", target))
+    source, _ = compile_playbook(str(play))
     assert not calls
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipped=1" in proc.stdout
+    if include == "include_tasks" and nested:
+        native_only = _run_strategy_play(tmp_path, play.read_text(), environment={"ANSIROLL_NATIVE_ONLY": "1"})
+        assert native_only.returncode == 0, native_only.stdout + native_only.stderr
+        assert "skipped=1" in native_only.stdout
+
+
+@pytest.mark.parametrize("selector", [
+    "{{ chosen_name }}.yml",
+    "{{ basename.replace('raw', 'chosen') }}.yml",
+    "{{ uppercase.lower() }}.yml",
+    "{{ names['selected'].strip().lower() }}.yml",
+    "{{ 'chosen.yml' if true else lookup('file', 'unused.yml') }}",
+])
+def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monkeypatch, selector):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["build"])
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_VALUE", "runtime")
+    (tmp_path / "main.yml").write_text("- include_tasks: bridge.yml\n")
+    (tmp_path / "bridge.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+    (tmp_path / "chosen.yml").write_text("- debug: {msg: 'nested-{{ value }}'}\n")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {basename: raw, chosen_name: chosen, uppercase: CHOSEN, names: {selected: ' CHOSEN '}}
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: SELECTOR
+            value: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_VALUE') }}"
+""".replace("SELECTOR", json.dumps(selector)))
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "nested-runtime" in proc.stdout
+
+
+@pytest.mark.parametrize("dead_arm", [
+    "raw | synthetic.fixtures.trim_filename",
+    "'unused.yml' if raw is synthetic.fixtures.check_filename else 'other.yml'",
+], ids=["filter", "test"])
+def test_compile_defers_apply_filename_with_dead_collection_plugin(tmp_path, monkeypatch, dead_arm):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    from ansible._internal._templating._jinja_plugins import JinjaPluginIntercept
+
+    original = JinjaPluginIntercept.__getitem__
+    loads = []
+
+    def find_plugin(registry, name):
+        if name.startswith("synthetic.fixtures."):
+            loads.append(name)
+            return lambda value: value
+        return original(registry, name)
+
+    monkeypatch.setattr(JinjaPluginIntercept, "__getitem__", find_plugin)
+    tasks = tmp_path / "roles" / "fixture" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+    (tasks / "chosen.yml").write_text("- debug: {msg: synthetic-child}\n")
+    play = tmp_path / "play.yml"
+    expression = "{{ 'chosen.yml' if true else (" + dead_arm + ") }}"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {raw: fallback}
+  tasks:
+    - include_role:
+        name: fixture
+        apply:
+          vars:
+            source_file: EXPRESSION
+""".replace("EXPRESSION", json.dumps(expression)))
+    _, manifest = compile_playbook(str(play))
+    assert not loads
+    assert any("runtime apply variables" in item["reason"] for item in manifest["fallback_tasks"])
+
+
+def test_compile_skips_deferred_child_include_under_active_apply(tmp_path, monkeypatch):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["unused.yml"])
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_UNUSED", "unused.yml")
+    (tmp_path / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n  when: false\n")
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars: {source_file: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"}
+    - debug: {msg: continued}
+"""
+    path = tmp_path / "play.yml"
+    path.write_text(play)
+    source, manifest = compile_playbook(str(path))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    standalone = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    for result in (standalone, _run_strategy_play(tmp_path, play, environment={"ANSIROLL_NATIVE_ONLY": "1"}),
+                   _run_strategy_play(tmp_path, play, environment={"ANSIBLE_STRATEGY": "linear"})):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "continued" in result.stdout
+        assert "skipped=1" in result.stdout
+
+
+def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypatch):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["child.yml"])
+    (tmp_path / "main.yml").write_text("- import_tasks: '{{ source_file }}'\n")
+    (tmp_path / "child.yml").write_text("- debug: {msg: unreachable-child}\n")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: "{{ lookup('env', 'ANSIROLL_TASK_IMPORT_FILENAME') }}"
+      when: false
+""")
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipped=1" in proc.stdout
+    assert "unreachable-child" not in proc.stdout
+
+
+@pytest.mark.parametrize("controller_lookup", [False, True], ids=["portable-name", "controller-lookup"])
+@pytest.mark.parametrize("import_action", ["import_tasks", "import_role"])
+def test_compile_guards_reachable_import_operands_before_native_parser(
+        tmp_path, monkeypatch, controller_lookup, import_action):
+    from ansible.plugins.loader import lookup_loader
+
+    calls = []
+    if import_action == "import_role":
+        (tmp_path / "main.yml").write_text("- import_role: {name: '{{ source_file }}'}\n")
+        child = tmp_path / "roles" / "fixture_child" / "tasks" / "main.yml"
+        child.parent.mkdir(parents=True)
+        operand = "fixture_{{ 'CHILD' | lower }}"
+        selected = "fixture_child"
+    else:
+        (tmp_path / "main.yml").write_text("- import_tasks: '{{ source_file }}'\n")
+        child = tmp_path / "child.yml"
+        operand = "{{ 'CHILD' | lower }}.yml"
+        selected = "child.yml"
+    child.write_text("- debug: {msg: synthetic-static-child}\n")
+
+    def mock_lookup(plugin, terms, variables=None, **kwargs):
+        assert list(terms) == ["ANSIROLL_SYNTHETIC_STATIC_IMPORT"]
+        calls.append(True)
+        return [selected]
+
+    monkeypatch.setattr(type(lookup_loader.get("env")), "run", mock_lookup)
+    if controller_lookup:
+        operand = "{{ lookup('env', 'ANSIROLL_SYNTHETIC_STATIC_IMPORT') }}"
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: OPERAND
+""".replace("OPERAND", json.dumps(operand)))
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert bool(manifest["fallback_tasks"]) == controller_lookup
+    plan = _compiled_plays(source, tmp_path)[0]
+    assert ("synthetic-static-child" in json.dumps(plan)) is not controller_lookup
+
+
+@pytest.mark.parametrize(("selector", "deferred"), [
+    ("{{ options.filename }}", False),
+    ("{{ 'chosen.yml' if true else options.unused }}", False),
+    ("{{ filenames[0] }}", False),
+    ("{{ filenames[1] }}", True),
+    ("{{ filenames[-2] }}", True),
+    ("{{ reversed_filenames[1] }}", True),
+    ("{{ records[0].filename }}", False),
+    ("{{ records[1].filename }}", False),
+    ("{{ records[-2].filename }}", False),
+    ("{{ records[0].unused }}", True),
+])
+def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector, deferred):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["unused.yml"])
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_UNUSED", "unused.yml")
+    (tmp_path / "main.yml").write_text("- include_tasks: " + json.dumps(selector) + "\n")
+    (tmp_path / "chosen.yml").write_text("- debug: {msg: chose-static-member}\n")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            options:
+              filename: chosen.yml
+              unused: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"
+            filenames: [chosen.yml, "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"]
+            reversed_filenames: ["{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}", chosen.yml]
+            records:
+              - filename: chosen.yml
+                unused: "{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}"
+              - {filename: chosen.yml}
+""")
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert bool(manifest["fallback_tasks"]) == deferred
+    if deferred:
+        assert "runtime apply variables" in manifest["fallback_tasks"][0]["reason"]
+        return
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "chose-static-member" in proc.stdout
+
+
+@pytest.mark.parametrize("rebinding", ["selected", "other"])
+def test_compile_keeps_selected_directory_for_nested_apply_include(tmp_path, monkeypatch, rebinding):
+    from ansible.plugins.loader import lookup_loader
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native apply and include path semantics")
+    (tmp_path / "selected").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "selected" / "main.yml").write_text("- include_tasks: child.yml\n")
+    (tmp_path / "selected" / "child.yml").write_text("- debug: {msg: selected-child}\n")
+    (tmp_path / "other" / "child.yml").write_text("- debug: {msg: rebound-child}\n")
+    (tmp_path / "child.yml").write_text("- debug: {msg: root-child}\n")
+    monkeypatch.setenv("ANSIROLL_TASK_APPLY_FOLDER", rebinding)
+    calls = []
+    lookup_type = type(lookup_loader.get("env"))
+    monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or [rebinding])
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars: {folder: selected}
+  tasks:
+    - include_tasks:
+        file: '{{ folder }}/main.yml'
+        apply:
+          vars:
+            folder: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_FOLDER') }}"
+"""
+    native = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": "linear"})
+    assert native.returncode == 0, native.stdout + native.stderr
+    assert "selected-child" in native.stdout
+    source, manifest = compile_playbook(str(tmp_path / "play.yml"))
+    assert not calls
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    proc = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "selected-child" in proc.stdout
+    assert "root-child" not in proc.stdout
+
+
+@pytest.mark.parametrize("runner", ["linear", "standalone", "strategy"])
+def test_include_role_applies_handler_alias_in_native_scope(tmp_path, runner):
+    from ansiroll.loader import _core_version
+
+    role = tmp_path / "roles" / "child"
+    (role / "tasks").mkdir(parents=True)
+    (role / "handlers").mkdir()
+    (role / "tasks" / "main.yml").write_text("""- debug: {msg: changed}
+  changed_when: true
+  notify: print alias
+""")
+    (role / "handlers" / "main.yml").write_text("""- name: print alias
+  vars: {source: handler}
+  debug: {msg: "{{ source }} / {{ alias }}"}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars: {source: play}
+  tasks:
+    - include_role:
+        name: child
+        apply:
+          vars: {source: block, alias: "{{ source }}"}
+"""
+    if runner == "standalone":
+        play = tmp_path / "play.yml"
+        play.write_text(playbook)
+        script = tmp_path / "compiled.py"
+        script.write_text(compile_playbook(str(play))[0])
+        proc = subprocess.run(
+            [sys.executable, str(script)], cwd=tmp_path, text=True, capture_output=True, timeout=30,
+        )
+    else:
+        strategy = "linear" if runner == "linear" else "ansiroll.core.ansiroll"
+        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy}, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    alias = "play" if _core_version() >= (2, 19) else "handler"
+    assert "handler / " + alias in proc.stdout
 
 
 @pytest.mark.parametrize(("action", "invocation_check", "delegated"), [
@@ -11707,7 +12073,9 @@ def test_vars_file_alternate_selector_rejects_shadowed_vars_lookup(tmp_path, mon
 
 @pytest.mark.parametrize(("kind", "expression"), [("filter", "child | lower"), ("test", "child is string")])
 @pytest.mark.parametrize("location", ["playbook", "configured"])
-def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path, monkeypatch, kind, expression, location):
+@pytest.mark.parametrize("reachable", [False, True])
+def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(
+        tmp_path, monkeypatch, kind, expression, location, reachable):
     from types import SimpleNamespace
 
     from ansible.plugins.loader import filter_loader, test_loader
@@ -11719,13 +12087,16 @@ def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path,
     monkeypatch.setattr(loader, "_get_paths_with_context", lambda: paths)
     task = SimpleNamespace(get_search_path=lambda: [str(tmp_path)],
                            _loader=SimpleNamespace(get_basedir=lambda: str(tmp_path)))
+    if not reachable:
+        expression = "'chosen.yml' if true else (" + expression + ")"
     filename = "{{ " + expression + " }}"
     if _core_version() >= (2, 19):
         from ansible.template import trust_as_template
 
         filename = trust_as_template(filename)
     variables = {"filename": filename, "child": "child.yml"}
-    assert _portable_include_scope(task, ["{{ filename }}"], variables) == variables
+    expected = variables if reachable or _core_version() >= (2, 19) else {"filename": filename}
+    assert _portable_include_scope(task, ["{{ filename }}"], variables) == expected
     plugin_dir.mkdir()
     (plugin_dir / "plugin.py").touch()
     assert _portable_include_scope(task, ["{{ filename }}"], variables) is None

@@ -2226,6 +2226,8 @@ def _controller_fallbacks(play_node):
 
     def walk(nodes):
         for node in nodes or []:
+            if node.get("type") == "include" and (node.get("when") or [None])[0] is False:
+                continue
             if node.get("type") == "block":
                 walk(node.get("block"))
                 walk(node.get("rescue"))

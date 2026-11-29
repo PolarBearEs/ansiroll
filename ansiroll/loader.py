@@ -492,7 +492,7 @@ def _capture_setup_files(play, terms_by_alias):
 def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                                  selector=False, allow_controller=False, computed=None, paths=None,
                                  unknown_lookup=None, retain_mutable=False, lookups=None, alternate_values=None,
-                                 vars_lookup_allowed=None):
+                                 vars_lookup_allowed=None, scalar_method_allowed=None):
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
@@ -527,6 +527,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
             method = call.node
             if not allow_controller and not (
                 isinstance(method, nodes.Getattr) and method.attr in scalar_methods
+                and (scalar_method_allowed is None or scalar_method_allowed(call, key_scope, analysis[0]))
                 or selector and _is_literal_vars_lookup(call)
                 and (vars_lookup_allowed is None or vars_lookup_allowed(call.args[0].value))
             ):
@@ -1357,9 +1358,10 @@ def _vars_filename_template_environment():
     return _Templater().env
 
 
-def _vars_filename_controller_requirements(source, portable, *, paths=None, jinja_plugin_allowed=None):
+def _vars_filename_controller_requirements(source, portable, *, paths=None, jinja_plugin_allowed=None,
+                                           reachable_scope=None, additional_filters=()):
     from jinja2 import nodes, TemplateSyntaxError
-    from .runtime import _selector_template_sources
+    from .runtime import _selector_scope, _selector_template_sources
 
     env = _vars_filename_template_environment()
     values = portable[0] if portable is not None else {}
@@ -1373,18 +1375,25 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
             parsed = env.parse(candidate)
         except TemplateSyntaxError:
             return True, {}
-        for kind, node_type, supported, missing in (
-                ("filter", nodes.Filter, env.filters, missing_filters),
-                ("test", nodes.Test, env.tests, missing_tests)):
-            for node in parsed.find_all(node_type):
+        unreachable = _selector_scope(parsed, reachable_scope)[1] if reachable_scope is not None else ()
+        # Jinja resolves filters and tests when compiling even dead branches.
+        # Lookup calls are evaluated only on the reachable path.
+        pending = [(parsed, True)]
+        while pending:
+            node, reachable = pending.pop()
+            reachable = reachable and id(node) not in unreachable
+            pending.extend((child, reachable) for child in node.iter_child_nodes())
+            if isinstance(node, (nodes.Filter, nodes.Test)):
+                kind, supported, missing = (("filter", env.filters, missing_filters) if isinstance(node, nodes.Filter)
+                                            else ("test", env.tests, missing_tests))
                 if jinja_plugin_allowed is not None and not jinja_plugin_allowed(kind, node.name):
                     return True, {}
-                if node.name not in supported:
+                if node.name not in supported and not (kind == "filter" and node.name in additional_filters):
                     missing.add(node.name)
-        for call in parsed.find_all(nodes.Call):
-            if (isinstance(call.node, nodes.Name) and call.node.name in ("lookup", "query", "q")
-                    and call.args and isinstance(call.args[0], nodes.Const)
-                    and str(call.args[0].value).rsplit(".", 1)[-1] in ("file", "pipe")):
+            if (reachable and isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
+                    and node.node.name in ("lookup", "query", "q") and node.args
+                    and isinstance(node.args[0], nodes.Const)
+                    and str(node.args[0].value).rsplit(".", 1)[-1] in ("file", "pipe")):
                 return True, {}
     required = {kind: sorted(names) for kind, names in (("filters", missing_filters), ("tests", missing_tests)) if names}
     return bool(required), required
@@ -2336,6 +2345,11 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
     raw_fname = args.get("_raw_params") or args.get("file")
     if not isinstance(raw_fname, str):
         return None
+    if task.loop is None and _core_version() >= (2, 19) and (task.when or [None])[0] is False:
+        # Core skips the invocation before it loads static imports in its body.
+        role_defaults, role_vars = _role_vars(task)
+        return _include_node(task, "include_tasks", raw_fname, basedir,
+                             role_defaults, role_vars, [], None, None)
     fname = _template_include_filename(task, raw_fname, includes) if _is_templated(raw_fname) else raw_fname
     if fname is not None and (not isinstance(fname, str) or _is_templated(fname)):
         return None
@@ -2352,8 +2366,7 @@ def _convert_include_tasks(task, actions, basedir, only_tags, skip_tags, include
     if fname is None or (parents and includes.vars_file_scopes is not None):
         sources = (raw_fname, *parents)
         variants, inputs = _vars_file_include_variants(task, sources, includes)
-        if fname is None and not variants and any(
-                value is _UNRESOLVED_INCLUDE_VALUE for value in _include_scope(task)[0].values()):
+        if fname is None and not variants and _has_deferred_apply_values(_include_scope(task)[0]):
             node = _convert_task(task, actions, basedir, controller_execution=includes.controller_execution)
             node["_deferred_apply_include"] = True
             node["fallback_reason"] = "include_tasks with runtime apply variables requires core linear"
@@ -2576,17 +2589,13 @@ def _include_source_loader(loader, plaintext_only, roots):
 
 @contextmanager
 def _include_import_scope(task, includes):
-    """Give the native import parser the candidate's play bindings."""
+    """Check import operands before giving Core the candidate play bindings."""
     from ansible import constants as C
     from ansible.playbook.task_include import TaskInclude
 
     controller_scope = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     native_scope = (not controller_scope and includes.vars_file_scopes is None
                     and includes.compile_selected_vars is not None)
-    if native_scope and not includes.build_only_selector_names:
-        yield
-        return
-
     manager = task.get_variable_manager()
     original = vars(manager).get("get_vars")
     get_vars = manager.get_vars
@@ -2600,11 +2609,12 @@ def _include_import_scope(task, includes):
             candidate_play.vars_files = []
             kwargs["play"] = candidate_play
         variables = get_vars(*args, **kwargs)
-        if current is not None and current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
+        action = getattr(current, "action", None)
+        if action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
             # The native parser templates the operand and its ancestry before
             # opening a file. Validate both before it can run controller lookups.
             sources = [current.args]
-            if current.action in C._ACTION_IMPORT_ROLE:
+            if action in C._ACTION_IMPORT_ROLE:
                 sources.extend((current._role_name, current._from_files, current.vars))
             parent = _include_parent(current)
             while parent is not None:
@@ -2616,6 +2626,12 @@ def _include_import_scope(task, includes):
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
             if controller_scope and any(not _is_literal_include_template(source) for source in templates):
                 raise ValueError("templated imports with dynamic vars files require core linear")
+            portable_scope = _portable_include_scope(
+                current, templates, variables, build_selected=includes.compile_selected_vars is not None)
+            if portable_scope is None:
+                raise ValueError("static import uses a controller-only template")
+            if native_scope and not includes.build_only_selector_names:
+                return variables
             selector_reads = set()
             for source in templates:
                 reads, unknown_lookup = set(), set()
@@ -2634,9 +2650,7 @@ def _include_import_scope(task, includes):
             else:
                 includes.compile_selector_reads.update(selector_reads)
             if includes.compile_selected_vars is None:
-                variables = _portable_include_scope(current, templates, variables)
-                if variables is None:
-                    raise ValueError("runtime-only import uses a controller-only template")
+                variables = portable_scope
         return variables
 
     manager.get_vars = scoped_get_vars
@@ -2681,9 +2695,9 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                 include = task.copy(exclude_parent=True)
                 include._parent = task._parent
                 include.args = dict(args, apply=dict(args["apply"]))
+                if render_apply:
+                    include._ansiroll_include_variant_filename = fname
                 parent = include.build_parent_block()
-                if render_apply and parent.vars:
-                    parent._ansiroll_apply_filename_vars = _compile_apply_filename_vars(task, parent.vars, includes)
             roots = [os.path.realpath(basedir)]
             if role is not None:
                 roots.append(os.path.realpath(role._role_path))
@@ -2698,8 +2712,11 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                     loader=task._loader)
         except Exception:
             return None
-        includes.record_writes(blocks)
         nested_includes = _register_included(blocks)
+        if parent is not task and render_apply and parent.vars:
+            parent._ansiroll_apply_filename_vars = (
+                _compile_apply_filename_vars(task, parent.vars, includes, portable=True) if nested_includes else {})
+        includes.record_writes(blocks)
         if raw_fname != fname and all(
             ((nested.args or {}).get("_raw_params") or (nested.args or {}).get("file")) == raw_fname
             and _include_scope_key(nested) == scope
@@ -2949,10 +2966,35 @@ def _template_include_filename(task, value, includes, *, runtime_portable=False)
 
 def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
     """Project non-looped apply bindings into the filename resolver's scope."""
+    def literal_mapping(value):
+        return isinstance(value, dict) and all(not _is_templated(key) for key in value)
+
     compiled = {}
     for name, value in variables.items():
         if not _contains_dynamic_value(value):
             compiled[name] = value
+            continue
+        if portable and literal_mapping(value):
+            compiled[name] = _compile_apply_filename_vars(task, value, includes, portable=True)
+            continue
+        if portable and isinstance(value, list):
+            prefix = []
+            for index, item in enumerate(value):
+                if not _contains_dynamic_value(item):
+                    prefix.append(item)
+                    continue
+                if literal_mapping(item):
+                    # Deferred mapping members do not remove the list entry.
+                    prefix.append(_compile_apply_filename_vars(task, item, includes, portable=True))
+                    continue
+                rendered = _template_include_value(task, {name: [item]}, includes, portable=True)
+                if rendered is _UNRESOLVED_INCLUDE_VALUE:
+                    # An unresolved slot might become omit. Nothing to its
+                    # right has a guaranteed index.
+                    prefix.extend([rendered] * (len(value) - index))
+                    break
+                prefix.extend(rendered.get(name, ()))
+            compiled[name] = prefix
             continue
         # Templating a mapping lets Core drop an omitted value just as it does
         # when finalizing the original apply arguments.
@@ -2962,6 +3004,19 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False):
         else:
             compiled.update(rendered)
     return compiled
+
+
+def _has_deferred_apply_values(value):
+    pending = [value]
+    seen = set()
+    while pending:
+        member = pending.pop()
+        if member is _UNRESOLVED_INCLUDE_VALUE:
+            return True
+        if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
+            seen.add(id(member))
+            pending.extend(member.values() if isinstance(member, dict) else member)
+    return False
 
 
 def _include_template_variables(task, includes):
@@ -2979,12 +3034,13 @@ def _include_template_variables(task, includes):
     return variables, (role_vars, task_vars, role_params, include_params, extra_vars)
 
 
-def _portable_include_scope(task, sources, variables):
+def _portable_include_scope(task, sources, variables, *, build_selected=False):
     from ansible.errors import AnsibleError
     from ansible.plugins.loader import filter_loader, lookup_loader, test_loader
     from ansible.plugins.lookup import vars as builtin_vars
 
-    from .runtime import _GATHER_STRING_METHODS
+    from .runtime import (_GATHER_STRING_METHODS, _INCLUDE_STRING_METHODS, _selector_local_values,
+                          _selector_vars_key, _vars_input_at)
 
     roots = [*task.get_search_path(), task._loader.get_basedir()]
 
@@ -3020,15 +3076,42 @@ def _portable_include_scope(task, sources, variables):
         namespace, _, _ = name.rpartition(".")
         return namespace in ("", "ansible.builtin", "ansible.legacy") and builtin_jinja_path(kind)
 
+    def string_method_allowed(call, scope, bindings):
+        if call.node.attr in _GATHER_STRING_METHODS or call.node.attr == "replace":
+            return True
+        if call.args or call.kwargs or call.dyn_args is not None or call.dyn_kwargs is not None:
+            return False
+        local = bindings.get(id(call), {})
+        visible = {**scope, **_selector_local_values(local, bindings, scope)} if local else scope
+        receiver = _selector_vars_key(call.node.node, visible, (), template_variables=scope)
+        return isinstance(receiver, str)
+
+    # Core has a pure path_join filter for filenames selected at build time.
+    # Runtime-selected variants still require the standalone filter set.
+    additional_filters = ("path_join", "ansible.builtin.path_join", "ansible.legacy.path_join") if build_selected else ()
     reads = {}
     for source in sources:
         paths = set()
         dependencies = _gather_timeout_dependencies(
-            source, variables, _GATHER_STRING_METHODS, selector=True, paths=paths, vars_lookup_allowed=builtin_lookup)
+            source, variables, _INCLUDE_STRING_METHODS, selector=True, paths=paths,
+            vars_lookup_allowed=builtin_lookup, scalar_method_allowed=string_method_allowed)
         if dependencies is None or _vars_filename_controller_requirements(
-                source, dependencies, paths=paths, jinja_plugin_allowed=builtin_jinja_plugin)[0]:
+                source, dependencies, paths=paths, jinja_plugin_allowed=builtin_jinja_plugin,
+                reachable_scope=variables, additional_filters=additional_filters)[0]:
             return None
         for name, path in paths:
+            probe = None in path
+            selected_path = path[:path.index(None)] if probe else path
+            selected = _vars_input_at(variables, name, selected_path)
+            if selected is _UNRESOLVED_INCLUDE_VALUE or (not probe and _has_deferred_apply_values(selected)):
+                return None
+            for index, member in enumerate(path):
+                ambiguous = (isinstance(member, int) and member < 0
+                             or member is None and path[-1] != "defined")
+                if ambiguous:
+                    container = _vars_input_at(variables, name, path[:index])
+                    if isinstance(container, list) and _UNRESOLVED_INCLUDE_VALUE in container:
+                        return None
             reads.setdefault(name, []).append(path)
     if _core_version() >= (2, 19):
         return variables
@@ -3112,7 +3195,7 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
         parent = _include_parent(parent)
 
     def is_runtime(name):
-        if name in loop_names or variables.get(name) is _UNRESOLVED_INCLUDE_VALUE:
+        if name in loop_names:
             return True
         if ((name == "vars" and includes.controller_execution and incomplete_scope)
                 or (name in ("vars", "hostvars") and controller_vars_files)):
@@ -3132,7 +3215,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
                         defer_unknown_lookups=controller_vars_files):
         return _UNRESOLVED_INCLUDE_VALUE
-    if runtime_portable or includes.compile_selected_vars is None or portable:
+    deferred_apply = _has_deferred_apply_values(higher_layers[1])
+    if runtime_portable or includes.compile_selected_vars is None or portable or deferred_apply:
         from .runtime import _selector_template_sources
 
         sources = [source for source, _, _ in _selector_template_sources(_tag_untrusted(value))]
