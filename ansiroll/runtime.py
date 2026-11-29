@@ -1059,6 +1059,10 @@ def _registered_result(task, result, current=True):
         current)
 
 
+def _is_delegated_legacy_copy(task):
+    return task.get("action") == "ansible.legacy.copy" and bool(task.get("delegate_to"))
+
+
 def _without_delegated_metadata(result):
     cleaned = {key: value for key, value in result.items() if key != "_ansible_delegated_vars"}
     if isinstance(cleaned.get("results"), list):
@@ -6750,10 +6754,11 @@ class Runtime:
             for value in (higher_vars.get(name) for name in overlay.get(_INCLUDE_PARAMS_KEY, ()))
         )
         check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
+        delegated_copy = self.delegate_fn is not None and _is_delegated_legacy_copy(task)
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
                                       or lazy_template_vars or include_aliases or check_mode_aliases
-                                      or task.get("_missing_literal_unarchive_source")))
+                                      or task.get("_missing_literal_unarchive_source") or delegated_copy))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -7684,7 +7689,8 @@ class Runtime:
             missing_archive = task.get("_missing_literal_unarchive_source")
             delegate_fn = self.unarchive_fallback_fn if missing_archive else self.delegate_fn
             delegated = delegate_fn and (task.get("delegate_to") or task.get("fallback"))
-            if delegated and (missing_archive or task["action"].rsplit(".", 1)[-1] == "synchronize"):
+            original_delegate_args = missing_archive or _is_delegated_legacy_copy(task)
+            if delegated and (original_delegate_args or task["action"].rsplit(".", 1)[-1] == "synchronize"):
                 self._module_env = None  # TaskExecutor has the delegated inventory context.
             else:
                 self._module_env = self._task_environment(task, ctx)
@@ -7713,10 +7719,10 @@ class Runtime:
                         ),
                     }
                 else:
-                    # Native unarchive needs its original arguments so Ansible can
-                    # resolve delegated vars and apply defaults before removing omit.
+                    # Core needs original arguments to render against the delegated
+                    # inventory and apply action-specific defaults and source lookup.
                     args = None
-                    if not missing_archive:
+                    if not original_delegate_args:
                         args = _fail_on_undef(_strip_omit(
                             self._render_action_args(task.get("args") or {}, ctx, args_cache)
                         ))
@@ -10975,10 +10981,16 @@ def agent_main():
         action = (task.get("action") or "").rsplit(".", 1)[-1]
         template_native_text = (action == "template" and _legacy_templating()
                                 and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
-        missing_archive = bool(task.get("_missing_literal_unarchive_source"))
-        if missing_archive:
+        legacy_copy = _is_delegated_legacy_copy(task)
+        original_args = task.get("_missing_literal_unarchive_source") or legacy_copy
+        if original_args:
             rt._executed_task_args = None
-        native_action = action == "synchronize" or missing_archive
+        to = task.get("delegate_to")
+        if legacy_copy:
+            to = _fail_on_undef(rt.template(to, ctx))
+            if not isinstance(to, str) or not to:
+                raise ValueError("delegate_to must resolve to a nonempty host name")
+        native_action = action == "synchronize" or original_args
         modern_template = action == "template" and _core_at_least(2, 19)
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
@@ -10996,7 +11008,7 @@ def agent_main():
         deferred = {} if resolve_keys is not None else None
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
-        var_metadata = {} if missing_archive else None
+        var_metadata = {} if original_args else None
         template_metadata = {} if action == "template" else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
@@ -11006,7 +11018,7 @@ def agent_main():
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
                                    template_metadata=template_metadata, template_native_text=template_native_text),
-            "become": become, "to": task.get("delegate_to"),
+            "become": become, "to": to,
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
             "diff_mode": bool(rt.diff_mode),
@@ -11015,7 +11027,7 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
-        if missing_archive:
+        if original_args:
             frame["var_metadata"] = var_metadata
             host_metadata = {}
             frame["host_updates"] = _delegate_vars(rt._set_fact_overrides, metadata=host_metadata)
@@ -11078,7 +11090,7 @@ def agent_main():
                             template_vars[key] = _decode_iso_datetime(template_vars[key])
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                 fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
-                                                       preserve_scalars=missing_archive or template_native_text,
+                                                       preserve_scalars=original_args or template_native_text,
                                                        native_text_type=native_text_type)
             elif members is not None and type(member) is int and 0 <= member < len(members):
                 fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
@@ -11089,7 +11101,7 @@ def agent_main():
         if not reply or reply.get("t") != "delegate_result":
             return {"failed": True, "changed": False,
                     "msg": "ansiroll: controller did not return a delegate result"}
-        if missing_archive and reply.get("executed_args") is not None:
+        if original_args and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
         result = reply.get("result", {})
         diagnostics = reply.get("callback_diagnostics")

@@ -3943,6 +3943,39 @@ module.exit_json(changed=False)
         assert recap[:4] == (2, 1, 0, 0)
 
 
+@pytest.mark.parametrize("target", ["localhost", "127.0.0.1", "::1", "{{ item }}"])
+def test_strategy_delegated_legacy_copy_uses_the_controller_search_path(tmp_path, monkeypatch, target):
+    monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "0")
+    source = "selected controller input\n"
+    remote_source = "remote source fixture\n"
+    _write(tmp_path, {
+        "files/input.txt": source,
+        "input.txt": "working directory fixture\n",
+        "remote-input.txt": remote_source,
+        "play.yml": """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.legacy.copy:
+        remote_src: true
+        src: "{{ playbook_dir }}/remote-input.txt"
+        dest: "{{ playbook_dir }}/remote-output.txt"
+    - ansible.legacy.copy:
+        src: input.txt
+        dest: "{{ playbook_dir }}/controller-output.txt"
+      delegate_to: TARGETLOOP
+""".replace("TARGETLOOP", json.dumps(target) + ("\n      loop: [localhost]" if target == "{{ item }}" else "")),
+    })
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        _, recap = _ansible(tmp_path / "play.yml", strategy=strategy, returncode=0)
+        assert recap[:4] == (2, 2, 0, 0)
+        remote = tmp_path / "remote-output.txt"
+        controller = tmp_path / "controller-output.txt"
+        assert remote.read_text() == remote_source
+        assert controller.read_text() == source
+        remote.unlink()
+        controller.unlink()
+
 
 @pytest.mark.parametrize("case", ["explicit", "templated", "local-module", "missing-module"])
 def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monkeypatch, case):

@@ -956,8 +956,16 @@ class StrategyModule(StrategyBase):
                 use_original_args=missing_archive,
                 ignore_delegation=missing_archive and self._delegate_on_target, reply=reply)
         to = frame.get("to")
-        to = self._t(templar, to) if isinstance(to, str) else to
+        legacy_copy = frame.get("action") == "ansible.legacy.copy"
+        if isinstance(to, str) and not legacy_copy:
+            to = self._t(templar, to)
         local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
+        if legacy_copy and local:
+            # A module copy interprets relative src on the target. Core's
+            # action must resolve it through the task's controller search path.
+            return self._run_native_controller_task(
+                frame, host, hv, task_map or {}, play_context, resolve_play_var,
+                use_original_args=True, local_delegate=to, reply=reply)
         task_key = frame.get("runtime_id") or frame.get("uuid")
         source_task = (task_map or {}).get(task_key)
         if local and frame.get("become_omitted"):
@@ -1007,7 +1015,8 @@ class StrategyModule(StrategyBase):
             rt.become_user = previous_become_user
 
     def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None,
-                                    *, use_original_args=False, ignore_delegation=False, reply=None):
+                                    *, use_original_args=False, ignore_delegation=False, local_delegate=None,
+                                    reply=None):
         """Run an action-plugin task with Ansible's official TaskExecutor."""
         task = task_map.get(frame.get("runtime_id"))
         if task is None:
@@ -1026,6 +1035,8 @@ class StrategyModule(StrategyBase):
             wrap_data = _wrap_legacy_task_value if use_original_args and _core_version() < (2, 19) else wrap_var
             concrete = task.copy()
             original_args = concrete.args if use_original_args else None
+            if local_delegate is not None:
+                concrete.delegate_to = local_delegate
             if ignore_delegation:
                 concrete.delegate_to = None
                 target_vars = self._archive_target_vars
