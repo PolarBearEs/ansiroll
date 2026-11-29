@@ -266,6 +266,60 @@ class FilterModule:
     assert templater.render_string("{{ stamp | ansible.builtin.to_datetime | string }}", ctx) == "2024-02-09 01:02:03"
 
 
+@pytest.mark.parametrize("accept_markers", [False, True])
+@pytest.mark.parametrize(("argument", "mode"), [
+    ("{'stamp': missing_date}", "dict"),
+    ("{'nested': [missing_date]}", "nested"),
+    ("(missing_date,)", "tuple"),
+    ("[missing_date]", "iterate"),
+    ("{'stamp': missing_date}", "ignore"),
+])
+def test_legacy_datetime_filter_observes_inline_container_members(monkeypatch, accept_markers, argument, mode):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = _Templater()
+    templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
+def read_date(value, mode):
+    if mode == "dict":
+        value.get("stamp")
+    elif mode == "nested":
+        value["nested"][0]
+    elif mode == "tuple":
+        value[0]
+    elif mode == "iterate":
+        return map(lambda member: "fixture", value)
+    return "kept"
+
+read_date.accept_lazy_markers = %r
+
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": read_date}
+""" % accept_markers}])
+    source = "{{ %s | ansible.legacy.to_datetime(%r) | default('missing') }}" % (argument, mode)
+    if mode == "ignore" or accept_markers:
+        assert templater.render_string(source, {}) == (["fixture"] if mode == "iterate" else "kept")
+    else:
+        assert templater.render_string(source, {}) == "missing"
+
+
+@pytest.mark.parametrize(("result", "expected"), [
+    ("iter([1, 2])", [1, 2]),
+    ("range(1, 3)", [1, 2]),
+    ("{'day': 1}.keys()", ["day"]),
+    ("{'day': 1}.values()", [1]),
+    ("{'day': 1}.items()", [("day", 1)]),
+])
+def test_legacy_datetime_filter_materializes_modern_results(monkeypatch, result, expected):
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21")
+    templater = _Templater()
+    templater.register_plugins([{"kind": "filter", "name": "local_dates", "source": """
+class FilterModule:
+    def filters(self):
+        return {"to_datetime": lambda _: %s}
+""" % result}])
+    assert templater.render_string("{{ 0 | ansible.legacy.to_datetime }}", {}) == expected
+
+
 def test_lookup_templates_nested_constant_terms(t):
     assert render(t, "{{ lookup('list', ['{{ 1 }}']) }}") == [1]
     assert render(t, "{{ lookup('dict', {'key': '{{ 1 }}'}) }}") == {

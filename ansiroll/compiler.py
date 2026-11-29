@@ -457,7 +457,8 @@ def _condition_value(condition, variables, templater):
     def is_runtime_input(name):
         return name not in variables
 
-    if any(_depends_on_vars(variables[name], variables, is_runtime_input)
+    if any(_runtime_dependent(variables[name], variables, templater.env)
+           or _depends_on_vars(variables[name], variables, is_runtime_input)
            for name in referenced & variables.keys()):
         return None
     if not referenced.issubset(variables):

@@ -145,11 +145,11 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     known_filter_inputs = filter_inputs() if filter_inputs is not None and _core_version() >= (2, 14) else None
     # Ansible's process-global loader can still contain directories from a
     # previous compile call. Retain paths added or used by this playbook.
-    play_bases = [pb_dir]
+    play_bases = [pb_dir, *loader.playbook_dirs]
     for play in play_defs:
         play_bases.append(getattr(play, "_included_path", None) or pb_dir)
         play_bases.extend(role._role_path for role in (play.roles or ()) if role._role_path)
-    current_filter_dirs = {os.path.join(os.path.realpath(base), "filter_plugins") for base in play_bases}
+    current_filter_dirs = {os.path.realpath(os.path.join(base, "filter_plugins")) for base in play_bases}
     filter_dirs = [p for p in filter_loader._extra_dirs if p not in previous_filter_dirs or p in current_filter_dirs]
     plays = []
     actions = set()
@@ -601,6 +601,7 @@ def _make_rewriting_loader(DataLoader):
         def __init__(self):
             super().__init__()
             self.on_playbook_open = None
+            self.playbook_dirs = set()
             self._deferred_import_fields = {}
 
         def _get_file_contents(self, file_name):
@@ -634,6 +635,8 @@ def _make_rewriting_loader(DataLoader):
             # Playbooks, task files, and vars files can have the same YAML shape.
             reader = sys._getframe(1).f_code
             playbook = reader is playbook_reader
+            if playbook:
+                self.playbook_dirs.add(self.get_basedir())
             role_tasks = reader is role_reader and sys._getframe(1).f_locals.get("subdir") in ("tasks", "handlers")
             data = super(RewritingDataLoader, self).load_from_file(*args, **kwargs)
             if not (playbook or role_tasks or reader in task_readers):
@@ -961,6 +964,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
             result["_gather_setup_compile_vars"] = play_vars
     collect_datetime_alias = core_version >= (2, 14) and _references_legacy_datetime(
         result, play.get_ds(), play_vars, all_vars, manager.extra_vars, filter_inputs,
+        raw_copy_payloads=_raw_copy_payload_ids(result["tasks"] + result["handlers"]),
     )
     result["jinja_plugins"] = _collect_jinja_plugins(play, basedir, filter_dirs,
                                                     datetime_alias=collect_datetime_alias)
@@ -1728,17 +1732,63 @@ def _conditions(value):
     return lowered
 
 
-def _references_legacy_datetime(*sources):
+def _raw_copy_payload_ids(nodes):
+    """Identify actual task payloads without treating user mappings as task records."""
+    for node in nodes:
+        if node.get("special") == "copy" and "_baked" in node:
+            yield id(node["_baked"])
+        for key in ("block", "rescue", "always", "tasks", "handlers"):
+            yield from _raw_copy_payload_ids(node.get(key) or ())
+
+
+def _references_legacy_datetime(*sources, raw_copy_payloads=()):
     """Limit extra filter discovery to the alias named in build-time inputs."""
+    from jinja2 import Environment, TemplateSyntaxError, nodes
+
     from .runtime import _LEGACY_DATETIME_FILTER
 
+    def static_name(node):
+        if isinstance(node, nodes.Const):
+            return node.value if type(node.value) is str else None
+        if isinstance(node, nodes.Concat):
+            parts = node.nodes
+        elif isinstance(node, nodes.Add):
+            parts = (node.left, node.right)
+        else:
+            return None
+        strings = [static_name(part) for part in parts]
+        return "".join(strings) if all(part is not None for part in strings) else None
+
+    def mapped_alias(tree):
+        for expression in tree.find_all(nodes.Filter):
+            name = expression.name
+            for arg in expression.args:
+                if name is None or name.rsplit(".", 1)[-1] != "map":
+                    break
+                name = static_name(arg)
+                if name == _LEGACY_DATETIME_FILTER:
+                    return True
+        return False
+
+    parser = None
     pending = list(sources)
-    seen = set()
+    # Copy sources are transferred verbatim. Their task arguments can still
+    # contain expressions, including those passed to copy's inline content.
+    seen = set(raw_copy_payloads)
     while pending:
         value = pending.pop()
         if isinstance(value, str):
             if _LEGACY_DATETIME_FILTER in value:
                 return True
+            if "map" in value:
+                if parser is None:
+                    parser = Environment()
+                source = value if _is_templated(value) else "{{ " + value + " }}"
+                try:
+                    if mapped_alias(parser.parse(source)):
+                        return True
+                except (TemplateSyntaxError, RecursionError):
+                    pass
         elif isinstance(value, (dict, list, tuple)) and id(value) not in seen:
             seen.add(id(value))
             pending.extend(value)

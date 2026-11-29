@@ -1503,8 +1503,12 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
-def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, monkeypatch):
+@pytest.mark.parametrize("composition", [None, "~", "+"], ids=["direct", "concat", "add"])
+def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, monkeypatch, composition):
     from ansible.plugins.loader import filter_loader
+    value = "'2024-02-09 01:02:03'"
+    expression = (value + " | ansible.legacy.to_datetime" if composition is None else
+                  "[" + value + "] | map('ansible.legacy.' " + composition + " 'to_datetime') | first")
 
     playbook = _write(tmp_path, """
 - hosts: localhost
@@ -1513,7 +1517,7 @@ def test_legacy_to_datetime_uses_configured_override_from_group_vars(tmp_path, m
     - debug:
         msg: "{{ selected }}"
 """, {
-        "group_vars/all.yml": """selected: "{{ '2024-02-09 01:02:03' | ansible.legacy.to_datetime }}" """,
+        "group_vars/all.yml": "selected: " + json.dumps("{{ " + expression + " }}"),
         "configured/date_filters.py": """
 class FilterModule:
     def filters(self):
@@ -1581,7 +1585,11 @@ class FilterModule:
 
 
 @pytest.mark.skipif(Version(__version__) < Version("2.14"), reason="requires legacy-qualified filters")
-def test_legacy_to_datetime_defers_compiler_specialization(tmp_path):
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "extra-var-alias"])
+def test_legacy_to_datetime_defers_compiler_specialization(tmp_path, indirect):
+    expression = "'2024-02-09 01:02:03' | ansible.legacy.to_datetime"
+    condition = ("candidate" if indirect else expression) + " == 'custom fixture date'"
+    extra = {"candidate": "{{ date_alias }}", "date_alias": "{{ " + expression + " }}"} if indirect else None
     path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -1591,14 +1599,14 @@ def test_legacy_to_datetime_defers_compiler_specialization(tmp_path):
   tasks:
     - debug:
         msg: "{{ resolved }} and {{ mapped }}"
-      when: "'2024-02-09 01:02:03' | ansible.legacy.to_datetime == 'custom fixture date'"
-""", {"filter_plugins/dates.py": """
+      when: CONDITION
+""".replace("CONDITION", json.dumps(condition)), {"filter_plugins/dates.py": """
 class FilterModule:
     def filters(self):
         return {"to_datetime": lambda value: "custom fixture date"}
 """})
     script = tmp_path / "compiled.py"
-    script.write_text(compile_playbook(str(path), tree_shake=True, freeze_playbook_vars=True)[0])
+    script.write_text(compile_playbook(str(path), extra_vars=extra, tree_shake=True, freeze_playbook_vars=True)[0])
     result = subprocess.run(
         [sys.executable, str(script)], capture_output=True, text=True, cwd=tmp_path, env=_env(), timeout=30,
     )

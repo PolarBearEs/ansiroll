@@ -30,7 +30,7 @@ import hashlib
 import re
 import shlex
 from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections.abc import Generator, ItemsView, Iterator, KeysView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
@@ -3970,6 +3970,82 @@ def _custom_plugin_arg(value, converted, previous=None, copies=None):
     return normalized
 
 
+class _DatetimeFilterDict(_LazyTplDict):
+    def _read_member(self, value):
+        return _datetime_filter_member(self._rt, value)
+
+    def _mutation_value(self, key, value):
+        return self._read_member(value)
+
+    def _entries(self, *, include_keys):
+        return ItemsView(self) if include_keys else ValuesView(self)
+
+    def copy(self):
+        return type(self)(dict.items(self), self._rt, self._ctx)
+
+
+class _DatetimeFilterList(_LazyTplList):
+    def _read_member(self, value):
+        return _datetime_filter_member(self._rt, value)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return type(self)(list.__getitem__(self, index), self._rt, self._ctx)
+        return super().__getitem__(index)
+
+    def copy(self):
+        return self[:]
+
+    def pop(self, index=-1):
+        value = self[index]
+        del self[index]
+        return value
+
+
+class _DatetimeFilterTuple(_LazyTplTuple):
+    def __getitem__(self, index):
+        value = tuple.__getitem__(self, index)
+        if isinstance(index, slice):
+            return type(self)(value, self._rt, self._ctx)
+        return _datetime_filter_member(self._rt, value)
+
+    def __iter__(self):
+        for value in tuple.__iter__(self):
+            yield _datetime_filter_member(self._rt, value)
+
+
+def _datetime_filter_args(args, kwargs, templater):
+    containers = _plugin_container_copies((args, kwargs), _is_undef)
+    if not containers:
+        return args, kwargs
+
+    from types import SimpleNamespace
+
+    runtime = templater._runtime or SimpleNamespace(templater=templater)
+    converted = {}
+
+    def wrap(value):
+        identity = id(value)
+        if identity not in containers:
+            return value
+        if identity in converted:
+            return converted[identity]
+        # Inline containers already hold evaluated values. Only guard reads
+        # of marker-bearing members and preserve the aliases between containers.
+        if type(value) is dict:
+            result = converted[identity] = _DatetimeFilterDict({}, runtime, {})
+            dict.update(result, ((key, wrap(member)) for key, member in value.items()))
+        elif type(value) is list:
+            result = converted[identity] = _DatetimeFilterList([], runtime, {})
+            list.extend(result, (wrap(member) for member in value))
+        else:
+            result = _DatetimeFilterTuple((wrap(member) for member in value), runtime, {})
+            result = converted.setdefault(identity, result)
+        return result
+
+    return tuple(wrap(value) for value in args), {name: wrap(value) for name, value in kwargs.items()}
+
+
 def _wrap_custom_plugin(fn, templater):
     @wraps(fn)
     def wrapped(*args, **kwargs):
@@ -4600,7 +4676,12 @@ class _Templater:
             self._plugin_errors["filter"][_LEGACY_DATETIME_FILTER] = str(ex)
             return
 
-        invoke = _wrap_custom_plugin(fn, self)
+        def with_marker_access(*args, **kwargs):
+            if not accept_lazy:
+                args, kwargs = _datetime_filter_args(args, kwargs, self)
+            return fn(*args, **kwargs)
+
+        invoke = _wrap_custom_plugin(with_marker_access, self)
 
         @wraps(fn)
         def call(*args, **kwargs):
@@ -4612,7 +4693,7 @@ class _Templater:
             self._allow_datetime_lazy_markers = accept_lazy
             try:
                 result = invoke(*args, **kwargs)
-                return list(result) if modern and isinstance(result, Generator) else result
+                return list(result) if modern and isinstance(result, (Iterator, ItemsView, KeysView, ValuesView, range)) else result
             except _DatetimeFilterMarker as ex:
                 return ex.args[0]
             except Exception as ex:
