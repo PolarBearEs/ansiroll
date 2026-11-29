@@ -10415,6 +10415,38 @@ def test_strategy_keeps_always_delegated_loop_facts(tmp_path, final_action):
         assert "discovered_interpreter_fixture" in entries[0].read_text()
 
 
+@pytest.mark.parametrize("collision", ["loop_var", "index_var"])
+@pytest.mark.parametrize("strategy", ["linear", "ansiroll.core.ansiroll"])
+def test_strategy_does_not_replay_loop_metadata_as_facts(tmp_path, collision, strategy):
+    from ansiroll.loader import _core_version
+
+    if not (2, 19) <= _core_version() < (2, 21):
+        pytest.skip("requires Core's legacy publication of templated loop actions")
+    variable = "ansible_facts" if collision == "loop_var" else "operation"
+    control = "{loop_var: ansible_facts}" if collision == "loop_var" else (
+        "{loop_var: operation, index_var: ansible_facts}"
+    )
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    VARIABLE: {action: set_fact}
+  tasks:
+    - action: "{{ VARIABLE.action }}"
+      args: "{{ VARIABLE.args }}"
+      loop_control: CONTROL
+      loop:
+        - {action: set_fact, args: {fact_payload: recorded}, foreign_marker: loop-item}
+        - {action: debug, args: {msg: last}}
+    - assert:
+        that:
+          - fact_payload is undefined
+          - foreign_marker is undefined
+""".replace("VARIABLE", variable).replace("CONTROL", control)
+    proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_strategy_validates_each_notification_before_publishing_legacy_loop_facts(tmp_path):
     from ansiroll.loader import _core_version
 

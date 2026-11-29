@@ -2606,7 +2606,14 @@ class _SetFactLinearStrategy(_LinearStrategy):
     def _publish_legacy_debug_loop_facts(self, host, target, task, item):
         from ansible.plugins.strategy import ALWAYS_DELEGATE_FACT_PREFIXES
 
-        facts = dict(item["ansible_facts"])
+        payload = item.get("ansible_facts")
+        loop_var = item.get("ansible_loop_var")
+        # Core writes loop metadata after the action result, so a colliding
+        # variable can replace the fact payload or obscure its provenance.
+        if (not isinstance(payload, dict) or not isinstance(loop_var, str)
+                or "ansible_facts" in (loop_var, item.get("ansible_index_var"))):
+            return
+        facts = dict(payload)
         if target is None:
             delegated_host = item.get("_ansible_delegated_vars", {}).get("ansible_delegated_host")
             if delegated_host:
