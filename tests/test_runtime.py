@@ -3503,6 +3503,30 @@ def test_expanded_include_label_keeps_neighbor_metadata_private(monkeypatch, ver
     assert not {"allitems", "previtem", "nextitem"}.intersection(label)
 
 
+
+@pytest.mark.parametrize("version", ["2.19.15", "2.20.11"])
+def test_expanded_include_label_keeps_prior_neighbor_metadata_private(monkeypatch, version):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["first", "second", "third"], loop_extended=True,
+        loop_label="{{ {'prior': [prior.ansible_loop | default({})]} }}",
+        no_log="{{ ansible_loop.last }}", tasks=[
+            _task("2", "check child label", "assert", when=["ansible_loop.index == 2"], args={
+                "that": ["_ansible_item_label.prior[0].allitems[2] == 'third'"],
+            }),
+        ],
+    )
+    rt, frames = run([include])
+    assert not rt.failed
+    second = [frame for frame in frames if frame.get("is_item")][1]
+    label = second["result"]["_ansible_item_label"]["prior"][0]
+    assert label["index"] == 1
+    assert not {"allitems", "previtem", "nextitem"}.intersection(label)
+
+
 def test_no_log_censors_emitted_result_but_register_keeps_value():
     tasks = [
         _task("1", "secret", "set_fact", args={"secret_value": "hidden"},

@@ -1142,6 +1142,15 @@ def _result_with_module_fields(result):
 _NEIGHBOR_LOOP_FIELDS = frozenset(("allitems", "previtem", "nextitem"))
 
 
+def _loop_position_metadata(index, length):
+    return {
+        "index": index + 1, "index0": index,
+        "first": index == 0, "last": index == length - 1,
+        "length": length,
+        "revindex": length - index, "revindex0": length - index - 1,
+    }
+
+
 def _public_loop_metadata(extended):
     # Neighboring items can have a different no_log setting, including
     # iterations whose no_log has yet to be evaluated.
@@ -1151,7 +1160,8 @@ def _public_loop_metadata(extended):
 def _public_include_loop_label(label, extended):
     if extended is None:
         return label
-    public = _public_loop_metadata(extended)
+    length = extended["length"]
+    current_index = extended["index0"]
     memo = {}
 
     def project(value):
@@ -1161,10 +1171,14 @@ def _public_include_loop_label(label, extended):
         if identity in memo:
             return memo[identity]
         if isinstance(value, dict):
-            # Aliases may be copied or nested by template evaluation.
-            # Match the scalar iteration fields without reading neighbors.
-            metadata = all(type(dict.get(value, key)) is type(entry) and dict.__getitem__(value, key) == entry
-                           for key, entry in public.items())
+            # Aliases can carry metadata from the current or any earlier
+            # iteration. Match scalar fields without reading neighbor values.
+            index = dict.get(value, "index0")
+            metadata = (
+                type(index) is int and 0 <= index <= current_index
+                and all(type(dict.get(value, key)) is type(entry) and dict.__getitem__(value, key) == entry
+                        for key, entry in _loop_position_metadata(index, length).items())
+            )
             result = memo[identity] = {}
             for key, member in dict.items(value):
                 if not metadata or key not in _NEIGHBOR_LOOP_FIELDS:
@@ -7112,12 +7126,7 @@ class Runtime:
         extended, allitems = metadata_flags or self._loop_metadata_flags(task, ctx)
         if extended:
             n = len(items)
-            loop_info = {
-                "index": i + 1, "index0": i,
-                "first": i == 0, "last": i == n - 1,
-                "length": n,
-                "revindex": n - i, "revindex0": n - i - 1,
-            }
+            loop_info = _loop_position_metadata(i, n)
             if i > 0:
                 loop_info["previtem"] = items[i - 1]
             if i < n - 1:
