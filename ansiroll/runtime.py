@@ -3422,10 +3422,14 @@ def _finalize_legacy_native_text(value, source):
 def _legacy_native_padding(source, env):
     if source == source.strip():
         return "", ""
+    if env.keep_trailing_newline:
+        # Use Core's lexer setting even when the runtime keeps newlines for
+        # other template modes. Trailing text is restored after concatenation.
+        env = env.overlay()
+        env.keep_trailing_newline = False
+        env._inline_lexer = None
+        env = env.for_inline(source)
     tokens = list(env.lex(source))
-    # Core drops one final newline from the template before concatenation.
-    if env.keep_trailing_newline and tokens and tokens[-1][1:] == ("data", "\n"):
-        tokens.pop()
     prefix = tokens[0][2] if tokens and tokens[0][1] == "data" else ""
     suffix = tokens[-1][2] if tokens and tokens[-1][1] == "data" else ""
     return prefix, suffix

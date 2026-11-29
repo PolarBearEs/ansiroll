@@ -224,6 +224,7 @@ def test_implicit_setup_captures_lookup_after_native_alias_conversion(tmp_path, 
     ('''{{ '"min"' }} ''', '"min"'),
     (r''' {{ "\t" != "\u0009" }}''', " True"),
     (r'''{{ "path\x" }} ''', "path\\x "),
+    (r'''{{ payload if "\t" else "" }}''' + "\n\n", "a\n\n"),
 ])
 def test_implicit_setup_replays_timeout_with_padded_native_alias(tmp_path, monkeypatch, alias, expected):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
@@ -234,6 +235,7 @@ def test_implicit_setup_replays_timeout_with_padded_native_alias(tmp_path, monke
   gather_subset: [min]
   vars:
     seconds: 20
+    payload: "a\\n\\n"
     alias: ALIAS
     expected: EXPECTED
   gather_timeout: >-
