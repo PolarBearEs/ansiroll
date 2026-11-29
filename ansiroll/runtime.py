@@ -73,6 +73,12 @@ def _legacy_non_native(ctx):
     return config.get("DEFAULT_JINJA2_NATIVE") is False and _legacy_templating()
 
 
+def _bare_null_variable(source, ctx):
+    # Legacy Templar's anchored match also accepts a single final LF.
+    bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source) if isinstance(source, str) else None
+    return bare is not None and bare.group(1) in ctx and ctx[bare.group(1)] is None
+
+
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
@@ -5405,6 +5411,7 @@ class Runtime:
         self.check_mode = check_mode
         self._invocation_check_mode = check_mode
         self._copy_transfer_check_mode = None
+        self._copy_content_diff_mode = None
         self.diff_mode = diff_mode
         self.on_result = on_result
         self.become_password = become_password
@@ -6478,6 +6485,8 @@ class Runtime:
             for key, value in flags.items():
                 if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                     inherited = (node.get("apply_omit_fallback") or {}).get(key)
+                    if key == "diff" and inherited is None:
+                        inherited = self.diff_mode
                     inherited = self._bound_apply_flag(inherited, ctx)
                     if key == "become":
                         parent = (ctx.get(_INCLUDE_APPLY_FLAGS) or {}).get("become")
@@ -6854,10 +6863,11 @@ class Runtime:
             isinstance(value, _TaskVarTemplate) or isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic
             for value in (higher_vars.get(name) for name in overlay.get(_INCLUDE_PARAMS_KEY, ()))
         )
-        check_mode_aliases = bool(task_vars) and _core_at_least(2, 19) and _looks_templated(task.get("check_mode"))
+        keyword_aliases = (bool(task_vars) and _core_at_least(2, 19)
+                           and (_looks_templated(task.get("check_mode")) or _looks_templated(task.get("diff"))))
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
-                                      or lazy_template_vars or include_aliases or check_mode_aliases
+                                      or lazy_template_vars or include_aliases or keyword_aliases
                                       or task.get("_missing_literal_unarchive_source")))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
@@ -7700,7 +7710,8 @@ class Runtime:
         applied = self._bound_apply_flag(authored, ctx)
         applied_omit = isinstance(applied, _OmittedApplyBecome)
         value = _KEYWORD_OMIT if applied_omit else self._execution_flag_value(applied, ctx, keyword=key)
-        legacy_omit = ((check_mode or become) and _legacy_templating() and isinstance(omit_token, str)
+        legacy_omit = ((check_mode or become or key == "diff") and _legacy_templating()
+                       and isinstance(omit_token, str)
                        and omit_token.startswith("__omit_place_holder__") and value == omit_token)
         omitted = isinstance(value, _Omit) or value is _KEYWORD_OMIT or legacy_omit
         if omitted:
@@ -7721,8 +7732,8 @@ class Runtime:
                     raise ValueError("invalid inherited become value") from ex
             elif check_mode and fallback == "invocation":
                 return self._invocation_check_mode, omitted
-            elif check_mode and fallback == "invalid":
-                raise ValueError("invalid inherited check_mode value")
+            elif (check_mode or key == "diff") and fallback == "invalid":
+                raise ValueError("invalid inherited %s value" % key)
             else:
                 value = self._execution_flag_value(fallback, ctx, keyword=key, on_omit=True)
         applied_become = isinstance(authored, dict) and authored.get("__ansiroll_apply_flag__") == "become"
@@ -7740,6 +7751,14 @@ class Runtime:
                         value = self._execution_flag_value(inventory_become, ctx, keyword=key)
                     return _boolean(value, strict=True), True
             return effective, True
+        if value is None and key == "diff" and authored is not None:
+            if _legacy_templating() and _bare_null_variable(authored, ctx):
+                config = ctx.get("__ansiroll_controller_config") or {}
+                value = config.get("DEFAULT_NULL_REPRESENTATION")
+            elif _legacy_non_native(ctx):
+                raise TypeError("Invalid boolean value for 'diff'")
+            if value is None:
+                return False, omitted
         if value is None:
             explicit_check_mode = check_mode and (authored is not None or task.get("check_mode_null"))
             return (False if explicit_check_mode else default), omitted
@@ -7768,7 +7787,8 @@ class Runtime:
                     return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
                 if isinstance(raw, Number):
                     return raw
-        if (keyword == "check_mode" or become) and isinstance(value, str):
+        keyword_template = keyword == "check_mode" or become or (keyword == "diff" and _core_at_least(2, 19))
+        if keyword_template and isinstance(value, str):
             ctx = self._check_mode_template_context(ctx, become=become)
         rendered = _fail_on_undef(self.template(value, ctx))
         return "" if legacy_become and rendered is None and _legacy_non_native(ctx) else rendered
@@ -7832,6 +7852,7 @@ class Runtime:
         task_started = time.monotonic()
         inherited_check_mode = self.check_mode
         inherited_transfer_check_mode = self._copy_transfer_check_mode
+        inherited_content_diff_mode = self._copy_content_diff_mode
         inherited_diff_mode = self.diff_mode
         inherited_become_user = self.become_user
         provenance = {"mode": "native-agent"}
@@ -7842,13 +7863,19 @@ class Runtime:
             modes = args_cache.get("execution_modes") if args_cache is not None else None
             if modes is None:
                 check_mode, check_omitted = self._execution_flag(task, "check_mode", ctx, inherited_check_mode)
-                diff_mode, _ = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
+                diff_mode, diff_omitted = self._execution_flag(task, "diff", ctx, inherited_diff_mode)
                 become, become_omitted = self._execution_flag(task, "become_override", ctx, become)
                 # Older copy actions gate transfer on PlayContext.
                 keep_transfer_mode = check_omitted or task.get("check_mode_null")
                 transfer_mode = (self._invocation_check_mode if keep_transfer_mode and not _core_at_least(2, 17)
                                  else inherited_transfer_check_mode)
-                modes = check_mode, diff_mode, become, transfer_mode, become_omitted
+                content_diff_mode = inherited_content_diff_mode
+                if (task.get("special") in ("copy", "template") and diff_omitted
+                        and _core_at_least(2, 14) and not _core_at_least(2, 17)):
+                    # These Core releases use PlayContext.diff for copy action
+                    # content and the restored task flag for module calls.
+                    content_diff_mode = inherited_diff_mode
+                modes = check_mode, diff_mode, become, transfer_mode, become_omitted, content_diff_mode
                 if args_cache is not None:
                     args_cache["execution_modes"] = modes
         except Exception as ex:
@@ -7856,8 +7883,14 @@ class Runtime:
                     "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex),
                     "_ansiroll_unknown_outcome": True}
         try:
-            self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode, become_omitted = modes
-            self._task_diff_modes[id(task)] = self.diff_mode
+            (self.check_mode, self.diff_mode, become, self._copy_transfer_check_mode,
+             become_omitted, self._copy_content_diff_mode) = modes
+            callback_diff_mode = self.diff_mode or bool(self._copy_content_diff_mode)
+            if task.get("loop") is not None and self._copy_content_diff_mode is not None:
+                # Core restores the authored task after each loop item and
+                # checks its unrendered diff keyword before sending the callback.
+                callback_diff_mode = bool(task.get("diff"))
+            self._task_diff_modes[id(task)] = callback_diff_mode
             become_user = task.get("become_user")
             if become and become_omitted and not (self.delegate_fn and task.get("delegate_to")):
                 become_user = ctx.get("ansible_become_user", become_user)
@@ -7966,6 +7999,7 @@ class Runtime:
             self._module_env = None
             self.check_mode = inherited_check_mode
             self._copy_transfer_check_mode = inherited_transfer_check_mode
+            self._copy_content_diff_mode = inherited_content_diff_mode
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
@@ -9080,7 +9114,10 @@ class Runtime:
         local_checksum = hashlib.sha1(data).hexdigest()
         result = {"diff": []}
         if local_checksum != dest_status.get("checksum"):
-            if self.diff_mode and not raw:
+            content_diff_mode = self._copy_content_diff_mode
+            if content_diff_mode is None:
+                content_diff_mode = self.diff_mode
+            if content_diff_mode and not raw:
                 result["diff"].append(self._copy_diff(
                     task, dest_file, data, source_display, from_content, become))
             transfer_check_mode = self._copy_transfer_check_mode
@@ -11454,8 +11491,11 @@ def agent_main():
             frame["host_metadata"] = host_metadata
         if template_metadata:
             frame["template_metadata"] = template_metadata
-        if action == "template" and rt._copy_transfer_check_mode is not None:
-            frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+        if action == "template":
+            if rt._copy_transfer_check_mode is not None:
+                frame["copy_transfer_check_mode"] = rt._copy_transfer_check_mode
+            if rt._copy_content_diff_mode is not None:
+                frame["copy_content_diff_mode"] = rt._copy_content_diff_mode
         if task.get("become_omitted"):
             frame["become_omitted"] = True
         if lazy_play is not None and deferred:
