@@ -1287,6 +1287,12 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             return -node.node.value if isinstance(node, nodes.Neg) else node.node.value
         return _UNRESOLVED_SELECTOR_KEY
 
+    def bound_scalar(node, bindings):
+        if isinstance(node, nodes.Name):
+            sources = bindings.get(id(node), {}).get(node.name, ())
+            return _selector_local_values({node.name: sources}, bindings)[node.name]
+        return literal_scalar(node)
+
     def literal_default_fallback(node, bindings):
         trims = []
         while isinstance(node, nodes.Filter) and node.name == "trim":
@@ -1307,15 +1313,9 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
         if not isinstance(fallback, nodes.Const) or not _is_templated(fallback.value):
             return None
 
-        def bound_scalar(node):
-            if isinstance(node, nodes.Name):
-                sources = bindings.get(id(node), {}).get(node.name, ())
-                return _selector_local_values({node.name: sources}, bindings)[node.name]
-            return literal_scalar(node)
-
-        primary = bound_scalar(node.node)
+        primary = bound_scalar(node.node, bindings)
         if primary is not _UNRESOLVED_SELECTOR_KEY:
-            boolean = bound_scalar(options["boolean"]) if "boolean" in options else False
+            boolean = bound_scalar(options["boolean"], bindings) if "boolean" in options else False
             if primary or (boolean is not _UNRESOLVED_SELECTOR_KEY and not boolean):
                 return None
         text = fallback.value
@@ -1762,21 +1762,36 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             begin = offset
         return "".join((*parts, source[begin:])), prefix
 
-    def expanded_option_values(mapping):
-        # Python receives only the final value for each key. An unknown key
-        # can overwrite any preceding option, so only take established values.
+    def expanded_option_values(mapping, bindings):
+        # A computed key can leave an earlier option intact. Remove only
+        # values known to have a later write to the same key.
         seen = set()
         options = []
         for pair in reversed(mapping.items):
             key = literal_key(pair.key)
             if key is _UNRESOLVED_SELECTOR_KEY:
-                break
-            if not isinstance(key, str):
+                key = bound_scalar(pair.key, bindings)
+            if key is _UNRESOLVED_SELECTOR_KEY:
+                options.append(pair.value)
+            elif not isinstance(key, str):
                 return ()
-            if key not in seen:
+            elif key not in seen:
                 seen.add(key)
                 options.append(pair.value)
         return reversed(options)
+
+    @lru_cache(maxsize=64)
+    def parse_guard_projection(source, parser):
+        tree = parser.parse(source)
+        # Jinja joins adjacent literals before analysis. Keep incoming
+        # guards intact when another template or expression can be emitted.
+        if any(_is_templated(literal.value) for literal in tree.find_all(nodes.Const)):
+            return tree, None
+        if any(_LOOKUP_CALL_TEXT.search(part.data) for part in tree.find_all(nodes.TemplateData)):
+            return tree, None
+        return tree, frozenset(name.name for name in tree.find_all(nodes.Name))
+
+    analysis_errors = (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error)
 
     def collect(text, environment, *, evaluate_output=False):
         indirect = evaluate_output is _LookupIndirectAssertion
@@ -1794,12 +1809,17 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
             projected_unknown, lexical_fallback, authored_prefix = projection or (None, False, None)
             if not _LOOKUP_CALL_TEXT.search(source):
                 continue
-            # A name absent from both the template and its embedded literals
-            # cannot constrain this scan. Retain all guards when escapes,
-            # concatenation, statements or removed comments can assemble text.
-            if (inherited and not evaluate_output
+            tree = None
+            # Recursive syntax, projection and escapes can assemble names.
+            # Restrict projection to templates whose parsed names are final.
+            if (inherited and not evaluate_output and projection is None
                     and not any(part in source for part in ("~", "\\", "{%", "{#"))):
-                inherited = frozenset((name, value) for name, value in inherited if name in source)
+                try:
+                    tree, relevant = parse_guard_projection(source, parser)
+                except analysis_errors:
+                    continue
+                if relevant is not None:
+                    inherited = frozenset((name, value) for name, value in inherited if name in relevant)
             source_key = queued[:-1]
             paths = sources.setdefault(source_key, set())
             if inherited in paths or empty in paths or any(path < inherited for path in paths):
@@ -1814,7 +1834,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                 paths.clear()
             paths.add(inherited)
             try:
-                tree = parser.parse(source)
+                if tree is None:
+                    tree = parser.parse(source)
                 if projected_unknown:
                     # An unknown emitted fragment can land inside a quoted
                     # string. Keep that literal unknown while folding tests
@@ -1837,7 +1858,7 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     tree, {}, retain_mutable=True, lookup_inputs=True, value_branches=value_branches)
                 guards = lookup_guards(tree, bindings, unreachable, inherited)
                 analysis = bindings, unreachable, value_branches, guards
-            except (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error):
+            except analysis_errors:
                 if lexical_fallback:
                     # Interpolation may supply syntax rather than a value.
                     for plugin, term in projected_first_terms(source, projected_unknown):
@@ -1921,7 +1942,8 @@ def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
                     for expansion, path in values((call.dyn_kwargs,), analysis, macro_options=True,
                                                   trace=True, required=required):
                         if isinstance(expansion, nodes.Dict):
-                            expanded_options.extend((value, path) for value in expanded_option_values(expansion))
+                            expanded_options.extend((value, path)
+                                                    for value in expanded_option_values(expansion, bindings))
                 # Bound synthesized text and alternatives when aliases repeat
                 # an operand. A shadowed callable may render in another scope.
                 same_context = all(binding is None for binding in local)

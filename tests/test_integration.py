@@ -667,29 +667,95 @@ def test_controller_lookup_names_keeps_compatible_guard_on_repeated_nested_calls
     assert _controller_lookup_names(source + "".join(callers)) == {"env": expected, "config": set()}
 
 
-def test_compiled_controller_lookup_keeps_only_final_expanded_option_value(tmp_path, monkeypatch):
+@pytest.mark.parametrize("key_source", ["literal", "bound-alias", "computed-then-literal"])
+def test_compiled_controller_lookup_keeps_only_final_expanded_option_value(tmp_path, monkeypatch, key_source):
     monkeypatch.setenv("ANSIROLL_SYNTHETIC_OVERWRITTEN", "erased")
     monkeypatch.setenv("ANSIROLL_SYNTHETIC_RETAINED", "retained")
     monkeypatch.delenv("ANSIROLL_SYNTHETIC_MISS", raising=False)
+    playbook = tmp_path / "play.yml"
+    prefix = "{% set option_name = 'default' %}" if key_source == "bound-alias" else ""
+    key = "option_name" if key_source == "bound-alias" else "'default'"
+    computed = "option_name: 'unused'," if key_source == "computed-then-literal" else ""
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          PREFIX{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', **{
+              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_OVERWRITTEN') | first }}",
+              COMPUTED
+              KEY: "{{ q('env', 'ANSIROLL_SYNTHETIC_RETAINED') | first }}"
+          }) }}
+""".replace("PREFIX", prefix).replace("COMPUTED", computed).replace("KEY", key))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_SYNTHETIC_RETAINED": "retained"}
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_RETAINED")
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                      extra_vars={"option_name": "default"})
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert frames[0]["result"]["msg"] == "retained"
+
+
+def test_compiled_controller_lookup_keeps_possible_default_before_computed_option(tmp_path, monkeypatch):
+    target = "ANSIROLL_SYNTHETIC_COMPUTED_DEFAULT"
+    monkeypatch.setenv(target, "captured-fixture")
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_COMPUTED_MISS", raising=False)
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
   gather_facts: false
   tasks:
     - debug:
         msg: >-
-          {{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', **{
-              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_OVERWRITTEN') | first }}",
-              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_RETAINED') | first }}"
+          {{ lookup('env', 'ANSIROLL_SYNTHETIC_COMPUTED_MISS', **{
+              'default': "{{ lookup('env', 'ANSIROLL_SYNTHETIC_COMPUTED_DEFAULT') }}",
+              option_name: 'fixed'
           }) }}
 """)
     plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
-    assert plan["controller_env"] == {"ANSIROLL_SYNTHETIC_RETAINED": "retained"}
-    monkeypatch.delenv("ANSIROLL_SYNTHETIC_RETAINED")
-    frames = []
-    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
-    runtime.run_play(plan)
-    assert not runtime.failed
-    assert frames[0]["result"]["msg"] == "retained"
+    assert plan.get("controller_env", {}) == {target: "captured-fixture"}
+    monkeypatch.delenv(target)
+    for name, expected in (("other", "captured-fixture"), ("default", "fixed")):
+        frames = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                          extra_vars={"option_name": name})
+        runtime.run_play(plan)
+        assert not runtime.failed
+        assert frames[0]["result"]["msg"] == expected
+
+
+@pytest.mark.parametrize("reachable", [False, True])
+def test_compiled_controller_lookup_preserves_guard_across_adjacent_literals(tmp_path, monkeypatch, reachable):
+    target = "ANSIROLL_SYNTHETIC_ADJACENT_TARGET"
+    monkeypatch.setenv(target, "reachable-fixture")
+    for suffix in ("OUTER", "INNER"):
+        monkeypatch.delenv("ANSIROLL_SYNTHETIC_ADJACENT_" + suffix, raising=False)
+    nested = """{{ lookup('env', 'ANSIROLL_SYNTHETIC_ADJACENT_INNER',
+               default="{{ q('env', 'ANSIROLL_SYNTHETIC_ADJACENT_TARGET') | first if fl"
+                       "ag else 'fixed' }}") }}"""
+    guard = "flag" if reachable else "not flag"
+    source = ("{% if " + guard + " %}"
+              "{{ lookup('env', 'ANSIROLL_SYNTHETIC_ADJACENT_OUTER', default=" + json.dumps(nested) + ") }}"
+              "{% else %}fixed{% endif %}")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: EXPRESSION
+""".replace("EXPRESSION", json.dumps(source)))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    expected_env = {target: "reachable-fixture"} if reachable else {}
+    assert plan.get("controller_env", {}) == expected_env
+    monkeypatch.delenv(target)
+    for flag in (False, True):
+        frames = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                          extra_vars={"flag": flag})
+        runtime.run_play(plan)
+        assert not runtime.failed
+        assert frames[0]["result"]["msg"] == ("reachable-fixture" if reachable and flag else "fixed")
 
 
 def test_controller_lookup_names_keeps_plugin_associated_with_its_starred_terms():
