@@ -6765,6 +6765,8 @@ def test_standalone_become_omit_validates_inherited_template(tmp_path, monkeypat
     host_vars = {"inventory_hostname": "localhost"}
     if scope in ("block-inventory", "role-apply-native-omit"):
         host_vars["ansible_become"] = False
+    if scope == "role-apply-search-path":
+        host_vars["ansible_search_path"] = [str(tmp_path / "inventory-shadow")]
     runtime = Runtime({}, "", host_vars, on_result=frames.append)
     observed = []
 
