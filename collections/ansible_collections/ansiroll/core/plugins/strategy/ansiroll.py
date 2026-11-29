@@ -340,6 +340,8 @@ class StrategyModule(StrategyBase):
         if any(item["kind"] == "vars-file-include" for item in controller_reasons):
             self._requires_linear_fallback = True
             linear_reason = "vars-file task selection requires core linear"
+        elif any(item["kind"] == "vars-file-handler" for item in controller_reasons):
+            linear_reason = "templated handler names with dynamic vars files require core linear"
         elif self._requires_linear_fallback:
             linear_reason = "dynamic role or templated action requires core linear"
         elif any(item["kind"] == "vault-source" for item in controller_reasons):
@@ -478,10 +480,15 @@ class StrategyModule(StrategyBase):
             if node.get("_missing_literal_unarchive_source")
         }
         self._deferred_vars_file_keys = (
-            set(play_node.get("vars") or {}) if play_node.get("deferred_vars_files") else None
+            set(play.vars or {}) if play_node.get("controller_vars_files") else None
         )
 
         self._ansiballz = embedder.ansiballz_code or ""
+        self._live_archive_sources = {
+            node["runtime_id"]: node.pop("_live_archive_source_patterns")
+            for node in _walk_play_nodes([play_node])
+            if node.get("_live_archive_source") and node.get("runtime_id")
+        }
         source = _render_source([play_node], modules, self._ansiballz)
         task_map = self._build_task_map(play, play_node)
         if gather_task is not None:
@@ -695,11 +702,17 @@ class StrategyModule(StrategyBase):
                                  frame.get("name") or frame.get("action")))
             elif t == "source":
                 lookup_task_id = frame.get("lookup_task_id")
-                role_task = task_map.get(lookup_task_id) if lookup_task_id else None
-                if lookup_task_id and role_task is None:
+                role_task = task_map.get(lookup_task_id) if isinstance(lookup_task_id, str) else None
+                archive_decrypt = frame.get("archive_decrypt")
+                archive_patterns = self._live_archive_sources.get(lookup_task_id, ()) if role_task is not None else ()
+                if "archive_decrypt" in frame and (type(archive_decrypt) is not bool or not archive_patterns):
+                    source_result = {"error": "controller archive read was not scheduled for this task"}
+                elif lookup_task_id and role_task is None:
                     source_result = {"error": "could not identify the role source's task"}
                 else:
-                    source_result = self._read_controller_source(frame.get("path"), role_task=role_task)
+                    source_result = self._read_controller_source(
+                        frame.get("path"), role_task=role_task, archive_decrypt=archive_decrypt,
+                        archive_patterns=archive_patterns)
                 chan.send({
                     "t": "source_result",
                     "source": source_result,
@@ -786,10 +799,18 @@ class StrategyModule(StrategyBase):
         _discard_private_rescue_facts(manager, host_name, facts)
 
     @staticmethod
-    def _read_controller_source(path, *, role_task=None):
+    def _read_controller_source(path, *, role_task=None, archive_decrypt=None, archive_patterns=()):
         """Read a runtime-created controller file for in-memory target transfer."""
         if not path:
             return {"error": "controller source %r is not a regular file" % path}
+        if archive_decrypt is not None:
+            from ansiroll.loader import _linked_role_source_matches
+
+            if role_task is None or not isinstance(path, str) or "\0" in path or ".." in path.split(os.sep) or not any(
+                    (pattern == path if isinstance(pattern, str)
+                     else _linked_role_source_matches(pattern, path))
+                    for pattern in archive_patterns):
+                return {"error": "controller archive %r does not match the task's src" % path}
         try:
             if role_task is None:
                 try:
@@ -817,9 +838,14 @@ class StrategyModule(StrategyBase):
                 fullpath = loader.path_dwim_relative_stack(role_task.get_search_path(), subdir, path)
                 realpath = os.path.realpath(fullpath)
                 absolute = os.path.abspath(fullpath)
-                if realpath != absolute:
+                if realpath != absolute or archive_decrypt is not None:
                     roots = {os.path.abspath(root): os.path.realpath(root)
                              for root in _role_source_roots(role_task, loader.get_basedir())}
+                if archive_decrypt is not None and not any(
+                        _visible_below(absolute, root) and _visible_below(realpath, real_root)
+                        for root, real_root in roots.items()):
+                    return {"error": "controller archive %r is outside its task's source directories" % path}
+                if realpath != absolute:
                     # Declared roots may themselves be reached through links.
                     ordinary = any(
                         os.path.commonpath((absolute, root)) == root
@@ -838,6 +864,8 @@ class StrategyModule(StrategyBase):
                     data = fh.read()
             finally:
                 os.close(fd)
+            if archive_decrypt:
+                data, _ = _decrypt_controller_file(loader, fullpath, data)
             return {
                 "data": base64.b64encode(data).decode("ascii"),
                 "meta": {
@@ -1325,6 +1353,14 @@ class StrategyModule(StrategyBase):
 
                 for name, packed in metadata.items():
                     value = _restore_rescue_scalars({"value": job_vars[name], **packed})
+                    for path in packed.get("unsafe_paths", ()):
+                        if not path:
+                            value = _mark_unsafe(value)
+                            continue
+                        container = value
+                        for key in path[:-1]:
+                            container = container[key]
+                        container[path[-1]] = _mark_unsafe(container[path[-1]])
                     job_vars[name] = self._restore_play_fallback(
                         value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()),
                         runtime_marker=runtime_marker,
@@ -1365,8 +1401,11 @@ class StrategyModule(StrategyBase):
                 if frame.get("defer_template_names"):
                     job_vars[_DEFER_LOOKUP_NAMES] = True
                 hostvars = job_vars.get("hostvars")
+                block_sources = set(frame.get("legacy_block_sources") or ())
                 for name in names:
-                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name))
+                    source = job_vars.get(name) if name in block_sources else None
+                    job_vars[name] = _DelegatedTemplateValue(lambda name=name: load_template_var(name),
+                                                             legacy_source=source)
                 if inline_hostvars := frame.get("inline_hostvars"):
                     host = inline_hostvars["host"]
                     inline_names = set(inline_hostvars["inline"])
@@ -1597,7 +1636,6 @@ class StrategyModule(StrategyBase):
 
         def read_selected(path):
             from ansible.errors import AnsibleFileNotFound, AnsibleParserError
-            from ansiroll.loader import _core_version
 
             path = loader.path_dwim(path)
             try:
@@ -1613,11 +1651,7 @@ class StrategyModule(StrategyBase):
                 raise AnsibleFileNotFound("Unable to retrieve file contents.", file_name=path) from ex
             except OSError as ex:
                 raise AnsibleParserError("could not read selected vars file %r" % path) from ex
-            if _core_version() < (2, 19):
-                return loader._decrypt_if_vault_data(data, os.fsencode(path))
-            from ansible._internal._datatag._tags import Origin
-
-            return loader._decrypt_if_vault_data(Origin(path=path).tag(data))
+            return _decrypt_controller_file(loader, path, data)
 
         loader.load_from_file = capture
         try:
@@ -1649,7 +1683,7 @@ class StrategyModule(StrategyBase):
         missing = sorted(keys - current_vars.keys(), key=str)
         mapping_keys = []
         try:
-            serialized = _json_blob(refreshed, mapping_keys, strict_keys=active_keys)
+            serialized = _json_blob(refreshed, mapping_keys, strict_keys=active_keys, play_scope=True)
         except AnsibleError as ex:
             return {"error": str(ex)}
         if snapshot is not None:
@@ -1661,8 +1695,7 @@ class StrategyModule(StrategyBase):
             "names": sorted(set(self._cur_play.vars or {}) | active_keys, key=str),
             "missing": missing,
             "mapping_keys": mapping_keys,
-            "controller_lookups": self._controller_lookups(
-                {key: current_vars[key] for key in active_keys & current_vars.keys()}),
+            "controller_lookups": self._controller_lookups(refreshed),
         }
 
     @staticmethod
@@ -1683,7 +1716,9 @@ class StrategyModule(StrategyBase):
         }
 
     def _controller_lookup_header(self, variables, selected_vars_files):
-        keys = self._vars_file_keys(selected_vars_files) & variables.keys()
+        keys = self._vars_file_keys(selected_vars_files)
+        keys.update(self._deferred_vars_file_keys or ())
+        keys.intersection_update(variables)
         if not keys:
             return ""
         sources = {key: variables[key] for key in keys}
@@ -1746,7 +1781,7 @@ class StrategyModule(StrategyBase):
         def snapshot(values, scope):
             return _json_blob(values, mapping_keys[scope],
                               scalars=scalars.setdefault(scope, []) if native_text_type or scope == "overrides" else None,
-                              native_text_type=native_text_type)
+                              native_text_type=native_text_type, preserve_vault=True)
 
         loop_items = []
         references = {}
@@ -2202,6 +2237,16 @@ def _register_names(task):
     return [str(value)] if value else []
 
 
+def _decrypt_controller_file(loader, path, data):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        return loader._decrypt_if_vault_data(data, os.fsencode(path))
+    from ansible._internal._datatag._tags import Origin
+
+    return loader._decrypt_if_vault_data(Origin(path=path).tag(data))
+
+
 def _controller_fallbacks(play_node):
     found = []
 
@@ -2215,6 +2260,9 @@ def _controller_fallbacks(play_node):
             if node.get("type") == "include":
                 walk(node.get("tasks"))
                 walk(node.get("handlers"))
+            if node.get("controller_handler_name"):
+                found.append({"kind": "vars-file-handler", "task": node.get("name"),
+                              "reason": "handler name requires hostless vars-file selection"})
             if node.get("fallback"):
                 kind = "controller-fallback"
                 if node.get("_deferred_vault_source"):
@@ -2612,7 +2660,8 @@ def _compact_startup_loop_items(values, table, identities, *, private=False, nat
     return snapshot, references
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, native_text_type=None):
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_scope=False,
+               native_text_type=None, preserve_vault=False):
     from ansiroll.loader import _tag_untrusted
     from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types, _pack_delegated_value
 
@@ -2631,8 +2680,10 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, nativ
     wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()
     if native_text_type is not None:
         wire_types += (native_text_type,)
+    preserve_vault = preserve_vault or play_scope
     try:
-        tagged = _tag_untrusted(values, template_syntax_only=True, native_text_type=native_text_type)
+        tagged = _tag_untrusted(values, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
+                                native_text_type=native_text_type)
         if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
                 and (not wire_types or not _contains_wire_types(tagged, wire_types))):
             return json.dumps(tagged, default=str)
@@ -2641,7 +2692,8 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, nativ
     safe = {}
     for k, v in (values or {}).items():
         try:
-            v = _tag_untrusted(v, template_syntax_only=True, native_text_type=native_text_type)
+            v = _tag_untrusted(v, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
+                                native_text_type=native_text_type)
             typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
             typed_values = bool(wire_types) and _contains_wire_types(v, wire_types)
             if typed_keys or typed_values:
