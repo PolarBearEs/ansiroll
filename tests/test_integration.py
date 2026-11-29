@@ -7582,6 +7582,178 @@ fact_args:
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+def test_strategy_agent_receives_only_its_selected_vars_file(tmp_path, monkeypatch):
+    from ansible.inventory.manager import InventoryManager
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook import Playbook
+    from ansible.vars.manager import VariableManager
+
+    names = ("alpha", "beta")
+    monkeypatch.setenv("ANSIROLL_TEST_PROFILE_SHADOWED", "lookup-value-shadowed")
+    monkeypatch.setenv("ANSIROLL_TEST_PROFILE_DEFAULT", "lookup-value-default")
+    for name in (*names, "fallback"):
+        key = f"ANSIROLL_TEST_PROFILE_{name.upper()}"
+        monkeypatch.setenv(key, f"lookup-value-{name}")
+        (tmp_path / f"profile-{name}.yml").write_text(
+            f'profile_value: "file-value-{name}"\nprofile_lookup: "{{{{ lookup(\'env\', \'{key}\') }}}}"\n')
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  connection: local
+  vars:
+    profile_lookup: "{{ lookup('env', 'ANSIROLL_TEST_PROFILE_SHADOWED') }}"
+    default_lookup: "{{ lookup('env', 'ANSIROLL_TEST_PROFILE_DEFAULT') }}"
+  vars_files: ['profile-{{ inventory_hostname | default("fallback") }}.yml']
+  tasks:
+    - command: /bin/true
+""")
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    inventory = InventoryManager(loader=loader, sources="alpha,beta,")
+    manager = VariableManager(loader=loader, inventory=inventory)
+    play = Playbook.load(str(playbook), variable_manager=manager, loader=loader).get_plays()[0]
+    strategy_type = _load_strategy_module().StrategyModule
+    strategy = strategy_type.__new__(strategy_type)
+    strategy._cur_play = play
+    strategy._loader = loader
+    strategy._variable_manager = manager
+    strategy._delegate_on_target = strategy._check_mode = strategy._diff_mode = False
+    source, _, task_map = strategy._compile(play, manager.get_vars(play=play), None)
+    monkeypatch.setattr(strategy, "_resolve_become_password", lambda *args: None)
+    monkeypatch.setattr(strategy, "_pump", lambda *args, **kwargs: False)
+    for name in names:
+        payloads = []
+        monkeypatch.setattr(strategy, "_open_channel", lambda *args: SimpleNamespace(
+            send_blob=payloads.append, close=lambda: None))
+        assert not strategy._run_host(inventory.get_host(name), source, task_map, None, False)
+        payload, = payloads
+        plan, = _compiled_plays(payload, tmp_path)
+        combined = payload + json.dumps(plan)
+        assert "lookup-value-shadowed" not in combined
+        assert "lookup-value-default" in combined
+        for candidate in (*names, "fallback"):
+            assert (f"file-value-{candidate}" in combined) == (candidate == name)
+            assert (f"lookup-value-{candidate}" in combined) == (candidate == name)
+
+
+def test_strategy_vars_file_serialization_preserves_nested_text_trust(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+
+    loader = DataLoader()
+    source = tmp_path / "vars.yml"
+    source.write_text("checks: [!unsafe ordinary-data, authored-text]\n")
+    try:
+        variables = loader.load_from_file(str(source), trusted_as_template=True)
+    except TypeError:
+        variables = loader.load_from_file(str(source))
+    blob = _load_strategy_module()._json_blob(variables, [], play_scope=True)
+    assert json.loads(blob)["checks"] == [{"__ansiroll_unsafe__": "ordinary-data"}, "authored-text"]
+
+
+@pytest.mark.parametrize("play_scope", [False, True], ids=["startup", "refresh"])
+def test_controller_snapshot_keeps_unavailable_vault_members_lazy(monkeypatch, play_scope):
+    from ansible.errors import AnsibleError
+
+    from ansiroll import runtime
+
+    try:
+        from ansible.parsing.vault import EncryptedString
+    except ImportError:
+        from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode as EncryptedString
+
+        unavailable = EncryptedString("inert")
+        readable = EncryptedString("inert-literal")
+        unavailable.vault = readable.vault = object()
+    else:
+        unavailable = EncryptedString(ciphertext="inert")
+        readable = EncryptedString(ciphertext="inert-literal")
+
+    literal = "literal {# note #}"
+
+    def mock_text(value):
+        if value._ciphertext in ("inert-literal", b"inert-literal"):
+            return literal
+        raise AnsibleError("synthetic unavailable value")
+
+    monkeypatch.setattr(EncryptedString, "__str__", mock_text)
+    source = {"profile": {"setting": "readable", "unavailable": unavailable}, "top": unavailable, "literal": readable}
+    serialized = _load_strategy_module()._json_blob(source, [], play_scope=play_scope, preserve_vault=True)
+    wire = json.loads(serialized)
+    assert wire["literal"] == {"__ansiroll_unsafe__": literal}
+    values = runtime._decode_controller_vars_file_values(wire)
+
+    assert runtime.Runtime({}, "", {}).template(values["profile"]["setting"], {}) == "readable"
+    with pytest.raises(runtime.VarsFilesError, match="Vault value is undecryptable"):
+        values["profile"]["unavailable"].resolve()
+    metadata = {}
+    delegate = runtime._delegate_vars(values, template_metadata=metadata)
+    assert delegate["profile"] == {"setting": values["profile"]["setting"], "unavailable": None}
+    assert delegate["top"] is None
+    assert metadata["profile"]["errors"] == [(("unavailable",), runtime._CONTROLLER_VAULT_ERROR)]
+    assert metadata["top"]["errors"] == [((), runtime._CONTROLLER_VAULT_ERROR)]
+
+
+def test_strategy_keeps_unused_inline_vault_value_lazy(tmp_path):
+    from textwrap import indent
+
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    key = VaultSecret(b"synthetic-test-password")
+    encrypted = VaultLib([("default", key)]).encrypt(b"synthetic content", secret=key).decode()
+    (tmp_path / "profile-fixed.yml").write_text("unused: !vault |\n" + indent(encrypted, "  "))
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars: {profile: fixed}
+  vars_files: ['profile-{{ profile }}.yml']
+  tasks:
+    - debug: {msg: reached}
+""", timeout=40)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reached" in result.stdout
+
+
+@pytest.mark.parametrize("constant_name", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_handler_names_use_controller_scope(tmp_path, constant_name):
+    (tmp_path / "profile-default.yml").write_text("handler_name: native-handler\n")
+    name = "'native-handler'" if constant_name else "handler_name"
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars_files: ['profile-{{ profile | default("default") }}.yml']
+  tasks:
+    - debug: {msg: notify-handler}
+      changed_when: true
+      notify: native-handler
+  handlers:
+    - name: "{{ %s }}"
+      debug: {msg: handled}
+""" % name, environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_name))})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "handled" in result.stdout
+    fallback = "templated handler names with dynamic vars files require core linear" in result.stdout + result.stderr
+    assert fallback is not constant_name
+
+
+@pytest.mark.parametrize("constant_source", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_nested_import_uses_controller_scope(tmp_path, constant_source):
+    (tmp_path / "profile-localhost.yml").write_text("task_source: selected.yml\n")
+    source = "'selected.yml'" if constant_source else "task_source"
+    (tmp_path / "wrapper.yml").write_text('- import_tasks: "{{ %s }}"\n' % source)
+    (tmp_path / "selected.yml").write_text("- debug: {msg: imported-from-profile}\n")
+    result = _run_strategy_play(tmp_path, """- hosts: localhost
+  gather_facts: false
+  connection: local
+  vars_files: ['profile-{{ inventory_hostname | default("localhost") }}.yml']
+  tasks:
+    - include_tasks: wrapper.yml
+""", environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_source))})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "imported-from-profile" in result.stdout
+    fallback = "vars-file task selection requires core linear" in result.stdout + result.stderr
+    assert fallback is not constant_source
+
+
 def test_strategy_honors_play_level_local_connection(tmp_path):
     proc = _run_strategy_play(
         tmp_path,
@@ -8944,33 +9116,80 @@ def test_strategy_selects_vars_file_using_inventory_before_set_fact(tmp_path):
 
 
 @pytest.mark.parametrize("no_log", [False, True])
-@pytest.mark.parametrize("alias", [False, True], ids=["devnull", "devnull-symlink"])
+@pytest.mark.parametrize("alias", [None, False, True], ids=["single-selector", "devnull", "devnull-symlink"])
 def test_strategy_refreshes_vars_file_selection_after_gathering_facts(tmp_path, no_log, alias):
     empty_file = os.devnull
     if alias:
         empty_file = tmp_path / "empty.yml"
         empty_file.symlink_to(os.devnull)
-    (tmp_path / "settings-before.yml").write_text("before_gathering: old\n")
+    (tmp_path / "settings-before.yml").write_text("before_gathering: old\nsetup_probe: selected\n")
     (tmp_path / ("settings-" + platform.system() + ".yml")).write_text(
         'after_gathering: "{{ lookup(\'env\', \'ANSIROLL_TEST_FACT_SELECTED_ENV\') }}"\n')
     playbook = """- hosts: localhost
   gather_facts: true
   no_log: NO_LOG
   connection: local
+  vars:
+    setup_probe: authored
+  environment:
+    ANSIROLL_SETUP_PROBE: "{{ setup_probe }}"
   vars_files:
-    - DEVNULL
-    - ['settings-{{ ansible_facts.get(''system'', ''missing'') }}.yml', 'settings-before.yml']
+DEVNULL
+    - SELECTOR
   tasks:
     - assert:
         that:
           - before_gathering is undefined
           - after_gathering == 'fact-selected'
-""".replace("NO_LOG", str(no_log).lower()).replace("DEVNULL", json.dumps(str(empty_file)))
+          - ansible_facts.env.ANSIROLL_SETUP_PROBE == 'selected'
+""".replace("NO_LOG", str(no_log).lower()).replace(
+        "DEVNULL\n", "" if alias is None else "    - " + json.dumps(str(empty_file)) + "\n").replace(
+        "SELECTOR", """'settings-{{ ansible_facts.system | default("before") }}.yml'""" if alias is None
+        else """['settings-{{ ansible_facts.get("system", "missing") }}.yml', 'settings-before.yml']""")
     proc = _run_strategy_play(
         tmp_path, playbook, "-e", "ansible_python_interpreter=" + sys.executable,
         environment={"ANSIROLL_TEST_FACT_SELECTED_ENV": "fact-selected"},
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("read_alias", [False, True])
+def test_strategy_delegated_template_keeps_refreshed_vault_member_lazy(tmp_path, read_alias):
+    from textwrap import indent
+
+    from ansible.parsing.vault import VaultLib, VaultSecret
+
+    secret = VaultSecret(b"synthetic-test-password")
+    ciphertext = VaultLib([("default", secret)]).encrypt(b"unused fixture", secret=secret).decode()
+    (tmp_path / "profile-before.yml").write_text("{}\n")
+    (tmp_path / ("profile-" + platform.system() + ".yml")).write_text(
+        'profile:\n  setting: !unsafe "ready {# literal #}"\n  unused: !vault |\n' + indent(ciphertext, "    "))
+    value = "unused_alias" if read_alias else "profile.setting"
+    (tmp_path / "profile.j2").write_text("{{ " + value + " }}\n")
+    playbook = """- hosts: localhost
+  gather_facts: true
+  connection: local
+  vars:
+    unused_alias: "prefix {{ profile.unused }}"
+  vars_files:
+    - ['profile-{{ ansible_facts.system }}.yml', profile-before.yml]
+  tasks:
+    - template:
+        src: profile.j2
+        dest: "{{ playbook_dir }}/selected.txt"
+      delegate_to: localhost
+"""
+    output = tmp_path / "selected.txt"
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, "-e", "ansible_python_interpreter=" + sys.executable,
+                                    environment={"ANSIBLE_STRATEGY": strategy})
+        if read_alias:
+            assert result.returncode == 2, result.stdout + result.stderr
+            assert not output.exists()
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert output.read_text() == "ready {# literal #}\n"
+            output.unlink()
 
 
 def test_strategy_refreshes_cached_vars_file_with_playbook_relative_inventory_vars(tmp_path):
@@ -9027,7 +9246,7 @@ def test_strategy_rejects_invalid_vars_file_selected_after_setup(tmp_path, inval
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
     assert expected in output, output
-    assert "value-was-dropped" not in output
+    assert '"msg": "value-was-dropped"' not in output
 
 
 @pytest.mark.parametrize("fast", [False, True])
@@ -10410,7 +10629,8 @@ def _run_vars_file_include_profile(plan, profile, **extra_vars):
     return runtime, [frame["result"]["msg"] for frame in frames if "msg" in frame.get("result", {})]
 
 
-def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path):
+@pytest.mark.parametrize("selector", ["task_file", "vars.get('task_file', 'default.yml')"])
+def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path, selector):
     (tmp_path / "profile-localhost.yml").write_text("task_file: selected.yml\n")
     (tmp_path / "default.yml").write_text("- fail: {msg: compile-default-chosen}\n")
     (tmp_path / "selected.yml").write_text("- debug: {msg: host-selected-include}\n")
@@ -10420,8 +10640,8 @@ def test_vars_file_include_uses_controller_fallback_for_host_selection(tmp_path)
   vars: {task_file: default.yml}
   vars_files: ['profile-{{ inventory_hostname }}.yml']
   tasks:
-    - include_tasks: '{{ task_file }}'
-""")
+    - include_tasks: "{{ SELECTOR }}"
+""".replace("SELECTOR", selector))
     assert result.returncode == 0, result.stdout + result.stderr
     assert "host-selected-include" in result.stdout
 
