@@ -2217,6 +2217,14 @@ def test_modern_template_file_mapping_views(tmp_path):
             "{% set data = dict(mode='ready') %}{% set view = data.items() %}"
             "{% set _ = data.update(extra='later') %}{{ view }}", b"[['mode', 'ready']]",
         ),
+        "self_update": (
+            "{% set d = {} %}{% set _ = d.update({'loop': d}) %}{{ d.items() }}",
+            b"[['loop', {}]]",
+        ),
+        "keyword_self_update": (
+            "{% set d = {'mode': 'ready'} %}{% set _ = d.update(wrapped=d) %}{{ d.items() }}",
+            b"[['mode', 'ready'], ['wrapped', {'mode': 'ready'}]]",
+        ),
         "unused_member": ("{% set view = {'mode': missing_member}.items() %}{{ view | length }}", b"1"),
         "unused_hard_error": ("{% set unused = vars.items() %}static", b"static"),
         "unused_buffer": (

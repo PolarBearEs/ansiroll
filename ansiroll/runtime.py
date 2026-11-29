@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
 from numbers import Number
+from types import BuiltinMethodType
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
 STATE_MARKER = "__ANSIROLL_STATE__"
@@ -4005,6 +4006,18 @@ class _KeywordContext(_AnsirollContext):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
 
 
+def _snapshot_file_update_args(mapping, args, kwargs):
+    """Snapshot a dict used as an immediate value in its own update."""
+    positional = args[0] if len(args) == 1 and type(args[0]) is dict else None
+    if not any(value is mapping for values in (positional or {}, kwargs) for value in values.values()):
+        return args, kwargs
+    snapshot = mapping.copy()
+    if positional is not None:
+        args = ({key: snapshot if value is mapping else value for key, value in positional.items()},)
+    kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}
+    return args, kwargs
+
+
 class _FileContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         if _is_undef(__obj):
@@ -4016,6 +4029,8 @@ class _FileContext(_AnsirollContext):
                 if _is_undef(arg):
                     return _DeferredFileError(hint=arg._undefined_message, exc=arg._undefined_exception)
         try:
+            if isinstance(__obj, BuiltinMethodType) and type(__obj.__self__) is dict and __obj.__name__ == "update":
+                args, kwargs = _snapshot_file_update_args(__obj.__self__, args, kwargs)
             result = super().call(__obj, *args, **kwargs)
         except jinja2.UndefinedError as error:
             return _deferred_file_error(error)
