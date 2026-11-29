@@ -1861,9 +1861,7 @@ def _fact_write_name(key):
     except TemplateSyntaxError:
         return None
     if all(kind in ("data", "comment_begin", "comment", "comment_end") for _, kind, _ in tokens):
-        name = "".join(value for _, kind, value in tokens if kind == "data")
-        if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
-            return name
+        return "".join(value for _, kind, value in tokens if kind == "data")
     return None
 
 

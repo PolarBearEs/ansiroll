@@ -8709,6 +8709,9 @@ def test_comment_in_set_fact_key_prevents_conflicting_freeze(tmp_path):
     unrelated: constant
   tasks:
     - set_fact:
+        '{# name #}invalid-name': unused
+      ignore_errors: true
+    - set_fact:
         '{# name #}status': after
 """)
     compile_playbook(str(playbook), freeze_vars=["unrelated"])
