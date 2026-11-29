@@ -12292,6 +12292,398 @@ def test_vars_file_variant_writes_invalidate_an_earlier_include_path(tmp_path):
     assert any(task["name"] == "earlier include" for task in manifest["fallback_tasks"])
 
 
+@pytest.mark.parametrize("case", [
+    "included-body", "later-task", "list-bridge", "list-mapping-bridge", "role-bridge",
+    "omitted-binding", "own-register", "skipped-include",
+    "preceding-include", "loop-body", "recursive-body", "lookup", "public-role", "gathered-fact",
+    "skipped-public-role", "public-role-default", "vars-member", "vars-attribute", "private-role-string",
+    "public-role-child", "preceding-vars-member",
+])
+def test_nested_apply_filename_uses_values_at_outer_include(tmp_path, monkeypatch, case):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+
+    invocation = """- include_tasks:
+    file: outer.yml
+    apply:
+      vars:
+        source_file: '{{ basename }}.yml'
+"""
+    write = "- set_fact: {basename: updated}\n"
+    outer = "- name: select child\n  include_tasks: '{{ source_file }}'\n"
+    lookup_calls = []
+    gather = "  gather_facts: false\n"
+    if case == "included-body":
+        outer = write + outer
+    elif case in ("vars-member", "vars-attribute"):
+        access = "vars['source_file']" if case == "vars-member" else "vars.source_file"
+        outer = "- name: select child\n  include_tasks: " + json.dumps("{{ " + access + " }}") + "\n"
+        invocation += write
+    elif case == "later-task":
+        invocation += write
+        (tmp_path / "bridge.yml").write_text(outer.replace("source_file", "child_file"))
+        outer = """- include_tasks:
+    file: bridge.yml
+    apply:
+      vars:
+        child_file: '{{ source_file }}'
+"""
+    elif case == "list-bridge":
+        invocation += write
+        (tmp_path / "bridge.yml").write_text(outer.replace("source_file", "paths[0]"))
+        outer = """- include_tasks:
+    file: bridge.yml
+    apply:
+      vars:
+        paths: ['{{ source_file }}']
+"""
+    elif case == "list-mapping-bridge":
+        invocation += write
+        (tmp_path / "bridge.yml").write_text(outer.replace("source_file", "paths[0].filename"))
+        outer = """- include_tasks:
+    file: bridge.yml
+    apply:
+      vars:
+        paths:
+          - filename: '{{ source_file }}'
+            unused: '{{ absent | default(omit) }}'
+"""
+    elif case == "role-bridge":
+        invocation += write
+        role_tasks = tmp_path / "roles" / "bridge" / "tasks"
+        role_tasks.mkdir(parents=True)
+        (role_tasks / "main.yml").write_text(outer.replace("source_file", "child_file"))
+        outer = """- include_role:
+    name: bridge
+    apply:
+      vars:
+        child_file: '{{ source_file }}'
+"""
+    elif case == "omitted-binding":
+        invocation = invocation.replace("'{{ basename }}.yml'", json.dumps(
+            "{{ omit if basename == 'initial' else basename ~ '.yml' }}")) + write
+        outer = outer.replace("'{{ source_file }}'", json.dumps("{{ source_file | default('initial.yml') }}"))
+    elif case == "own-register":
+        invocation += "  register: basename\n"
+    elif case == "skipped-include":
+        invocation = "- name: skipped include\n  include_tasks: missing.yml\n  when: false\n" + invocation + write
+    elif case == "preceding-include":
+        (tmp_path / "write.yml").write_text(write)
+        invocation = "- include_tasks: write.yml\n" + invocation
+    elif case == "preceding-vars-member":
+        invocation = write + invocation.replace("'{{ basename }}.yml'", json.dumps("{{ vars['basename'] }}.yml"))
+    elif case == "loop-body":
+        (tmp_path / "repeated.yml").write_text(invocation + write)
+        invocation = "- include_tasks: repeated.yml\n  loop: [1, 2]\n"
+    elif case == "recursive-body":
+        (tmp_path / "repeated.yml").write_text(invocation + write + """- set_fact:
+    depth: '{{ (depth | default(0)) + 1 }}'
+- include_tasks: repeated.yml
+  when: depth < 2
+""")
+        invocation = "- include_tasks: repeated.yml\n"
+    elif case == "lookup":
+        from ansible.plugins.loader import lookup_loader
+
+        monkeypatch.setenv("ANSIROLL_APPLY_SELECTOR_SUFFIX", "")
+        lookup_type = type(lookup_loader.get("env"))
+        monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: lookup_calls.append(True) or [""])
+        invocation = invocation.replace(
+            "'{{ basename }}.yml'", '"{{ basename ~ lookup(\'env\', \'ANSIROLL_APPLY_SELECTOR_SUFFIX\') }}.yml"')
+        invocation += write
+    elif case in ("public-role", "skipped-public-role", "public-role-default",
+                  "private-role-string", "public-role-child"):
+        role = tmp_path / "roles" / "publish"
+        (role / "tasks").mkdir(parents=True)
+        role_values = role / ("defaults" if case == "public-role-default" else "vars")
+        role_values.mkdir()
+        (role / "tasks" / "main.yml").write_text("[]\n")
+        role_input = "suffix: -updated" if case == "public-role-child" else "basename: updated"
+        (role_values / "main.yml").write_text(role_input + "\n")
+        public = "'false'" if case == "private-role-string" else "true"
+        role_include = "- include_role: {name: publish, public: %s}\n" % public
+        if case == "public-role-child":
+            outer = outer.replace("'{{ source_file }}'", json.dumps("{{ source_file | replace('.yml', suffix ~ '.yml') }}"))
+            (tmp_path / "initial-updated.yml").write_text("- debug: {msg: selected-updated}\n")
+        if case == "skipped-public-role":
+            role_include += "  when: false\n"
+        invocation = role_include + invocation + write
+    elif case == "gathered-fact":
+        gather = "  gather_facts: true\n  gather_subset: ['!all', '!min', system]\n"
+        invocation = invocation.replace("'{{ basename }}.yml'",
+                                        '"{{ \'updated\' if ansible_facts.system is defined else \'initial\' }}.yml"')
+        invocation += "- set_fact: {ansible_facts: {system: changed_later}}\n"
+    (tmp_path / "outer.yml").write_text(outer)
+    for name in ("initial", "updated"):
+        (tmp_path / f"{name}.yml").write_text(f"- debug: {{msg: selected-{name}}}\n")
+    playbook = ("- hosts: localhost\n  connection: local\n" + gather + "  vars: {basename: initial, suffix: ''}\n  tasks:\n"
+                + textwrap.indent(invocation, "    "))
+    native = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": "linear"}, timeout=30)
+    assert native.returncode == 0, native.stdout + native.stderr
+    requires_fallback = case in (
+        "preceding-include", "loop-body", "recursive-body", "lookup", "public-role", "gathered-fact",
+        "public-role-child", "preceding-vars-member",
+    )
+    expected = ["initial"]
+    if case in ("preceding-include", "public-role", "gathered-fact", "public-role-child", "preceding-vars-member"):
+        expected = ["updated"]
+    elif case in ("loop-body", "recursive-body"):
+        expected.append("updated")
+    assert re.findall(r"selected-(initial|updated)", native.stdout) == expected
+
+    source, manifest = compile_playbook(str(tmp_path / "play.yml"))
+    assert not lookup_calls
+    if not requires_fallback:
+        assert not manifest["fallback_tasks"]
+        script = tmp_path / "compiled.py"
+        script.write_text(source)
+        result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    else:
+        assert [(task["name"], task["reason"]) for task in manifest["fallback_tasks"]] == [
+            ("select child", "include_tasks with runtime apply variables requires core linear"),
+        ]
+        result = _run_strategy_play(tmp_path, playbook, environment={"ANSIROLL_PROVENANCE": "1"}, timeout=30)
+        assert '"mode": "linear-fallback"' in result.stdout
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.findall(r"selected-(initial|updated)", result.stdout) == expected
+    if case in ("included-body", "later-task", "list-bridge", "list-mapping-bridge", "role-bridge",
+                "omitted-binding", "vars-member", "vars-attribute"):
+        env = {**os.environ, "ANSIROLL_EXTRA_VARS": json.dumps({"basename": "updated"})}
+        override = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                                  capture_output=True, text=True, timeout=30)
+        assert override.returncode != 0
+        assert "no bundled task file matches 'updated.yml'" in override.stdout
+        assert not re.findall(r"selected-(initial|updated)", override.stdout)
+
+
+@pytest.mark.parametrize("fallback", ["'initial.yml'", "false"], ids=["filename", "boolean"])
+def test_strategy_defers_omitted_apply_binding_to_inventory(tmp_path, fallback):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    inventory = tmp_path / "inventory.ini"
+    inventory.write_text("fixture ansible_connection=local source_file=updated.yml\n")
+    (tmp_path / "outer.yml").write_text("- name: select child\n  include_tasks: " + json.dumps(
+        "{{ source_file | default(" + fallback + ") }}") + "\n")
+    (tmp_path / "initial.yml").write_text("- debug: {msg: selected-initial}\n")
+    (tmp_path / "updated.yml").write_text("- debug: {msg: selected-inventory}\n")
+    play = """- hosts: fixture
+  gather_facts: false
+  vars: {basename: initial}
+  tasks:
+    - include_tasks:
+        file: outer.yml
+        apply:
+          vars:
+            source_file: "{{ omit if basename == 'initial' else basename ~ '.yml' }}"
+    - set_fact: {basename: later}
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, play, inventory=str(inventory), timeout=30,
+                                    environment={"ANSIBLE_STRATEGY": strategy, "ANSIROLL_PROVENANCE": "1"})
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "selected-inventory" in result.stdout
+        if strategy != "linear":
+            assert '"mode": "linear-fallback"' in result.stdout
+
+
+@pytest.mark.parametrize("child", ["leaf", "relative", "absolute"])
+def test_templated_apply_include_requires_portability_only_for_ordered_descendants(tmp_path, monkeypatch, child):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    monkeypatch.setenv("ANSIROLL_TEST_APPLY_TASK_FILE", "outer.yml")
+    if child == "leaf":
+        (tmp_path / "outer.yml").write_text("- debug: {msg: '{{ label }}'}\n")
+        applied = {"label": "fixture body"}
+    else:
+        (tmp_path / "outer.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+        (tmp_path / "initial.yml").write_text("- debug: {msg: fixture body}\n")
+        directory = "{{ playbook_dir }}/" if child == "absolute" else ""
+        applied = {"source_file": directory + "{{ basename }}.yml"}
+    node = {
+        "file": "{{ lookup('env', 'ANSIROLL_TEST_APPLY_TASK_FILE') }}",
+        "apply": {"vars": applied},
+    }
+    play = json.dumps([{
+        "hosts": "localhost", "connection": "local", "gather_facts": False, "vars": {"basename": "initial"},
+        "tasks": [{"include_tasks": node}, {"set_fact": {"basename": "later"}}],
+    }])
+    path = tmp_path / "play.yml"
+    path.write_text(play)
+    source, manifest = compile_playbook(str(path))
+    assert bool(manifest["fallback_tasks"]) == (child == "relative")
+    if child == "relative":
+        assert "runtime apply variables" in manifest["fallback_tasks"][0]["reason"]
+        result = _run_strategy_play(tmp_path, play, environment={"ANSIROLL_PROVENANCE": "1"}, timeout=30)
+        assert '"mode": "linear-fallback"' in result.stdout
+    else:
+        script = tmp_path / "compiled.py"
+        script.write_text(source)
+        result = subprocess.run(
+            [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fixture body" in result.stdout
+
+
+@pytest.mark.parametrize("case", ["ancestor-directory", "nested-omit", "nested-vars"])
+def test_nested_apply_selector_replays_native_child_scope(tmp_path, case):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < ((2, 20) if case == "nested-vars" else (2, 19)):
+        pytest.skip("requires the corresponding native include scope")
+    outer = "outer.yml"
+    child = "{{ source_file }}"
+    applied = {"source_file": "{{ basename }}.yml"}
+    child_vars = {}
+    if case == "ancestor-directory":
+        outer = "{{ folder }}/outer.yml"
+        child_vars = {"folder": "b"}
+        for name in ("a", "b", "c"):
+            directory = tmp_path / name
+            directory.mkdir()
+            (directory / "initial.yml").write_text("- debug: {msg: target-" + name + "}\n")
+        outer_file = tmp_path / "a" / "outer.yml"
+        expected = "target-a"
+    else:
+        outer_file = tmp_path / outer
+        expected = "target-initial"
+        (tmp_path / "initial.yml").write_text("- debug: {msg: target-initial}\n")
+        if case == "nested-omit":
+            child = "{{ route.source_file | default('initial.yml') }}"
+            applied = {"route": {"source_file": "{{ omit if basename == 'initial' else basename ~ '.yml' }}"}}
+        else:
+            child = "{{ vars.vars.source_file }}"
+    outer_file.write_text(json.dumps([{"include_tasks": child, "vars": child_vars}]))
+    play = json.dumps([{
+        "hosts": "localhost", "connection": "local", "gather_facts": False,
+        "vars": {"basename": "initial", "folder": "a"},
+        "tasks": [
+            {"include_tasks": {"file": outer, "apply": {"vars": applied}}},
+            {"set_fact": {"basename": "later"}},
+        ],
+    }])
+    native = _run_strategy_play(tmp_path, play, environment={"ANSIBLE_STRATEGY": "linear"}, timeout=30)
+    assert native.returncode == 0, native.stdout + native.stderr
+    assert expected in native.stdout
+    source, manifest = compile_playbook(str(tmp_path / "play.yml"))
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    standalone = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert standalone.returncode == 0, standalone.stdout + standalone.stderr
+    assert expected in standalone.stdout
+    if case == "ancestor-directory":
+        extra = dict(os.environ, ANSIROLL_EXTRA_VARS='{"folder":"c"}')
+        (tmp_path / "c" / "outer.yml").write_text(outer_file.read_text())
+        native_changed = _run_strategy_play(tmp_path, play, "-e", "folder=c",
+                                            environment={"ANSIBLE_STRATEGY": "linear"}, timeout=30)
+        assert native_changed.returncode == 0, native_changed.stdout + native_changed.stderr
+        assert "target-c" in native_changed.stdout
+        changed = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=extra,
+                                 capture_output=True, text=True, timeout=30)
+        assert changed.returncode != 0, changed.stdout + changed.stderr
+        assert "no bundled task file matches 'c/outer.yml'" in changed.stdout
+        assert "target-a" not in changed.stdout and "target-b" not in changed.stdout
+    elif case == "nested-vars":
+        extra = dict(os.environ, ANSIROLL_EXTRA_VARS='{"basename":"changed"}')
+        changed = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=extra,
+                                 capture_output=True, text=True, timeout=30)
+        assert changed.returncode != 0, changed.stdout + changed.stderr
+        assert "no bundled task file matches 'changed.yml'" in changed.stdout
+        assert "target-initial" not in changed.stdout
+
+
+@pytest.mark.parametrize("case", ["nested-omit", "missing-suffix", "applied-suffix"])
+def test_strategy_defers_unfilled_ordered_include_inputs_to_inventory(tmp_path, monkeypatch, case):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    inventory_vars = {"suffix": "-inventory"}
+    applied = {"source_file": "{{ basename }}"}
+    selector = "{{ source_file ~ (suffix | default('')) ~ '.yml' }}"
+    if case == "applied-suffix":
+        applied = {"source_file": "{{ basename ~ (suffix | default('')) }}.yml"}
+        selector = "{{ source_file }}"
+    elif case == "nested-omit":
+        monkeypatch.setenv("ANSIBLE_HASH_BEHAVIOUR", "merge")
+        inventory_vars = {"route": {"source_file": "initial-inventory.yml"}}
+        applied = {"route": {"source_file": "{{ omit if basename == 'initial' else basename ~ '.yml' }}"}}
+        selector = "{{ route.source_file | default('initial.yml') }}"
+    inventory = tmp_path / "inventory.yml"
+    inventory.write_text(json.dumps({"all": {"hosts": {"fixture": {
+        "ansible_connection": "local", **inventory_vars,
+    }}}}))
+    (tmp_path / "outer.yml").write_text(json.dumps([{"include_tasks": selector}]))
+    (tmp_path / "initial.yml").write_text("- debug: {msg: target-initial}\n")
+    (tmp_path / "initial-inventory.yml").write_text("- debug: {msg: target-inventory}\n")
+    play = json.dumps([{
+        "hosts": "fixture", "gather_facts": False, "vars": {"basename": "initial"},
+        "tasks": [
+            {"include_tasks": {"file": "outer.yml", "apply": {"vars": applied}}},
+            {"set_fact": {"basename": "later"}},
+        ],
+    }])
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, play, inventory=str(inventory), timeout=30,
+                                  environment={"ANSIBLE_STRATEGY": strategy, "ANSIROLL_PROVENANCE": "1"})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "target-inventory" in proc.stdout
+        if strategy != "linear":
+            assert '"mode": "linear-fallback"' in proc.stdout
+
+
+def test_nested_apply_selector_merges_hashes_at_compile_and_runtime(tmp_path, monkeypatch):
+    from ansible import constants as C
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge")
+    monkeypatch.setenv("ANSIBLE_HASH_BEHAVIOUR", "merge")
+    (tmp_path / "outer.yml").write_text("""- name: select child
+  include_tasks: "{{ prefix }}-{{ route.leaf }}-{{ route.branch }}.yml"
+""")
+    (tmp_path / "initial-leaf-leaf-branch.yml").write_text("- debug: {msg: selected-merged}\n")
+    play = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    basename: initial
+    route: {leaf: leaf}
+  tasks:
+    - include_tasks:
+        file: outer.yml
+        apply:
+          vars:
+            prefix: "{{ basename }}-{{ route.leaf }}"
+      vars:
+        route: {branch: branch}
+    - set_fact: {basename: later}
+"""
+    native = _run_strategy_play(tmp_path, play, environment={"ANSIBLE_STRATEGY": "linear"}, timeout=30)
+    assert native.returncode == 0, native.stdout + native.stderr
+    assert "selected-merged" in native.stdout
+    source, manifest = compile_playbook(str(tmp_path / "play.yml"))
+    assert not manifest["fallback_tasks"]
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "selected-merged" in result.stdout
+    strategy = _run_strategy_play(tmp_path, play, timeout=30)
+    assert strategy.returncode == 0, strategy.stdout + strategy.stderr
+    assert "selected-merged" in strategy.stdout
+
+
 def test_skipped_include_with_non_string_filename_compiles(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
