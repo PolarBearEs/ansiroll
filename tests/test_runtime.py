@@ -4857,10 +4857,17 @@ def test_retry_exhaustion_preserves_controller_error_summary(monkeypatch, versio
     frames = []
     rt = Runtime({}, "", {}, on_result=frames.append)
     exception = {"event": {"msg": "controller failure", "formatted_source_context": "Origin: play.yml:5:7"}}
-    warnings = [{"event": {"msg": "earlier attempt"}}]
+    warning = {"event": {"msg": "earlier attempt", "help_text": "First help"}}
+    other_warning = {"event": {"msg": "earlier attempt", "help_text": "Different help"}}
+    deprecation = {"event": {"msg": "deprecated fixture"}, "version": "9.0"}
     attempts = iter([
-        _ExecutorResult({"failed": True}, callback_diagnostics={"warnings": warnings}),
-        _ExecutorResult({"failed": True}, callback_diagnostics={"exception": exception}),
+        _ExecutorResult({"failed": True}, callback_diagnostics={"warnings": [warning],
+                                                               "deprecations": [deprecation]}),
+        _ExecutorResult({"failed": True}, callback_diagnostics={
+            "exception": exception,
+            "warnings": [{"event": {"help_text": "First help", "msg": "earlier attempt"}}, other_warning],
+            "deprecations": [dict(deprecation)],
+        }),
     ])
     rt.delegate_fn = lambda *args: next(attempts)
     task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
@@ -4874,7 +4881,11 @@ def test_retry_exhaustion_preserves_controller_error_summary(monkeypatch, versio
     assert "warnings" not in result
     rt.emit(task, "failed", result)
     rt.emit(task, "failed", result, no_log=True)
-    assert frames[0]["callback_diagnostics"] == {"exception": exception, "warnings": warnings}
+    assert frames[0]["callback_diagnostics"] == {
+        "exception": exception,
+        "warnings": [warning, other_warning],
+        "deprecations": [deprecation],
+    }
     assert "callback_diagnostics" not in frames[1]
 
 

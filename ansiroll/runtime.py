@@ -7349,12 +7349,17 @@ class Runtime:
         args_cache = {}
         attempt_ctx = dict(ctx)
         retry_diagnostics = {}
+        seen_diagnostics = set()
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
             diagnostics = getattr(res, "callback_diagnostics", None) or {}
             for key in ("warnings", "deprecations"):
-                if diagnostics.get(key):
-                    retry_diagnostics.setdefault(key, []).extend(diagnostics[key])
+                for summary in diagnostics.get(key) or ():
+                    # Controller summaries have already crossed the JSON wire.
+                    entry = key, json.dumps(summary, sort_keys=True)
+                    if entry not in seen_diagnostics:
+                        seen_diagnostics.add(entry)
+                        retry_diagnostics.setdefault(key, []).append(summary)
             if retry_diagnostics:
                 if not isinstance(res, _ExecutorResult):
                     res = _ExecutorResult(res)
