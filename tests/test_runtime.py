@@ -2097,7 +2097,7 @@ class LookupModule:
 
 @pytest.mark.parametrize("name", ["file", "ansible.legacy.file"])
 def test_modern_setup_baked_file_honors_error_mode(monkeypatch, capsys, name):
-    from ansiroll.runtime import _SetupLookupError
+    from ansiroll.runtime import _CapturedTemplateError, _fail_on_undef
 
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.20.11")
     runtime = Runtime({}, "", {})
@@ -2111,8 +2111,14 @@ def test_modern_setup_baked_file_honors_error_mode(monkeypatch, capsys, name):
     assert not capsys.readouterr().err
     assert runtime.template("{{ lookup('%s', 'fixture', errors='warn') is none }}" % name, scope) is True
     assert "lookup plugin '%s' failed: fixture lookup error" % name in capsys.readouterr().err
-    with pytest.raises(_SetupLookupError, match="fixture lookup error"):
-        runtime.template("{{ lookup('%s', 'fixture') is none }}" % name, scope)
+    strict_lookup = "lookup('%s', 'fixture')" % name
+    assert runtime.template("{% set unused = " + strict_lookup + " %}kept", scope) == "kept"
+    assert runtime.template("{{ 'kept' | default(" + strict_lookup + ") }}", scope) == "kept"
+    for operation in ("is none", "is sameas(none)", "is defined", "| default('fallback')"):
+        expression = strict_lookup + " " + operation
+        assert runtime.template("{% set unused = " + expression + " %}kept", scope) == "kept"
+        with pytest.raises(_CapturedTemplateError, match="fixture lookup error"):
+            _fail_on_undef(runtime.template("{{ " + expression + " }}", scope))
 
 
 @pytest.mark.parametrize(("version", "mode"), [("2.10.17", "SKIP"), ("2.18.20", "skip")])
@@ -2151,18 +2157,28 @@ def test_setup_scoped_config_preserves_origin_pair_type(monkeypatch, version, pa
 
 @pytest.mark.parametrize("version", ["2.18.20", "2.20.11"])
 @pytest.mark.parametrize(("confirmed_failure", "mode"), [(True, "strict"), (False, "strict"), (False, "ignore")])
-def test_setup_propagates_strict_file_errors_before_an_identity_test(monkeypatch, confirmed_failure, mode, version):
-    from ansiroll.runtime import _LEGACY_SETUP_TEMPLATE, _SetupLookupError
+def test_setup_propagates_file_errors_when_an_identity_result_is_used(monkeypatch, confirmed_failure, mode, version):
+    from ansiroll.runtime import _CapturedTemplateError, _LEGACY_SETUP_TEMPLATE, _SetupLookupError, _fail_on_undef
 
     monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
     runtime = Runtime({}, "", {})
     context = {"__ansiroll_setup_controller_lookups": {
         "file_errors": {"file": {"missing.txt": "fixture not found"}} if confirmed_failure else {},
     }}
-    if version == "2.18.20":
+    legacy = version == "2.18.20"
+    if legacy:
         context[_LEGACY_SETUP_TEMPLATE] = set()
-    with pytest.raises(_SetupLookupError, match="missing.txt"):
-        runtime.template("{{ lookup('file', 'missing.txt', errors='%s') is none }}" % mode, context)
+    lookup = "lookup('file', 'missing.txt', errors='%s')" % mode
+    if legacy and mode == "strict":
+        with pytest.raises(_SetupLookupError, match="missing.txt"):
+            runtime.template("{% set unused = " + lookup + " %}kept", context)
+        return
+    message = "fixture not found" if confirmed_failure else "uncaptured controller file"
+    for operation in ("is none", "is sameas(none)", "is defined", "| default('fallback')"):
+        expression = lookup + " " + operation
+        assert runtime.template("{% set unused = " + expression + " %}kept", context) == "kept"
+        with pytest.raises(_CapturedTemplateError, match=message):
+            _fail_on_undef(runtime.template("{{ " + expression + " }}", context))
 
 
 @pytest.mark.parametrize("kind", ["options_error", "error", "incomplete"])

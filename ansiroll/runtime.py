@@ -2351,15 +2351,15 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     elif mode != "ignore":
                         if _legacy_templating():
                             raise _SetupFileLookupError(message)
-                        raise ValueError(message)
+                        return _SetupFileLookupMarker(message)
                     return None
                 if term not in files:
                     message = "setup requires an uncaptured controller file %r" % term
                     if _legacy_templating() and mode == "strict":
                         raise _SetupLookupError(message)
-                    # A discarded result can stay unevaluated, but its use
-                    # still requires a controller-confirmed value or failure.
-                    raise ValueError(message)
+                    # The requested error mode cannot establish what happened
+                    # on the controller when this term was never captured.
+                    return _SetupFileLookupMarker(message)
                 value = files[term]
                 if lstrip:
                     value = value.lstrip()
@@ -2459,6 +2459,8 @@ def _legacy_setup_plain_lookup(ctx, kwargs):
 
 
 def _lookup_result(vals, ctx, kwargs, wantlist=False):
+    if _is_undef(vals):
+        return vals
     if vals is None:
         return [] if wantlist else None
     if wantlist or _legacy_setup_plain_lookup(ctx, kwargs):
@@ -3992,6 +3994,26 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
+class _SetupFileLookupMarker(jinja2.StrictUndefined):
+    """A setup file lookup failure that can be discarded without using it."""
+
+    def __init__(self, message):
+        super().__init__(hint=message, exc=_CapturedTemplateError)
+
+
+def _preserve_setup_file_marker(fn):
+    @wraps(fn)
+    def checked(*args, **kwargs):
+        # Predicates such as "is none" could otherwise turn an error into
+        # a boolean without ever accessing the marker.
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, _SetupFileLookupMarker):
+                return value
+        return fn(*args, **kwargs)
+
+    return checked
+
+
 def _captured(msg, *, missing=False):
     """An error captured as an Undefined: raises with `msg` when actually used
     (strict: even stringification raises), but inspectable via
@@ -4007,6 +4029,8 @@ def _raise_captured_template_error(value):
 
 def _preserve_captured_errors(function):
     def checked(value, *args, **kwargs):
+        if isinstance(value, _SetupFileLookupMarker):
+            return value
         _raise_captured_template_error(value)
         return function(value, *args, **kwargs)
 
@@ -4799,7 +4823,7 @@ class _Templater:
             self.env.filters["pprint"] = _wrap_filter(
                 lambda value: pprint_filter(_fail_on_undef(_mark_unsafe(_concretize(value)))))
         tests = _PluginDict("test", self._plugin_errors["test"])
-        tests.update(self.env.tests)
+        tests.update((name, _preserve_setup_file_marker(fn)) for name, fn in self.env.tests.items())
         self.env.tests = tests
         for name in ("d", "default"):
             self.env.filters[name] = _preserve_captured_errors(self.env.filters[name])
@@ -4811,7 +4835,7 @@ class _Templater:
         if _core_at_least(2, 14):
             self.env.filters["ansible.legacy.comment"] = self.env.filters["ansible.builtin.comment"]
         for tname, tfunc in _ANSIBLE_TESTS.items():
-            self.env.tests.setdefault(tname, tfunc)
+            self.env.tests.setdefault(tname, _preserve_setup_file_marker(tfunc))
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
         # Bind the render context so context-dependent lookups ('vars') work.
         self.env.globals.setdefault("lookup", self._g_lookup)
@@ -4925,6 +4949,8 @@ class _Templater:
         return _keyword_omit_value(access(container, key), self._current_ctx)
 
     def _mark_lookup_result(self, value, kwargs):
+        if _is_undef(value):
+            return value
         # Expose the requested legacy type without granting lookup text trust.
         condition_text = _LEGACY_SETUP_TEMPLATE in self._current_ctx
         if _legacy_setup_plain_lookup(self._current_ctx, kwargs):
@@ -5041,12 +5067,16 @@ class _Templater:
                 try:
                     # Mirror Ansible's registration-time plugin inspection: a
                     # plugin whose wrapper raises here "fails to load".
-                    getattr(fn, "accept_args_markers", None)
+                    accept_args_markers = bool(getattr(fn, "accept_args_markers", False))
                 except Exception as e:
                     self._plugin_errors[kind][pname] = str(e)
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
-                target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if kind == "filter":
+                    wrapped = _wrap_filter(wrapped)
+                if not accept_args_markers:
+                    wrapped = _preserve_setup_file_marker(wrapped)
+                target[pname] = wrapped
                 if "." not in pname:
                     self._baked_plugin_names[kind].add(pname)
 
@@ -5072,7 +5102,7 @@ class _Templater:
                 if setup_alias is not None:
                     if _core_at_least(2, 19):
                         if _setup_lookup_error_mode(kwargs.get("errors")) == "strict":
-                            return _captured("lookup plugin %r failed: %s" % (setup_alias, e))
+                            return _SetupFileLookupMarker("lookup plugin %r failed: %s" % (setup_alias, e))
                         return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
                     if not isinstance(e, _FileLookupOptionError):
                         strict_error = _SetupFileLookupError
@@ -5610,7 +5640,7 @@ class _Templater:
                         tests.update(env.tests)
                         for name, fn in _ANSIBLE_TESTS.items():
                             if "." not in name:
-                                builtin = tests.setdefault("ansible.builtin." + name, fn)
+                                builtin = tests.setdefault("ansible.builtin." + name, _preserve_setup_file_marker(fn))
                                 if _core_at_least(2, 14):
                                     tests["ansible.legacy." + name] = dict.get(tests, name, builtin)
                         if _core_at_least(2, 14):

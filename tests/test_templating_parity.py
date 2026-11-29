@@ -1159,6 +1159,29 @@ def test_implicit_setup_discarded_file_lookup(tmp_path, lookup, term, errors, br
     assert messages == ([] if failed else ["gathered"])
 
 
+@pytest.mark.parametrize("consume", [False, True], ids=["discarded-identity", "used-identity"])
+def test_implicit_setup_file_lookup_failure_follows_use_of_identity_result(tmp_path, consume):
+    lookup = "lookup('file', 'inert-missing-fixture.txt') is none"
+    if consume:
+        expression = "{% if " + lookup + " %}first-empty-fact-path{% else %}second-empty-fact-path{% endif %}"
+    else:
+        expression = "{% set unused = " + lookup + " %}empty-fact-path"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  gather_subset: ['!all', '!min', local]
+  module_defaults:
+    SETUP_ACTION:
+      fact_path: FACT_PATH_EXPRESSION
+  tasks:
+    - debug: {msg: gathered}
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FACT_PATH_EXPRESSION", json.dumps(expression)))
+    failed = consume or not MODERN_TEMPLATING
+    assert recap[3] == ("1" if failed else "0")
+    assert messages == ([] if failed else ["gathered"])
+
+
 def test_implicit_setup_cannot_suppress_uncaptured_controller_file(tmp_path):
     path = _write(tmp_path, """
 - hosts: localhost
@@ -1333,7 +1356,7 @@ def test_setup_replays_a_baked_file_lookup_override(tmp_path, mode):
         "success": "query('file', 'fixture-lookup.txt') | first",
         "ignore": "'ansible_distribution' if query('file', 'fixture-error.txt', errors='ignore') == [] else missing | mandatory",
         "warn": "'ansible_distribution' if lookup('file', 'fixture-error.txt', errors='warn') is none else missing | mandatory",
-        "strict": "'ansible_distribution' if lookup('file', 'fixture-error.txt') is none else missing | mandatory",
+        "strict": "'ansible_distribution' if lookup('file', 'fixture-error.txt') is none else 'ansible_hostname'",
     }
     if enclosing:
         expression = ("'ansible_distribution' if query('vars', 'file_alias', errors='%s') == [] "
