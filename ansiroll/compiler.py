@@ -358,7 +358,7 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
                 reason = "shadowed dependency"
                 break
             config = play.get("controller_config") or {}
-            if config.get("DEFAULT_JINJA2_NATIVE") is True and _legacy_templating():
+            if _legacy_templating():
                 context["__ansiroll_controller_config"] = config
             value, known = _freeze_value(raw, context)
             if not known:

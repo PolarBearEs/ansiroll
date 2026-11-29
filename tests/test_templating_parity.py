@@ -344,6 +344,8 @@ def test_inline_comments_match_linear(tmp_path, monkeypatch, use_strategy, legac
     literal: !unsafe 'left{# literal #}right'
     rendered_literal: "{{ 'left{# literal #}right' }}"
     digits: '42{# hidden #}'
+    with_tail: "line{# note: {% ignored %} #}\\n\\n"
+    true_with_tail: "True{# note: {% ignored %} #}\\n"
     sequence: '[true, null]{# hidden #}'
     after_block: "left{% if true %}\\nright{% endif %}{# hidden #}"
     after_plus: "left{% if true +%}\\nright{% endif %}{# hidden #}"
@@ -356,7 +358,7 @@ def test_inline_comments_match_linear(tmp_path, monkeypatch, use_strategy, legac
     - debug:
         msg: >-
           {{ [empty, empty_line, alias, trimmed, kept, literal, rendered_literal,
-          digits, sequence, after_block, after_plus, after_raw] | to_json }}
+          digits, sequence, after_block, after_plus, after_raw, with_tail, true_with_tail] | to_json }}
     - debug:
         msg: "{{ item }}:{{ per_item }}"
       vars:
@@ -370,9 +372,36 @@ def test_inline_comments_match_linear(tmp_path, monkeypatch, use_strategy, legac
         None if native else "", None if native else "\n", "leftright", "leftright", "left\nright",
         "left{# literal #}right", "left{# literal #}right", 42 if legacy_native else "42",
         "[true, null]" if native else [True, None],
-        "leftright", "left\nright", "left{# literal #}\nright",
+        "leftright", "left\nright", "left{# literal #}\nright", "line\n\n",
+        "True\n" if MODERN_TEMPLATING or (not legacy_native and Version(__version__) < Version("2.13")) else True,
     ]
     assert "directvalue" in messages
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="requires legacy non-native conversion")
+def test_freeze_inline_comments_preserves_legacy_non_native_text(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    digits: '42{# comment #}'
+  tasks:
+    - debug:
+        msg: "{{ [digits] | to_json }}"
+""")
+    native = _ansible(path, tmp_path)
+    assert native[0] == ['["42"]']
+    assert _ansiroll(path, tmp_path) == native
+
+    source, manifest = compile_playbook(str(path), tree_shake=True, freeze_playbook_vars=True)
+    assert manifest["tree_shake"]["frozen_var_names"] == ["digits"]
+    script = tmp_path / "frozen.py"
+    script.write_text(source)
+    result = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr) == native
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])

@@ -1808,6 +1808,53 @@ def test_accelerated_user_creates_missing_home_parents_before_useradd(
     assert oct(os.stat(str(home)).st_mode & 0o777) == oct(0o700)
 
 
+def test_compile_tracks_controller_sources_with_inline_comment_flags(tmp_path):
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - copy: {src: local.txt, dest: unused, mode: 'preserve{# permissions #}'}
+    - unarchive: {src: local.tar, dest: unused, copy: 'true{# controller #}'}
+    - copy: {src: target.txt, dest: unused, remote_src: 'true{# target #}'}
+    - copy: {src: literal.txt, dest: unused, remote_src: !unsafe 'true{# literal #}'}
+""")
+    source = tmp_path / "local.txt"
+    source.write_text("fixture")
+    source.chmod(0o640)
+    (tmp_path / "local.tar").write_bytes(b"inert archive bytes")
+    (tmp_path / "target.txt").write_text("controller file not selected")
+    (tmp_path / "literal.txt").write_text("literal flag controller source")
+
+    plays, _ = parse_playbook(str(play))
+    tasks = [node for node in _walk_play_nodes(plays) if node.get("action", "").split(".")[-1] in ("copy", "unarchive")]
+    preserved, archive, remote, literal = tasks
+    assert preserved["_baked_meta"]["local.txt"]["mode"] == 0o640
+    assert archive["_baked"] == {"local.tar": "inert archive bytes"}
+    assert "_baked" not in remote
+    assert literal["_baked"] == {"literal.txt": "literal flag controller source"}
+
+
+def test_compile_classifies_trusted_inline_comment_accelerator_args_as_dynamic(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+
+    legacy = _core_version() < (2, 19)
+    if legacy:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - find: {paths: /unused, patterns: '[123]{# numeric filename #}'}
+    - find: {paths: /unused, patterns: !unsafe '[123]{# literal #}'}
+""")
+    plays, _ = parse_playbook(str(play))
+    tasks = [node for node in _walk_play_nodes(plays) if node.get("action", "").split(".")[-1] == "find"]
+    assert [task["accelerator"] for task in tasks] == ["dynamic", "always"]
+
+    _, manifest = compile_playbook(str(play), tree_shake=legacy)
+    assert any(name.split(".")[-1] == "find" for name in manifest["modules"])
+
+
 @pytest.mark.parametrize("path_source", ["literal", "local", "global"])
 def test_compile_omits_total_static_official_module_and_forces_accelerator(
         tmp_path, path_source):

@@ -3531,16 +3531,21 @@ def _legacy_unsafe_preserves_type():
             or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
 
 
+def _restore_inline_newlines(value, source):
+    if not isinstance(value, str) or isinstance(value, _Omit):
+        return value
+    missing = len(source) - len(source.rstrip("\n")) - (len(value) - len(value.rstrip("\n")))
+    return type(value)(value + "\n" * missing) if missing > 0 else value
+
+
 def _comment_template_result(result, source, ctx):
     if not _legacy_templating():
-        return result or None
+        return _restore_inline_newlines(result, source) if result else None
     if not _legacy_non_native(ctx):
         return _finalize_legacy_native_text(result, source) if result else None
-    result = _legacy_inline_text_as_data(result)
-    if not isinstance(result, str):
-        return result
-    missing = len(source) - len(source.rstrip("\n")) - (len(result) - len(result.rstrip("\n")))
-    return result + "\n" * max(0, missing)
+    if _early_legacy_inline_text(ctx):
+        return _legacy_inline_text_as_data(_restore_inline_newlines(result, source))
+    return _restore_inline_newlines(_legacy_inline_text_as_data(result), source)
 
 
 def _finalize_legacy_native_text(value, source):
@@ -5176,9 +5181,7 @@ class _Templater:
             if comments_only:
                 result = _comment_template_result(result, text, ctx)
             elif inline_block and isinstance(result, str) and not isinstance(result, _Omit):
-                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
-                if missing > 0:
-                    result = type(result)(result + "\n" * missing)
+                result = _restore_inline_newlines(result, text)
                 if _early_legacy_inline_text(ctx):
                     config = ctx.get("__ansiroll_controller_config") or {}
                     filters = "|".join(map(re.escape, config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)))
