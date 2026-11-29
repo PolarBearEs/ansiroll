@@ -5315,9 +5315,27 @@ def test_legacy_native_singleton_tuple_condition_matches_linear(tmp_path, monkey
       when: '{{ (true,) }}'
     - debug: {msg: false-text-tuple}
       when: "{{ ('False',) }}"
+    - debug: {msg: expression-tuple}
+      when: "{{ ('1 == 1',) }}"
     - debug: {msg: false-list}
       when: '{{ [false] }}'
 """, use_strategy=use_strategy)
+
+
+@pytest.mark.skipif(not Version("2.17") <= Version(__version__) < Version("2.18"),
+                    reason="Core uses the native tuple formatting path")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_legacy_native_multiple_tuple_condition_members_fail(tmp_path, monkeypatch, use_strategy):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: multiple-tuple}
+      when: '{{ (false, true) }}'
+""", use_strategy=use_strategy)
+    assert recap[3] == "1"
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core prepares non-looped apply vars at inclusion")

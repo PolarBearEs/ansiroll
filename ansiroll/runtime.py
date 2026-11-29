@@ -5709,16 +5709,28 @@ class Runtime:
             if expand_assert_list and isinstance(result, (list, tuple)):
                 return self.when(list(result), ctx, strict=strict,
                                  keyword=keyword, expand_assert_list=False)
+            legacy_tuple_literal = False
             if not modern and isinstance(result, (list, tuple)):
                 _fail_on_undef(result, legacy_condition=True,
                                allow_missing=not _core_at_least(2, 13) and _legacy_non_native(ctx))
-                if isinstance(result, tuple) and len(result) == 1 and _core_at_least(2, 16):
+                if isinstance(result, tuple) and _core_at_least(2, 16):
                     config = ctx.get("__ansiroll_controller_config") or {}
                     if (config.get("DEFAULT_JINJA2_NATIVE") is True
                             and config.get("_DISABLE_BACKPORTED_INSPECTIONS", True)):
                         # Legacy Core interpolated the tuple with %-formatting,
-                        # which supplied its sole member as the condition.
+                        # which accepted exactly one member as the condition.
+                        if len(result) != 1:
+                            raise TypeError("Legacy native tuple conditions require exactly one member.")
                         result = result[0]
+                        if isinstance(result, str) and not isinstance(result, _NO_TEMPLATE):
+                            expression = _bare_template_expression(cond)
+                            if expression is not None:
+                                # Only evaluate expression text present in the authored tuple.
+                                output, = self.templater.env.parse("{{" + expression + "}}").body
+                                member, = output.nodes
+                                if isinstance(member, jinja2.nodes.Tuple) and len(member.items) == 1:
+                                    literal = member.items[0]
+                                    legacy_tuple_literal = isinstance(literal, jinja2.nodes.Const) and literal.value == result
             if modern and (result is None or
                            isinstance(result, str) and not result.strip()):
                 if allow_broken:
@@ -5731,7 +5743,7 @@ class Runtime:
             if isinstance(result, str):
                 whole_template = re.match(r"^\s*\{\{.*\}\}\s*$", cond, re.S)
                 boolean_text = result.strip().lower() in ("true", "false")
-                if whole_template and (modern or not boolean_text):
+                if whole_template and not legacy_tuple_literal and (modern or not boolean_text):
                     raise UntrustedConditional(
                         "Encountered untrusted template or expression."
                     )
