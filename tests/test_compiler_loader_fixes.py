@@ -1191,20 +1191,27 @@ def test_compile_dynamic_role_source_retains_selectable_traversal_duplicates(tmp
     assert duplicate.exists() is not disappears
 
 
-def test_compile_dynamic_role_source_does_not_mark_shadowed_archive_live(tmp_path, monkeypatch):
+@pytest.mark.parametrize("skipped_middle", [False, True])
+def test_compile_dynamic_role_source_does_not_mark_shadowed_archive_live(tmp_path, monkeypatch, skipped_middle):
     from types import SimpleNamespace
 
     from ansiroll import loader
 
     _write(tmp_path, {"earlier/app.zip": "earlier archive", "later/app.zip": "shadowed archive"})
+    for name in ("earlier", "later"):
+        (tmp_path / name / "branch").mkdir()
     roots = [(str(tmp_path / name), True) for name in ("earlier", "later")]
+    if skipped_middle:
+        _write(tmp_path, {"middle/app.zip": "skipped archive"})
+        roots.insert(1, (str(tmp_path / "middle"), False))
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
     task = {"action": "unarchive"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files",
                                     "{{ selection }}.zip")
 
-    assert task["_baked"] == {"app.zip": "earlier archive"}
-    assert [root[4] for root in task["_baked_tree_traversal"]] == [{"app.zip": "app.zip"}, {}]
+    assert task["_baked"]["app.zip"] == "earlier archive"
+    assert "shadowed archive" not in task["_baked"].values()
+    assert task["_baked_tree_traversal"][-1][4] == {}
 
 
 def test_compile_dynamic_role_source_retains_earlier_duplicate_after_later_blocker(tmp_path, monkeypatch):

@@ -4760,7 +4760,6 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
                 continue
             earlier_covers_route = any(
                 (rel in files_before if follows_skipped_source else rel in blocks_before or rel in files_before)
-                and (not follows_skipped_source or earlier_index in skipped)
                 and (not trees[earlier_index][-1] or trees[root_index][-1])
                 and directories_here <= directories_before
                 and aliases_here == aliases_before
