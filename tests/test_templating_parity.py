@@ -2471,6 +2471,8 @@ def test_template_file_can_look_up_an_omit_key_before_serialization(tmp_path, de
     - template:
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
+      ignore_errors: "{{ omit }}"
+      notify: "{{ omit }}"
       vars:
         task_alias: "{{ omit }}"
 """ + ("        lazy_trigger: \"prefix {{ lookup('vars', alias_name) }}\"\n" if lazy else "")

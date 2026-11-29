@@ -6564,7 +6564,7 @@ class Runtime:
             return None, bool(ignore)
         try:
             value = _fail_on_undef(self.template(ignore, ctx))
-            if isinstance(value, _Omit):
+            if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
                 value = task.get("ignore_errors_on_omit", False)
                 if not _core_at_least(2, 19):
                     # These executors restore context and skip boolean validation.
@@ -8494,7 +8494,7 @@ class Runtime:
         names = []
         for value in values:
             names.extend(value if isinstance(value, list) else [value])
-        return [name for name in names if name is not None and name != _OMIT]
+        return [name for name in names if name is not None and name is not _KEYWORD_OMIT and name != _OMIT]
 
     def _queue_notify(self, names):
         for name in names:
