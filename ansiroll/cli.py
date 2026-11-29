@@ -1074,16 +1074,20 @@ def _hold_compile_diagnostics(input_alias, *, shared_stdout=False, validate_repl
         else:
             shared_stdout = _shares_open_file_description(1, 2)
             if stat.S_ISREG(info.st_mode) and os.name == "posix":
-                if shared_stdout is False:
-                    paired_log = info
-                elif shared_stdout is None:
+                if shared_stdout is None:
                     from fcntl import F_GETFL, fcntl
 
                     # Append writes share an EOF regardless of cursor identity.
-                    # For unknown positioned writers, preserve separate spools
-                    # instead of probing by moving an inherited cursor.
-                    if all(fcntl(fd, F_GETFL) & os.O_APPEND for fd in (1, 2)):
-                        paired_log = info
+                    # Matching positioned writers can share a cursor. Keep their
+                    # diagnostics in order without moving either inherited cursor.
+                    stdout_flags = fcntl(1, F_GETFL)
+                    shared_stdout = (
+                        stdout_flags == fcntl(2, F_GETFL)
+                        and not stdout_flags & os.O_APPEND
+                        and os.lseek(1, 0, os.SEEK_CUR) == os.lseek(2, 0, os.SEEK_CUR)
+                    )
+                if not shared_stdout:
+                    paired_log = info
     with ExitStack() as buffers, ExitStack() as redirects:
         if destinations:
             _reserve_closed_standard_fds(buffers)

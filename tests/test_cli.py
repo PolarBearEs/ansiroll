@@ -897,8 +897,8 @@ if sys.argv[2] == "unknown":
     original_lseek = os.lseek
 
     def lseek_without_diagnostic_probe(fd, offset, whence):
-        if fd in (1, 2):
-            raise AssertionError("the inherited diagnostic cursor must not be probed")
+        if fd in (1, 2) and (offset != 0 or whence != os.SEEK_CUR):
+            raise AssertionError("the inherited diagnostic cursor must not be moved")
         return original_lseek(fd, offset, whence)
 
     os.lseek = lseek_without_diagnostic_probe
@@ -947,10 +947,35 @@ raise SystemExit(cli.main(["compile", "play.yml", "-o", sys.argv[1]]))
     assert output.read_bytes() == b"pass\n"
     lines = log.read_bytes().splitlines()[:4]
     assert lines[0] == b"existing"
-    if identity_query == "unknown":
-        assert sorted(lines[1:]) == [b"first", b"second", b"third"]
-    else:
-        assert lines[1:] == [b"first", b"second", b"third"]
+    assert lines[1:] == [b"first", b"second", b"third"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
+@pytest.mark.parametrize(("mode", "expected", "cursors"), [
+    ("same", b"erroutend", (9, 0)),
+    ("offset", b"eouendal", (4, 6)),
+    ("flags", b"outendal", (3, 6)),
+])
+def test_compile_diagnostic_capture_preserves_unknown_positioned_order(tmp_path, mode, expected, cursors):
+    log = tmp_path / "diagnostics"
+    log.write_bytes(b"original")
+    driver = """
+import os
+from ansiroll import cli
+
+cli._shares_open_file_description = lambda *args: None
+with cli._hold_compile_diagnostics(lambda info: False):
+    os.write(2, b"err")
+    os.write(1, b"out")
+    os.write(2, b"end")
+"""
+    stderr_mode = os.O_WRONLY if mode == "flags" else os.O_RDWR
+    with log.open("r+b") as stdout, os.fdopen(os.open(log, stderr_mode), "wb") as stderr:
+        if mode == "offset":
+            stdout.seek(1)
+        subprocess.run([sys.executable, "-c", driver], stdout=stdout, stderr=stderr, check=True, timeout=10)
+        assert (stdout.tell(), stderr.tell()) == cursors
+    assert log.read_bytes() == expected
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX descriptor redirection")
