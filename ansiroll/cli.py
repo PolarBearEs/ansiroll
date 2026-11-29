@@ -11,6 +11,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from functools import wraps
 
@@ -189,13 +191,20 @@ def _same_manifest_stream(path, info, fd, destination_fd=None, *, name="manifest
         return destination_controlled and stream_controlled
 
 
-def _validate_stdout_manifest(path, info, stdout_fd, destination_fd=None):
-    for stream, fd in (("stdout", stdout_fd), ("stderr", 2)):
-        if _same_manifest_stream(path, info, fd, destination_fd):
-            if _discard_stream(info):
-                return os.devnull
-            raise ValueError("manifest path points to %s: %s" % (stream, path))
-    return path
+def _validate_stdout_manifest(path, info, stdout_fd, destination_fd=None, *, closed_stdout=None):
+    if closed_stdout is None:
+        same_stdout = _same_manifest_stream(path, info, stdout_fd, destination_fd)
+    else:
+        same_stdout = _same_stream(info, closed_stdout)
+    if same_stdout:
+        stream = "stdout"
+    elif _same_manifest_stream(path, info, 2, destination_fd):
+        stream = "stderr"
+    else:
+        return path
+    if _discard_stream(info):
+        return os.devnull
+    raise ValueError("manifest path points to %s: %s" % (stream, path))
 
 
 class _TruncatingReopenError(OSError):
@@ -239,8 +248,34 @@ def _open_truncated_destination(path, reference, original_error, validate, prepa
 _TRUNCATING_RETRY_ERRORS = (errno.EPERM, errno.EINVAL, errno.EOPNOTSUPP)
 
 
+def _open_manifest_fd(path, flags, validate, before_fifo):
+    # A blocking open could wait on a replacement FIFO before validation
+    # gets the chance to discover that it is the Python output.
+    while True:
+        try:
+            return os.open(path, flags | os.O_NONBLOCK, 0o666)
+        except OSError as ex:
+            if ex.errno != errno.ENXIO:
+                raise
+            info = _try_stat(path)
+            if info is None or not stat.S_ISFIFO(info.st_mode):
+                raise
+            validate(info, None)
+            if before_fifo is not None:
+                before_fifo(connected=False)
+            time.sleep(0.01)
+
+
 @contextmanager
-def _open_compile_destination(path, validate, *, release_output=None, prepare=None):
+def _open_compile_destination(path, validate, *, release_output=None, prepare=None,
+                              manifest=False, before_fifo=None):
+    nonblocking_open = manifest and hasattr(os, "O_NONBLOCK")
+
+    def open_destination(flags):
+        if nonblocking_open:
+            return _open_manifest_fd(path, flags, validate, before_fifo)
+        return os.open(path, flags, 0o666)
+
     with ExitStack() as stack, ExitStack() as initial_pin:
         # A failed create-open gives us no fd. Capture the existing inode
         # before trying it so a retry cannot truncate a replacement file.
@@ -260,13 +295,13 @@ def _open_compile_destination(path, validate, *, release_output=None, prepare=No
             try:
                 if reference is None:
                     try:
-                        fd = os.open(path, flags | os.O_EXCL, 0o666)
+                        fd = open_destination(flags | os.O_EXCL)
                     except FileExistsError:
-                        fd = os.open(path, flags, 0o666)
+                        fd = open_destination(flags)
                     else:
                         created = True
                 else:
-                    fd = os.open(path, flags, 0o666)
+                    fd = open_destination(flags)
             except OSError as ex:
                 if ex.errno != errno.EMFILE or (reference is None and release_output is None):
                     raise
@@ -280,7 +315,7 @@ def _open_compile_destination(path, validate, *, release_output=None, prepare=No
                         validate(os.fstat(reference), None)
                     release_output()
                 released_for_emfile = reference is None
-                fd = os.open(path, flags, 0o666)
+                fd = open_destination(flags)
         except OSError as ex:
             # Preserve EACCES, including the kernel's protected_regular
             # check on the initial O_CREAT open in a sticky directory.
@@ -312,6 +347,11 @@ def _open_compile_destination(path, validate, *, release_output=None, prepare=No
             writer = stack.enter_context(os.fdopen(fd, "w"))
             info = os.fstat(fd)
             validate(info, fd)
+            if nonblocking_open:
+                os.set_blocking(fd, True)
+            if before_fifo is not None and stat.S_ISFIFO(info.st_mode):
+                before_fifo(connected=True)
+                validate(info, fd)
             if prepare is not None:
                 reference = prepare(info, fd)
                 prepare = None
@@ -349,16 +389,89 @@ def _open_compile_destination(path, validate, *, release_output=None, prepare=No
             yield writer
 
 
-def _write_stdout_manifest(path, manifest, stdout_fd, *, validate_input=None):
+def _write_stdout_manifest(path, manifest, stdout_fd, *, validate_input=None, streamed_source=None,
+                           stdout_owner=None):
     path = _manifest_for_stdout(path, stdout_fd)
+    stdout, source, playbook = streamed_source if streamed_source is not None else (None, b"", None)
+    stdout_info = None
+    stdout_writer = None
+    stdout_error = None
+    stop = threading.Event()
+    manifest_done = threading.Event()
 
     def validate(info, fd):
-        _validate_stdout_manifest(path, info, stdout_fd, fd)
+        closed_stdout = stdout_info if stdout_info is not None and not stat.S_ISCHR(stdout_info.st_mode) else None
+        _validate_stdout_manifest(path, info, stdout_fd, fd, closed_stdout=closed_stdout)
         if validate_input is not None:
             validate_input(info, "manifest path", path)
 
-    with _open_compile_destination(path, validate) as fh:
-        json.dump(manifest, fh, indent=2)
+    def write_stdout(fd, owner):
+        nonlocal stdout_error
+        try:
+            pending = memoryview(source)
+            while pending and not stop.is_set():
+                try:
+                    pending = pending[os.write(fd, pending):]
+                except BlockingIOError:
+                    # A caller can supply an already nonblocking stdout.
+                    stop.wait(0.01)
+        except Exception as ex:
+            stdout_error = ex
+        finally:
+            if stat.S_ISCHR(stdout_info.st_mode):
+                # Manifest validation may still need the live terminal handle.
+                manifest_done.wait()
+            try:
+                owner.close()
+            except OSError as ex:
+                if stdout_error is None:
+                    stdout_error = ex
+
+    def start_stdout(*, connected):
+        nonlocal stdout_info, stdout_writer
+        if stdout_writer is None:
+            stdout_info = os.fstat(stdout_fd)
+            if validate_input is not None:
+                validate_input(stdout_info, "stdout", playbook)
+            # Either reader can wait for the other stream's EOF. Keep stdout's
+            # inherited status flags and give its saved handle to the worker.
+            fd = stdout_fd
+            if stdout_owner is None:
+                fd = os.dup(stdout_fd)
+                owner = ExitStack()
+                owner.callback(os.close, fd)
+            else:
+                owner = stdout_owner.pop_all()
+            try:
+                worker = threading.Thread(target=write_stdout, args=(fd, owner), daemon=True)
+                worker.start()
+            except Exception:
+                owner.close()
+                raise
+            stdout_writer = worker
+            if stdout_owner is None and not stat.S_ISCHR(stdout_info.st_mode):
+                stdout.close()
+        if not connected and stdout_error is not None:
+            # There's no manifest connection to finish after this failed open.
+            raise stdout_error
+
+    try:
+        with _open_compile_destination(path, validate, manifest=True,
+                                       before_fifo=start_stdout if stdout is not None else None) as fh:
+            json.dump(manifest, fh, indent=2)
+    except BaseException:
+        # On a manifest error the stdout reader may still be waiting for it.
+        # The daemon owns its descriptor and CLI exit releases a blocked write.
+        stop.set()
+        raise
+    finally:
+        manifest_done.set()
+    if stdout_writer is not None:
+        # Finish and close the manifest before propagating a stdout error.
+        stdout_writer.join()
+        if stdout_error is not None:
+            raise stdout_error
+    return stdout_writer is not None
 
 
 def _stat_if_present(path):
@@ -717,7 +830,7 @@ def _write_compile_files(output_path, manifest_path, source, manifest, validate_
         _check_file_destinations(output_path, manifest_path)
         release_output = output_reference.close if reference is not None else None
         with _open_compile_destination(
-            manifest_path, validate_manifest, release_output=release_output,
+            manifest_path, validate_manifest, release_output=release_output, manifest=True,
         ) as manifest_file:
             json.dump(manifest, manifest_file, indent=2)
 
@@ -798,7 +911,9 @@ def _cmd_compile_stdout(args):
         if _same_stream(stdout_stat, stderr_stat) and not _discard_stream(stdout_stat):
             raise ValueError("compile -o - requires separate stdout and stderr streams")
         args.manifest = _manifest_for_stdout(args.manifest, 1)
-        with os.fdopen(os.dup(1), "wb") as stdout:
+        with ExitStack() as stdout_owner:
+            stdout = stdout_owner.enter_context(os.fdopen(os.dup(1), "wb"))
+            args.stdout_owner = stdout_owner
             # Keep inherited stdout and native buffers on stderr through CLI exit.
             os.dup2(2, 1)
             sys.stdout.flush()
@@ -908,12 +1023,15 @@ def _cmd_compile(args, stdout=None):
         if stdout is None:
             _write_compile_files(args.output, args.manifest, source, manifest, validate_input)
         else:
-            if args.manifest:
-                _write_stdout_manifest(args.manifest, manifest, stdout.fileno(), validate_input=validate_input)
             encoded = source.encode("utf-8")
-            validate_input(os.fstat(stdout.fileno()), "stdout", args.playbook)
-            stdout.write(encoded)
-            stdout.flush()
+            if not args.manifest or not _write_stdout_manifest(
+                args.manifest, manifest, stdout.fileno(), validate_input=validate_input,
+                streamed_source=(stdout, encoded, args.playbook),
+                stdout_owner=getattr(args, "stdout_owner", None),
+            ):
+                validate_input(os.fstat(stdout.fileno()), "stdout", args.playbook)
+                stdout.write(encoded)
+                stdout.flush()
     except (ValueError, _TruncatingReopenError) as ex:
         report("ansiroll: %s\n" % ex)
         return 2
