@@ -214,6 +214,21 @@ def test_padded_inline_mapping_views_match_core(tmp_path, monkeypatch, use_strat
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_bytes_decode_only_top_level_segments(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ 'hello'.encode() }} "
+    - debug:
+        msg: " {{ ['hello'.encode()] }} "
+""", use_strategy=use_strategy)
+    assert messages == ["hello ", " [b'hello'] "]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_padded_inline_output_reads_shared_containers_once(tmp_path, use_strategy):
     messages, _ = _assert_parity(tmp_path, """
 - hosts: localhost

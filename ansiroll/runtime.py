@@ -3866,7 +3866,10 @@ def _modern_inline_collection(value, seen):
 def _finalize_padded_inline_segment(value):
     if isinstance(value, _Omit) or (value is None and _core_at_least(2, 19, 1)):
         return ""
-    return _modern_inline_collection(_concretize(value), {})
+    value = _concretize(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "surrogateescape")
+    return _modern_inline_collection(value, {})
 
 
 def _legacy_inline_boolean(value):
