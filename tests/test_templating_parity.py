@@ -5571,6 +5571,20 @@ def test_debug_legacy_omit_preserves_rendered_padding(tmp_path, monkeypatch, use
   tasks:
     - debug: {msg: '{{ omit }} '}
       register: padded
+    - debug: {msg: "{% if true %}{{ omit }}{% endif -%}\n"}
+      register: block_padded
+    - debug: {msg: '{{ options.note }}'}
+      vars:
+        options: {note: '{{ omit }} '}
+      register: alias_padded
+    - debug: {var: options.note}
+      vars:
+        options: {note: '{{ omit }} '}
+      register: var_padded
+    - debug: {msg: '{{ options }}'}
+      vars:
+        options: {note: '{{ omit }} ', bare: '{{ omit }}'}
+      register: mapping_padded
     - debug:
         msg:
           leading: ' {{ omit }}'
@@ -5584,6 +5598,11 @@ def test_debug_legacy_omit_preserves_rendered_padding(tmp_path, monkeypatch, use
     - assert:
         that:
           - padded.msg == (omit ~ ' ')
+          - block_padded.msg == (omit ~ '\n')
+          - alias_padded.msg == (omit ~ ' ')
+          - var_padded['options.note'] == (omit ~ ' ')
+          - mapping_padded.msg.note == (omit ~ ' ')
+          - mapping_padded.msg.bare is undefined
           - saved.msg.leading == (' ' ~ omit)
           - saved.msg.trailing == (omit ~ ' ')
           - saved.msg.newline == (omit ~ '\n')
@@ -5597,7 +5616,7 @@ def test_debug_legacy_omit_preserves_rendered_padding(tmp_path, monkeypatch, use
         _, actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
     else:
         _, actual = _ansiroll(path, tmp_path)
-    assert actual == expected == ("3", "0", "0", "0", "0", "0", "0")
+    assert actual == expected == ("7", "0", "0", "0", "0", "0", "0")
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")

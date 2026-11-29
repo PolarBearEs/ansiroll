@@ -4474,6 +4474,7 @@ class _Templater:
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
+        self._legacy_debug_omit_token = None
         self._untrusted_task_interpolation = None
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
@@ -4527,6 +4528,15 @@ class _Templater:
         self._conditional_env = self.env.overlay()
         self._conditional_env.code_generator_class = _ConditionalCodeGenerator
         self._strict_conditional_env = self._conditional_env.overlay(undefined=_StrictAnsirollUndefined)
+
+    @contextmanager
+    def _legacy_debug_args(self, omit_token):
+        previous = self._legacy_debug_omit_token
+        self._legacy_debug_omit_token = omit_token
+        try:
+            yield
+        finally:
+            self._legacy_debug_omit_token = previous
 
     @contextmanager
     def _plugin_arg_scope(self, converted, previous_results=None):
@@ -5044,6 +5054,7 @@ class _Templater:
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         debug_arguments = ctx.get(_DEBUG_ARGUMENTS_TEMPLATE) if file_newline is None else None
+        legacy_debug_omit = self._legacy_debug_omit_token if file_newline is None else None
         native_keyword = keyword_template is True
         legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
@@ -5186,16 +5197,19 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
-            if (expr is not None and text != stripped and isinstance(debug_arguments, str)
-                    and isinstance(result, str) and _is_debug_omit(result, debug_arguments)):
-                # The bare-expression path discards any surrounding text.
-                # Retain the padding left by Jinja's whitespace controls before
-                # debug compares the complete result with the legacy token.
-                tokens = list(env.lex(text))
-                prefix = tokens[0][2] if tokens[0][1] == "data" else ""
-                suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
-                if prefix or suffix or text.endswith("\n"):
-                    result = _restore_legacy_native_newlines(prefix + str(result) + suffix, text)
+            if legacy_debug_omit is not None and isinstance(result, str):
+                if expr is not None and text != stripped and _is_debug_omit(result, legacy_debug_omit):
+                    # The bare-expression path discards surrounding text.
+                    # Keep the padding left by Jinja's whitespace controls.
+                    tokens = list(env.lex(text))
+                    prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                    if prefix or suffix:
+                        result = prefix + str(result) + suffix
+                if text.endswith("\n"):
+                    if isinstance(result, _Omit):
+                        result = str(result)
+                    result = _restore_legacy_native_newlines(result, text)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
@@ -8272,14 +8286,18 @@ class Runtime:
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
         args_ctx = ctx
-        if name == "debug":
-            if _legacy_templating():
-                args_ctx = {**ctx, _DEBUG_ARGUMENTS_TEMPLATE: self._legacy_omit_token}
-            else:
+        legacy_debug = name == "debug" and _legacy_templating()
+        if legacy_debug:
+            # Lazy task variables retain their own scopes. Let member renders
+            # use debug's padding rules without changing variable precedence.
+            with self.templater._legacy_debug_args(self._legacy_omit_token):
+                args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        else:
+            if name == "debug":
                 # Use native keyword segments while retaining authored message newlines.
                 args_ctx = self._check_mode_template_context(ctx)
                 args_ctx[_DEBUG_ARGUMENTS_TEMPLATE] = True
-        args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
+            args = self._render_action_args(raw_args, args_ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.
         if (
@@ -8319,15 +8337,16 @@ class Runtime:
             if "var" in args:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.
-                try:
-                    val = self.templater.evaluate(key, args_ctx)
-                except VarsFilesError:
-                    raise
-                except jinja2.UndefinedError as ex:
-                    val = _captured(str(ex))
-                except Exception:
-                    val = ctx.get(key, self.vars.get(key))
-                val = _debug_var_value(val)
+                with self.templater._legacy_debug_args(self._legacy_omit_token if legacy_debug else None):
+                    try:
+                        val = self.templater.evaluate(key, args_ctx)
+                    except VarsFilesError:
+                        raise
+                    except jinja2.UndefinedError as ex:
+                        val = _captured(str(ex))
+                    except Exception:
+                        val = ctx.get(key, self.vars.get(key))
+                    val = _debug_var_value(val)
                 result = {"changed": False, key: val, "_ansible_verbose_always": True}
                 if self.on_result is None and self.pretty and key in ("_ansible_verbose_always", "_ansible_item_label"):
                     # Keep the requested value when the executor writes a marker with the same name.
