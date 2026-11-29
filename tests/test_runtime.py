@@ -1756,6 +1756,22 @@ def test_modern_file_view_does_not_visit_shared_nested_values(monkeypatch):
     assert not seen
 
 
+def test_modern_file_update_preserves_native_dict_subclass_reads(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class StoredValues(dict):
+        def __getitem__(self, key):
+            return "overridden"
+
+    source = StoredValues(mode="stored")
+    assert templater.render_string(
+        "{% set data = {} %}{% set _ = data.update(source) %}{{ data.mode }}",
+        {"source": source}, file_newline="\n") == "stored"
+
+
 def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeypatch):
     from ansiroll import runtime
 

@@ -4431,12 +4431,13 @@ def _file_undefined(value):
 def _file_update_pairs(mapping, source):
     # Dict update consumes positional entries one at a time. A self-reference
     # sees the entries already applied, unlike keyword arguments.
-    if hasattr(source, "keys"):
-        for key in list(source.keys()):
-            value = source[key]
-            yield key, mapping.copy() if value is mapping else value
-        return
-    for pair in source:
+    if isinstance(source, dict) and type(source).__iter__ is dict.__iter__:
+        pairs = dict.items(source)
+    elif hasattr(source, "keys"):
+        pairs = ((key, source[key]) for key in list(source.keys()))
+    else:
+        pairs = source
+    for pair in pairs:
         members = tuple(pair)
         if len(members) == 2 and members[1] is mapping:
             yield members[0], mapping.copy()
@@ -4473,7 +4474,7 @@ class _FileContext(_AnsirollContext):
             result = super().call(__obj, *args, **kwargs)
         except jinja2.UndefinedError as error:
             return _deferred_file_error(error)
-        if isinstance(result, MappingView):
+        if isinstance(result, MappingView) and not isinstance(result, (_DeferredVarItems, _DeferredVarValues)):
             try:
                 # Snapshot the entries without copying the members. A
                 # captured view can outlive a mutation of one of its values.
