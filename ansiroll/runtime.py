@@ -188,6 +188,9 @@ _OMIT = _Omit("__omit_place_holder__ansiroll")
 class _NativeOmit(_Omit):
     """An omit key that can coexist with strings using the legacy spelling."""
 
+    def __str__(self):
+        return "<<Omit>>"
+
     def __eq__(self, other):
         return self is other or other is _KEYWORD_OMIT
 
