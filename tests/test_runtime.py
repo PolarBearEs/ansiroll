@@ -5171,6 +5171,60 @@ def test_reverse_mapping_entry_iterator_stops_after_shrink():
     assert list(iterator) == []
 
 
+def test_plugin_arguments_reuse_normalized_lazy_mapping_entries():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    lazy = _mark_lookup_member({"ready": "fixture"}, runtime, {}, {})
+    entries = _LazyTplDict({"member": lazy}, runtime, {}).items()
+    converted = {}
+    first = _custom_plugin_arg(entries, converted)
+    assert type(first[0][1]) is dict
+    assert _custom_plugin_arg(entries, converted) is first
+
+
+def test_plugin_argument_does_not_replace_a_nested_lazy_entry_view():
+    from ansiroll.runtime import _LazyTplDict, _custom_plugin_arg, _restore_plugin_result
+
+    runtime = Runtime({}, "", {})
+    entries = _LazyTplDict({"sample": "fixture"}, runtime, {}).items()
+    nested = [entries]
+    converted = {}
+    builtin = _custom_plugin_arg(nested, converted)
+    assert type(builtin[0]) is list
+    assert nested[0] is entries
+    assert _restore_plugin_result(builtin, converted, {})[0] is entries
+
+
+def test_lookup_member_keeps_original_mapping_and_list_bindings():
+    from ansiroll.runtime import _LazyTplDict, _LazyTplList, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    mapping = _LazyTplDict({"first": "alpha", "second": "beta"}, runtime, {})
+    sequence = _LazyTplList(["alpha", "beta"], runtime, {})
+    saved_mapping = _mark_lookup_member(mapping, runtime, {}, {})
+    saved_sequence = _mark_lookup_member(sequence, runtime, {}, {})
+    mapping["first"] = "new"
+    del mapping["second"]
+    sequence.reverse()
+    assert list(saved_mapping.values()) == ["alpha", "beta"]
+    assert list(saved_sequence) == ["alpha", "beta"]
+
+
+def test_nested_lookup_member_keeps_its_lazy_resolver():
+    from ansiroll.runtime import _LazyTplDict, _mark_lookup_member
+
+    runtime = Runtime({}, "", {})
+    calls = []
+    runtime.templater.env.globals["lookup"] = lambda name: calls.append(name) or name
+    source = _LazyTplDict({"used": "fixture", "unused": "{{ lookup('unused') }}"}, runtime, {})
+    saved = _mark_lookup_member(source, runtime, {}, {})
+    outer = _LazyTplDict({"nested": saved}, runtime, {})
+    assert outer["nested"] is saved
+    assert outer["nested"]["used"] == "fixture"
+    assert calls == []
+
+
 def test_reverse_mapping_entry_iterator_keeps_its_starting_index():
     from ansiroll.runtime import _LazyMappingEntries, _LazyTplDict
 

@@ -2158,6 +2158,8 @@ def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, c
         return value.resolve()
     if isinstance(value, _TaskHostVars) and isinstance(ctx, _PlayVarScope):
         return _TaskHostVarView(value, ctx)
+    if isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member:
+        return value
     if isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic:
         # Dynamic containers resolve their members in the task's context.
         return _lazy_wrap(value._raw, rt, ctx, task_vars=value._task_vars,
@@ -2790,13 +2792,25 @@ def _mark_lookup_member(value, rt, ctx, seen):
     if id(value) in seen:
         return seen[id(value)][1]
 
-    def deferred(key):
-        return _DelegatedTemplateValue(lambda: _mark_lookup_member(value[key], rt, ctx, seen))
-
     if isinstance(value, dict):
-        result = _LazyTplDict({_mark_unsafe(key): deferred(key) for key in dict.keys(value)}, rt, ctx)
+        def defer(key, binding):
+            def read():
+                member = value._resolve(key, binding) if isinstance(value, _LazyTplDict) else binding
+                return _mark_lookup_member(member, rt, ctx, seen)
+
+            return _DelegatedTemplateValue(read)
+
+        result = _LazyTplDict({_mark_unsafe(key): defer(key, binding)
+                              for key, binding in dict.items(value)}, rt, ctx)
     elif isinstance(value, list):
-        result = _LazyTplList([deferred(index) for index in range(len(value))], rt, ctx, delegated=True)
+        def defer(binding):
+            def read():
+                member = value._read_member(binding) if isinstance(value, _LazyTplList) else binding
+                return _mark_lookup_member(member, rt, ctx, seen)
+
+            return _DelegatedTemplateValue(read)
+
+        result = _LazyTplList([defer(binding) for binding in list.__iter__(value)], rt, ctx, delegated=True)
     elif isinstance(value, tuple):
         return tuple(_mark_lookup_member(member, rt, ctx, seen) for member in value)
     else:
@@ -3670,9 +3684,12 @@ def _restore_plugin_argument(value, sources, restored, *, copies=None, previous=
 
 
 def _plugin_argument_sources(converted):
-    return {id(entry[1]): entry[0] for entry in converted.values()
-            if (len(entry) == 3 and entry[2] is not None)
-            or (len(entry) == 2 and entry[0] is not entry[1] and type(entry[0]) in (dict, list))}
+    sources = {id(entry[1]): entry[0] for entry in converted.values()
+               if (len(entry) == 3 and entry[2] is not None)
+               or (len(entry) == 2 and entry[0] is not entry[1] and type(entry[0]) in (dict, list))}
+    sources.update((id(entry[1]), entry[0]) for entry in converted.values()
+                   if isinstance(entry[0], _LazyMappingEntries))
+    return sources
 
 
 def _restore_plugin_arguments(converted, restored, previous=None):
@@ -3765,7 +3782,7 @@ def _refresh_plugin_arguments(converted, restored=None):
 
 
 def _needs_plugin_container(value):
-    return (isinstance(value, (_RawSnapshotMapping, _RawSnapshotList))
+    return (isinstance(value, (_RawSnapshotMapping, _RawSnapshotList, _LazyMappingEntries))
             or isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member)
 
 
@@ -3775,7 +3792,9 @@ def _custom_plugin_arg(value, converted, previous=None, copies=None):
     if isinstance(value, _LazyMappingEntries):
         entries = value._materialize()
         converted[id(value)] = value, entries
-        return _custom_plugin_arg(entries, converted, previous)
+        normalized = _custom_plugin_arg(entries, converted, previous)
+        converted[id(value)] = value, normalized
+        return normalized
     prior = previous.get(id(value)) if previous is not None else None
     if _needs_plugin_container(value):
         entry = prior[2] if prior is not None else _PluginInventoryArgument(value)
