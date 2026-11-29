@@ -770,14 +770,13 @@ class StrategyModule(StrategyBase):
         self._save_rescue_facts(host.name, facts, facts.keys())
 
     def _mirror_rescue_overrides(self, host_name, writes):
-        manager = self._variable_manager
         # Apply writes in item order. The agent only sends censored writes
         # when the task succeeds.
         for packed, no_log, cacheable in writes:
             facts = self._restore_rescue_value(packed, preserve_native_text=True)
-            if cacheable and not no_log:
-                manager.set_host_facts(host_name, dict(facts))
             self._save_rescue_facts(host_name, facts, facts.keys() if no_log else ())
+            if cacheable and not no_log:
+                self._write_cacheable_facts(host_name, facts)
 
     def _save_rescue_facts(self, host_name, facts, private_names):
         manager = self._variable_manager
@@ -797,6 +796,34 @@ class StrategyModule(StrategyBase):
         manager = self._variable_manager
         manager.set_nonpersistent_facts(host_name, facts)
         _discard_private_rescue_facts(manager, host_name, facts)
+
+    def _write_cacheable_facts(self, host_name, facts):
+        from ansible.plugins.cache.jsonfile import CacheModule
+        from ansiroll.runtime import _has_omit_mapping_key
+
+        # jsonfile updates its in-memory entry before serialization. Keep
+        # unsupported keys out before writing so later writes can still work.
+        manager = self._variable_manager
+        if isinstance(getattr(manager, "_fact_cache", None), CacheModule):
+            supported = {name: value for name, value in facts.items() if not _has_omit_mapping_key(value)}
+            if len(supported) != len(facts):
+                display.warning("ansiroll: jsonfile cannot persist facts containing omit keys. "
+                                "They remain available for this run.")
+                facts = supported
+        if facts:
+            try:
+                manager.set_host_facts(host_name, dict(facts))
+            except (AnsibleError, OSError, TypeError, ValueError):
+                # Cache failures cannot undo the independent live set_fact write.
+                display.warning("ansiroll: the fact cache rejected a set_fact write")
+
+    def _publish_task_facts(self, host_name, facts, *, is_set_fact, cacheable):
+        if is_set_fact:
+            self._publish_nonpersistent_facts(host_name, dict(facts))
+            if cacheable:
+                self._write_cacheable_facts(host_name, facts)
+        else:
+            self._variable_manager.set_host_facts(host_name, dict(facts))
 
     @staticmethod
     def _read_controller_source(path, *, role_task=None, archive_decrypt=None, archive_patterns=()):
@@ -1279,11 +1306,14 @@ class StrategyModule(StrategyBase):
         decode = {"native_text": native_text} if native_text is not None else {}
         if mapping_keys and runtime_marker is None:
             try:
+                from ansible._internal._templating._utils import Omit
                 from ansible.template import trust_as_template
             except ImportError:
                 pass
             else:
-                return _restore_delegated_mapping_keys(value, mapping_keys, fact_template=trust_as_template, **decode)
+                return _restore_delegated_mapping_keys(
+                    value, mapping_keys, fact_template=trust_as_template, omit_key=Omit, **decode,
+                )
         return _restore_delegated_mapping_keys(value, mapping_keys, **decode)
 
     def _restore_private_result(self, packed, *, wrap_result=False):
@@ -2066,14 +2096,7 @@ class StrategyModule(StrategyBase):
                 # Match StrategyBase: cacheable set_fact results populate the
                 # persistent fact cache, while every set_fact result also gets
                 # the higher-precedence nonpersistent host-var copy.
-                if not is_set_fact or cacheable:
-                    self._variable_manager.set_host_facts(
-                        host.name, dict(facts)
-                    )
-                if is_set_fact:
-                    self._publish_nonpersistent_facts(
-                        host.name, dict(facts)
-                    )
+                self._publish_task_facts(host.name, facts, is_set_fact=is_set_fact, cacheable=cacheable)
 
             # Linear shares a run_once task's registered result and facts with
             # every host in the current batch.  Hosts are launched in order, so
@@ -2091,14 +2114,7 @@ class StrategyModule(StrategyBase):
                             {reg: dict(registered_result) for reg in registers},
                         )
                     if isinstance(facts, dict):
-                        if not is_set_fact or cacheable:
-                            self._variable_manager.set_host_facts(
-                                other.name, dict(facts)
-                            )
-                        if is_set_fact:
-                            self._publish_nonpersistent_facts(
-                                other.name, dict(facts)
-                            )
+                        self._publish_task_facts(other.name, facts, is_set_fact=is_set_fact, cacheable=cacheable)
         except Exception:
             pass
         if "no_log" in frame and task.no_log is not frame["no_log"]:

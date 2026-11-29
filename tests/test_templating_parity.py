@@ -2815,10 +2815,85 @@ def test_strategy_dynamic_inventory_keeps_omit_keys_from_ordinary_task_expressio
         that:
           - mapping[omit] == 'kept'
           - mapping['__omit_place_holder__ansiroll'] == 'literal'
+- hosts: added
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['__omit_place_holder__ansiroll'] == 'literal'
 """)
     for strategy in ("linear", "ansiroll.core.ansiroll"):
         proc = _ansible(path, tmp_path, strategy=strategy, raw=True)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_modern_debug_var_registers_omit_as_display_text(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {var: omit}
+      register: saved
+    - assert:
+        that:
+          - saved.omit is string
+          - saved.omit == '<<Omit>>'
+""")
+    native = _ansible(path, tmp_path, raw=True)
+    assert native.returncode == 0, native.stdout + native.stderr
+    if use_strategy:
+        actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    else:
+        actual = _ansiroll(path, tmp_path, raw=True)
+    assert actual.returncode == 0, actual.stdout + actual.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_cacheable_omit_key_survives_jsonfile_in_live_facts(tmp_path, monkeypatch):
+    cache = tmp_path / "facts"
+    cache.mkdir()
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN", "jsonfile")
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN_CONNECTION", str(cache))
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        ordinary: first
+        cacheable: true
+    - set_fact:
+        mapping: "{{ {omit: 'kept', '<<Omit>>': 'literal'} }}"
+        ordinary: second
+        cacheable: true
+    - set_fact:
+        next_fact: third
+        cacheable: true
+- hosts: localhost
+  gather_facts: false
+  tasks: &checks
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['<<Omit>>'] == 'literal'
+          - ordinary == 'second'
+          - next_fact == 'third'
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks: *checks
+""")
+    proc = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "jsonfile cannot persist facts containing omit keys" in proc.stderr
+    cached, = cache.iterdir()
+    data = json.loads(cached.read_text())
+    if "__payload__" in data:
+        data = json.loads(data["__payload__"])
+    assert data == {"ordinary": "second", "next_fact": "third"}
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")

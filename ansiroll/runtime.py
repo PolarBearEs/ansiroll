@@ -227,7 +227,11 @@ def _is_omit_marker(value):
 
 def _is_native_omit_key(value):
     # Older loop results can still carry the internal string marker.
-    return value is _NATIVE_OMIT or (isinstance(value, _Omit) and _core_at_least(2, 19))
+    if value is _NATIVE_OMIT or (isinstance(value, _Omit) and _core_at_least(2, 19)):
+        return True
+    # Core's singleton can appear in controller inventory and fact snapshots.
+    core_templating = sys.modules.get("ansible._internal._templating._utils")
+    return value is getattr(core_templating, "Omit", _NATIVE_OMIT)
 
 
 def _default_omit():
@@ -1385,6 +1389,8 @@ def _debug_var_value(value):
             return _fail_on_undef(_mark_unsafe(value))
         except jinja2.UndefinedError:
             return "VARIABLE IS NOT DEFINED!"
+    if value is _NATIVE_OMIT:
+        return repr(value)
 
     error_count = 0
 
@@ -10876,6 +10882,9 @@ def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False,
 def _has_omit_mapping_key(value):
     # Already resolved aliases keep their keys in raw storage. Do not
     # evaluate unrelated lazy members just to decide how to serialize them.
+    def omit_key(key):
+        return _is_native_omit_key(key) or (isinstance(key, tuple) and any(map(omit_key, key)))
+
     pending = [value]
     seen = set()
     while pending:
@@ -10884,7 +10893,7 @@ def _has_omit_mapping_key(value):
             continue
         seen.add(id(member))
         if isinstance(member, dict):
-            if any(_is_native_omit_key(key) for key in dict.keys(member)):
+            if any(omit_key(key) for key in dict.keys(member)):
                 return True
             pending.extend(dict.values(member))
         elif isinstance(member, list):
@@ -10992,14 +11001,18 @@ def _restore_loop_allitems(result, packed, restore):
     return result
 
 
-def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate,
+                          native_text=_legacy_native_text, omit_key=_NATIVE_OMIT):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
+        return tuple(
+            _decode_delegated_key(part, fact_template=fact_template, native_text=native_text, omit_key=omit_key)
+            for part in key
+        )
     if isinstance(key, dict):
         if "fact_template" in key:
             return fact_template(key["fact_template"])
         if "omit" in key:
-            return _NATIVE_OMIT
+            return omit_key
         if "bytes" in key:
             return base64.b64decode(key["bytes"], validate=True)
         if "date" in key:
@@ -11119,14 +11132,17 @@ def _restore_startup_loop_items(wire, snapshots):
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
-                                    native_text=_legacy_native_text):
+                                    native_text=_legacy_native_text, omit_key=_NATIVE_OMIT):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
-                   for index, key in enumerate(keys)}
+        entries = {
+            _decode_delegated_key(key, fact_template=fact_template, native_text=native_text,
+                                  omit_key=omit_key): container[str(index)]
+            for index, key in enumerate(keys)
+        }
         container.clear()
         container.update(entries)
     return value

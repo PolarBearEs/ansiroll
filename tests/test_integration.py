@@ -8729,6 +8729,34 @@ def test_strategy_restores_shared_typed_loop_state():
         assert first["ansible_loop"]["allitems"] is second["ansible_loop"]["allitems"]
 
 
+def test_strategy_publishes_live_facts_before_a_cache_failure(monkeypatch):
+    from types import SimpleNamespace
+
+    strategy = _load_strategy_module()
+    plugin = strategy.StrategyModule.__new__(strategy.StrategyModule)
+    live = {}
+    warnings = []
+
+    def publish_live(host_name, facts):
+        live[host_name] = facts
+
+    def write_cache(host_name, facts):
+        assert live[host_name] == facts
+        raise OSError("fixture cache write failed")
+
+    plugin._variable_manager = SimpleNamespace(
+        set_nonpersistent_facts=publish_live,
+        set_host_facts=write_cache,
+    )
+    monkeypatch.setattr(strategy.display, "warning", warnings.append)
+    facts = {"fixture": "value"}
+    for host_name in ("first", "second"):
+        plugin._publish_task_facts(host_name, facts, is_set_fact=True, cacheable=True)
+
+    assert live == {"first": facts, "second": facts}
+    assert warnings == ["ansiroll: the fact cache rejected a set_fact write"] * 2
+
+
 def test_strategy_keeps_module_attempts_when_executor_retries(tmp_path):
     from ansiroll.loader import _core_version
 
