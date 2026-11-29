@@ -5715,7 +5715,8 @@ def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_tok
 
 
 @pytest.mark.parametrize("override", ["disabled", 1])
-def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypatch, override):
+@pytest.mark.parametrize("source", ["launch", "group_vars"])
+def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypatch, override, source):
     from ansiroll.loader import _core_version
 
     if _core_version() >= (2, 19):
@@ -5732,13 +5733,19 @@ def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypat
       vars:
         threshold: "{{ omit }}"
 """
-    extra = json.dumps({"omit": override})
-    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", "-e", extra,
+    extra = {}
+    if source == "group_vars":
+        group_vars = tmp_path / "group_vars"
+        group_vars.mkdir()
+        (group_vars / "all.yml").write_text(json.dumps({"omit": override}))
+    else:
+        extra["omit"] = override
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", "-e", json.dumps(extra),
                                 environment={"ANSIBLE_STRATEGY": "linear"})
     artifact = tmp_path / "compiled.py"
     artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
     monkeypatch.delenv("ANSIROLL_RAW", raising=False)
-    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", extra)
+    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", json.dumps(extra))
     proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
                           capture_output=True, text=True, timeout=30)
 

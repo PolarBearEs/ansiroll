@@ -1312,13 +1312,16 @@ def _fail_on_undef(value, *, allow_missing=False):
     return value
 
 
+def _is_legacy_omit_placeholder(value):
+    return isinstance(value, str) and re.fullmatch(r"__omit_place_holder__[0-9a-f]{40}", value) is not None
+
+
 def _debug_verbosity(args, legacy_omit_token):
     value = args.get("verbosity", 0)
     if isinstance(value, _Omit) or value is _KEYWORD_OMIT:
         return 0
-    if (isinstance(value, str) and isinstance(legacy_omit_token, str)
-            and value == legacy_omit_token and _legacy_templating()
-            and re.fullmatch(r"__omit_place_holder__[0-9a-f]{40}", legacy_omit_token)):
+    if (isinstance(value, str) and _legacy_templating()
+            and _is_legacy_omit_placeholder(legacy_omit_token) and value == legacy_omit_token):
         return 0
     if _core_at_least(2, 18) and not isinstance(value, int):
         value = Decimal(value)
@@ -6616,9 +6619,13 @@ class Runtime:
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
         special = task.get("special")
-        if _legacy_templating() and (special == "set_fact" or (special == "debug" and self.on_result is None)):
+        if special == "set_fact" and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
+        elif special == "debug" and self.on_result is None and _legacy_templating():
+            token = self._legacy_omit_token
+            # Standalone group vars can supply an ordinary value under this name.
+            higher_vars["omit"] = token if _is_legacy_omit_placeholder(token) else _OMIT
         ctx.pop(_HIGH_VARS_KEY, None)
         ctx.pop(_INCLUDE_PARAMS_KEY, None)
         task_vars = {key: value for key, value in (task.get("vars") or {}).items()
