@@ -2136,6 +2136,7 @@ class StrategyModule(StrategyBase):
 
             result_data.update(_LoopItem(loop["name"], item, loop["index_name"],
                                          loop["index"], loop["extended"]).variables())
+            result_data.update(executor_fields or {})
             result_data["_ansible_item_label"] = item_label
         try:
             return _ResultClass(host, task, dict(result_data), task.dump_attrs())
