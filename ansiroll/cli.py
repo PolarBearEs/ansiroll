@@ -594,8 +594,10 @@ def _write_optional_compile_diagnostic(message):
         fd = _python_stream_fd(stderr)
         if fd is not None and _fd_is_read_only(fd):
             return
-        if os.name == "posix" and fd == 2 and stderr is sys.__stderr__:
-            # A failed buffered write could retry at interpreter shutdown.
+        if (os.name == "posix" and fd == 2 and stderr is sys.__stderr__
+                and not stat.S_ISREG(os.fstat(fd).st_mode)):
+            # Avoid a buffered retry at shutdown on a broken pipe. Regular
+            # logs must retain the stream's encoder state across writes.
             remaining = memoryview(message.encode(stderr.encoding, stderr.errors))
             while remaining:
                 written = os.write(fd, remaining)
