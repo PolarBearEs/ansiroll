@@ -3673,12 +3673,19 @@ class _CapturedTemplateError(jinja2.UndefinedError):
     """A template failure represented lazily as an undefined object."""
 
 
+class _CapturedUndefined(jinja2.StrictUndefined):
+    def __repr__(self):
+        if getattr(_file_marker_context, "active", False):
+            self._fail_with_undefined_error()
+        return super().__repr__()
+
+
 def _captured(msg, *, missing=False):
     """An error captured as an Undefined: raises with `msg` when actually used
     (strict: even stringification raises), but inspectable via
     `ansible._protomatter.dump_object` (like Ansible 2.19's captured errors)."""
     error_type = jinja2.UndefinedError if missing else _CapturedTemplateError
-    return jinja2.StrictUndefined(hint=msg, exc=error_type)
+    return _CapturedUndefined(hint=msg, exc=error_type)
 
 
 def _raise_captured_template_error(value):

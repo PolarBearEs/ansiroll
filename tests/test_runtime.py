@@ -1586,11 +1586,12 @@ def test_template_does_not_repeat_lookup_after_a_render_error(text):
     assert calls == ["source"]
 
 
-@pytest.mark.parametrize("alias,format_expression", [
-    ("{{ [missing] }}", "{'mode': nested_alias}.values().copy()"),
-    ("{{ {'key': [missing]} }}", "{'mode': nested_alias}.items().copy()"),
+@pytest.mark.parametrize("alias,format_expression,message", [
+    ("{{ [missing] }}", "{'mode': nested_alias}.values().copy()", "missing"),
+    ("{{ {'key': [missing]} }}", "{'mode': nested_alias}.items().copy()", "missing"),
+    ("{{ [undef(123)] }}", "{'mode': nested_alias}.values().copy()", "hint argument"),
 ])
-def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, format_expression):
+def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, format_expression, message):
     from ansiroll import runtime
 
     monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
@@ -1598,7 +1599,7 @@ def test_modern_file_view_rejects_nested_undefined_on_repr(monkeypatch, alias, f
     result = templater.render_string(
         "{{ '%r' % " + format_expression + " }}", {"nested_alias": alias}, file_newline="\n")
     assert runtime._is_undef(result)
-    assert "missing" in result._undefined_message
+    assert message in result._undefined_message
 
     unused = "{% set view = {'mode': nested_alias}.values() %}{{ view | length }}"
     assert templater.render_string(unused, {"nested_alias": alias}, file_newline="\n") == 1
