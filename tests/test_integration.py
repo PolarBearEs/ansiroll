@@ -169,6 +169,997 @@ def test_deferred_vars_file_does_not_embed_controller_environment(tmp_path, monk
         }]
 
 
+@pytest.mark.parametrize("function,plugin_prefix,wantlist", [
+    ("lookup", "", False),
+    ("lookup", "ansible.builtin.", True),
+    ("query", "ansible.builtin.", False),
+    ("q", "ansible.legacy.", False),
+])
+def test_compiled_controller_lookups_capture_selected_literal_terms(tmp_path, monkeypatch,
+                                                              function, plugin_prefix, wantlist):
+    controller_env = {
+        "ANSIROLL_LOOKUP_FIRST": "first",
+        "ANSIROLL_LOOKUP_SECOND": "second",
+        "ANSIROLL_LOOKUP_WHEN_FIRST": "left",
+        "ANSIROLL_LOOKUP_WHEN_SECOND": "right",
+    }
+    for key, value in controller_env.items():
+        monkeypatch.setenv(key, value)
+    for suffix in ("DEFAULT", "UNSELECTED", "LITERAL", "UNREACHABLE", "UNSAFE", "MAPPING_KEY"):
+        monkeypatch.setenv("ANSIROLL_LOOKUP_" + suffix, "synthetic-unused")
+    monkeypatch.setenv("ANSIBLE_REMOTE_USER", "fixture-user")
+    monkeypatch.setenv("ANSIBLE_TRANSPORT", "fixture-transport")
+    monkeypatch.setenv("ANSIBLE_TIMEOUT", "42")
+    monkeypatch.setenv("ANSIBLE_FORKS", "17")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars_files: [selected.yml, 'profile-{{ profile }}.yml']
+  tasks:
+    - debug: {msg: {env: '{{ selected_env }}', config: '{{ selected_config }}'}}
+      when: q('env', 'ANSIROLL_LOOKUP_WHEN_FIRST', 'ANSIROLL_LOOKUP_WHEN_SECOND') == ['left', 'right']
+""")
+    terms = ", wantlist=true" if wantlist else ""
+    (tmp_path / "selected.yml").write_text(f"""\
+selected_env: >-
+  {{{{ {function}('{plugin_prefix}env', 'ANSIROLL_LOOKUP_FIRST', 'ANSIROLL_LOOKUP_MISSING',
+     'ANSIROLL_LOOKUP_SECOND', default='ANSIROLL_LOOKUP_DEFAULT'{terms}) }}}}
+selected_config: >-
+  {{{{ {function}('{plugin_prefix}config', 'DEFAULT_REMOTE_USER', 'DEFAULT_TRANSPORT'{terms}) }}}}
+literal: "q('env', 'ANSIROLL_LOOKUP_LITERAL')"
+unsafe: !unsafe "{{{{ {function}('env', 'ANSIROLL_LOOKUP_UNSAFE') }}}}"
+unreachable: "{{{{ 'plain' if true else {function}('env', 'ANSIROLL_LOOKUP_UNREACHABLE') }}}}"
+examples:
+  "{{{{ q('env', 'ANSIROLL_LOOKUP_MAPPING_KEY') }}}}": literal-key
+""")
+    (tmp_path / "profile-unused.yml").write_text(f"""\
+unselected_env: "{{{{ {function}('env', 'ANSIROLL_LOOKUP_UNSELECTED') }}}}"
+unselected_config: "{{{{ {function}('config', 'DEFAULT_TIMEOUT', 'DEFAULT_FORKS') }}}}"
+""")
+    monkeypatch.delenv("ANSIROLL_LOOKUP_MISSING", raising=False)
+
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == controller_env
+    assert plan["controller_config"]["DEFAULT_REMOTE_USER"] == "fixture-user"
+    assert plan["controller_config"]["DEFAULT_TRANSPORT"] == "fixture-transport"
+    assert {"DEFAULT_TIMEOUT", "DEFAULT_FORKS"}.isdisjoint(plan["controller_config"])
+    for key in controller_env:
+        monkeypatch.setenv(key, "launch-only-value")
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                      extra_vars={"profile": "unused"})
+    runtime.run_play(plan)
+    expected_env = ["first", "ANSIROLL_LOOKUP_DEFAULT", "second"]
+    expected_config = ["fixture-user", "fixture-transport"]
+    if function == "lookup" and not wantlist:
+        expected_env = ",".join(expected_env)
+        expected_config = ",".join(expected_config)
+    assert [frame["result"]["msg"] for frame in frames] == [{"env": expected_env, "config": expected_config}]
+
+
+def test_compiled_controller_lookups_use_selected_template_delimiters(tmp_path, monkeypatch):
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "selected.j2").write_text("""\
+{% set fallback = "{{ lookup('env', 'ANSIROLL_LOOKUP_NESTED') }}" %}
+[[ lookup('env', 'ANSIROLL_LOOKUP_FIXED') ]]
+[[ query('env', 'ANSIROLL_LOOKUP_FIRST', 'ANSIROLL_LOOKUP_SECOND') ]]
+[[ lookup('env', 'ANSIROLL_LOOKUP_MISSING', default=fallback) ]]
+{{ q('env', 'ANSIROLL_LOOKUP_LITERAL') }}
+""")
+    (templates / "part-main.j2").write_text("main\n")
+    (templates / "part-alt.j2").write_text("{{ q('env', 'ANSIROLL_LOOKUP_ALTERNATE') }}\n")
+    (tmp_path / "raw.txt").write_text("{{ q('env', 'ANSIROLL_LOOKUP_COPY') }}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {part: main}
+  tasks:
+    - template:
+        src: selected.j2
+        dest: /unused/selected
+        variable_start_string: '[['
+        variable_end_string: ']]'
+    - template: {src: '{{ playbook_dir }}/templates/part-{{ part }}.j2', dest: /unused/part}
+    - copy: {src: raw.txt, dest: /unused/copy}
+""")
+    for term in ("FIXED", "FIRST", "SECOND", "NESTED", "LITERAL", "ALTERNATE", "COPY"):
+        monkeypatch.setenv("ANSIROLL_LOOKUP_" + term, term.lower())
+    monkeypatch.delenv("ANSIROLL_LOOKUP_MISSING", raising=False)
+
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    baked_paths = {path for node in _walk_play_nodes([plan]) for path in node.get("_baked", {})}
+    assert str(templates / "part-alt.j2") in baked_paths
+    assert "raw.txt" in baked_paths
+    assert plan["controller_env"] == {"ANSIROLL_LOOKUP_" + term: term.lower()
+                                      for term in ("FIXED", "FIRST", "SECOND", "NESTED")}
+
+
+@pytest.mark.parametrize("condition", [
+    "lookup('env', 'ANSIROLL_LOOKUP_ASSERT') == 'controller-value'",
+    "'{{ word }}' {{ operator }} lookup('env', 'ANSIROLL_LOOKUP_ASSERT')",
+])
+@pytest.mark.parametrize(("scope", "binding_name"), [
+    ("play", "checks"), ("task", "checks"), ("task-loop", "checks"), ("block", "checks"),
+    ("task-loop", "ansible_loop"), ("task-loop", "ansible_index_var"),
+])
+def test_compiled_preserves_single_lookup_in_dynamic_assert_args(tmp_path, monkeypatch, condition, scope, binding_name):
+    monkeypatch.setenv("ANSIROLL_LOOKUP_ASSERT", "controller-value")
+    binding = '%s:\n  that:\n    - "%s"\n' % (binding_name, condition)
+    play_vars = textwrap.indent(binding, "    ") if scope == "play" else ""
+    tasks = "- assert: {}\n  args: '{{ %s }}'\n" % binding_name
+    if scope.startswith("task"):
+        tasks += "  vars:\n" + textwrap.indent(binding, "    ")
+        if scope == "task-loop":
+            tasks += "  loop: [1]\n"
+    if scope == "block":
+        tasks = "- block:\n" + textwrap.indent(tasks, "    ") + "  vars:\n" + textwrap.indent(binding, "    ")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    word: controller-value
+    operator: '=='
+PLAY_VARS  tasks:
+TASKS""".replace("PLAY_VARS", play_vars).replace("TASKS", textwrap.indent(tasks, "    ")))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_LOOKUP_ASSERT": "controller-value"}
+    monkeypatch.setenv("ANSIROLL_LOOKUP_ASSERT", "launch-value")
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    runtime.run_play(plan)
+    assert runtime.stats["ok"] == 1
+    assert not runtime.failed
+
+
+@pytest.mark.parametrize("block", [False, True])
+def test_compiled_captures_literal_lookups_evaluated_after_rendering(tmp_path, monkeypatch, block):
+    values = {"ANSIROLL_LOOKUP_OUTER_WHEN": "ready", "ANSIROLL_LOOKUP_OUTER_ASSERT": "ready",
+              "ANSIROLL_LOOKUP_OUTER_DEBUG": "-suffix", "ANSIROLL_LOOKUP_OUTER_SECOND": "-second"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    selector = "{% if true %}{{ word }}{% endif %}" if block else "{{ word }}"
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    word: ready
+    expressions:
+      - "'{{ word }}' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_ASSERT')"
+  tasks:
+    - assert:
+        that: '{{ expressions }}'
+    - debug:
+        var: "'{{ word }}' ~ (q('env', 'ANSIROLL_LOOKUP_OUTER_DEBUG', 'ANSIROLL_LOOKUP_OUTER_SECOND') | join(''))"
+      when: "'SELECTOR' == lookup('env', 'ANSIROLL_LOOKUP_OUTER_WHEN')"
+""".replace("SELECTOR", selector))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == values
+    for name in values:
+        monkeypatch.delenv(name)
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert runtime.stats["ok"] == 2
+    assert "ready-suffix-second" in frames[-1]["result"].values()
+
+
+@pytest.mark.parametrize("variation", ["plain", "split-group", "starred", "block-guard", "trim-default",
+                                       "crlf", "grouped-callable", "raw-nested", "nested-guard"])
+def test_compiled_controller_lookups_capture_only_reachable_fallback_values(tmp_path, monkeypatch, variation):
+    values = {
+        "ANSIROLL_SYNTHETIC_FIRST": "first",
+        "ANSIROLL_SYNTHETIC_SECOND": "second",
+        "ANSIROLL_SYNTHETIC_DEFAULT": "ready",
+        "ANSIROLL_SYNTHETIC_UNUSED": "unused-fixture",
+    }
+    if variation == "raw-nested":
+        values["ANSIROLL_SYNTHETIC_ASSERT_DEFAULT"] = "assert-ready"
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_MISS", raising=False)
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index == 0 else "(true)")
+                     for index in range(7))
+    condition = prefix + (
+        "(q('env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND') | join(',')) == 'first,second'"
+    )
+    if variation == "split-group":
+        condition = prefix + (
+            "({# split #}q('env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND')"
+            " | join(',') == 'first,second')"
+        )
+    if variation == "starred":
+        condition = condition.replace("'ANSIROLL_SYNTHETIC_SECOND'", "*['ANSIROLL_SYNTHETIC_SECOND']")
+    if variation == "crlf":
+        condition = condition.replace(prefix, prefix + r"{{ '\r' }}{{ '\n' }}", 1)
+    if variation == "grouped-callable":
+        condition = condition.replace("q('env'", "((q))(('env')")
+    if variation == "raw-nested":
+        condition += """ and {% raw %}lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
+            default="{{ lookup('env', 'ANSIROLL_SYNTHETIC_ASSERT_DEFAULT') }}") == 'assert-ready'{% endraw %}"""
+    if variation == "block-guard":
+        guarded = "{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=fallback ~ '-suffix') }}{% endif %}"
+    elif variation == "nested-guard":
+        guarded = """{% if flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
+            default="{{ q('env', 'ANSIROLL_SYNTHETIC_UNUSED') if not flag else 'fixed' }}") }}{% endif %}"""
+    else:
+        guarded = "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=(fallback ~ '-suffix') if flag else '') }}"
+    playbook = tmp_path / "play.yml"
+    play_vars = {f"flag_{index}": False for index in range(7)}
+    play_vars["flag"] = variation == "nested-guard"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: PLAY_VARS
+  tasks:
+    - assert:
+        that:
+          - CONDITION
+    - debug:
+        msg: >-
+          {{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS',
+                    default=missing_alias | default("{{ lookup('env', 'ANSIROLL_SYNTHETIC_DEFAULT') }}")TRIM) }}
+    - debug:
+        msg: >-
+          {% set fallback = "{{ q('env', 'ANSIROLL_SYNTHETIC_UNUSED') }}" if not flag else '' %}
+          GUARDED_LOOKUP
+""".replace("PLAY_VARS", json.dumps(play_vars)).replace("CONDITION", json.dumps(condition))
+        .replace("TRIM", " | trim" if variation == "trim-default" else "")
+        .replace("GUARDED_LOOKUP", guarded))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {key: value for key, value in values.items() if not key.endswith("_UNUSED")}
+    for name in values:
+        monkeypatch.delenv(name)
+
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert runtime.stats["ok"] == 3
+    assert frames[-2]["result"]["msg"] == "ready"
+
+
+def test_controller_lookup_names_preserves_legacy_term_when_interpolation_supplies_syntax():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    source = _lookup_expression_source("{{ operator }} lookup('env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND')")
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_FIRST"}, "config": set()}
+
+
+@pytest.mark.parametrize("source,terms", [
+    ('''"{{ "q('env', 'SYNTHETIC_TEXT')" }}" != ""''', set()),
+    ('''"{{ "lookup('env', 'SYNTHETIC_TEXT')" }}" != "" and lookup('env', 'SYNTHETIC_USED')''',
+     {"SYNTHETIC_USED"}),
+    ("'{% if true %}{{ word }}{% endif %}' == lookup('env', 'SYNTHETIC_USED')", {"SYNTHETIC_USED"}),
+    ("{% if enabled %}q('env', 'SYNTHETIC_LEFT'){% else %}q('env', 'SYNTHETIC_RIGHT'){% endif %}",
+     {"SYNTHETIC_LEFT", "SYNTHETIC_RIGHT"}),
+    ("{% if true %}q('env', 'SYNTHETIC_USED'){% else %}q('env', 'SYNTHETIC_UNUSED'){% endif %}",
+     {"SYNTHETIC_USED"}),
+    ('''{{ operator }} fixture("lookup('env', 'SYNTHETIC_TEXT')", "")''', set()),
+    ("'{{ word }}' == 'ready' or (false and q('env', 'SYNTHETIC_PRUNED'))", set()),
+    ("'{{ word }}' == 'ready' or ({{ false }} and q('env', 'SYNTHETIC_PRUNED'))", set()),
+    ("'{{ word }}' == 'ready' or ({{ 0 }} == 1 and q('env', 'SYNTHETIC_PRUNED'))", set()),
+    ("'{{ word }}' == 'ready' and q('env', 'SYNTHETIC_USED')", {"SYNTHETIC_USED"}),
+])
+def test_controller_lookup_names_preserves_second_pass_context(source, terms):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {"env": terms, "config": set()}
+
+
+def test_controller_lookup_names_leaves_rendered_message_text_as_data():
+    from ansiroll.loader import _controller_lookup_names
+
+    message = "{{ word }} has example lookup('env', 'SYNTHETIC_DATA')"
+    assert _controller_lookup_names({"msg": message}) == {"env": set(), "config": set()}
+
+
+def test_controller_lookup_names_uses_only_proven_indirect_assertion_bindings():
+    from ansiroll.loader import _controller_lookup_names, _selected_include_lookup_nodes
+
+    variables = {
+        "checks": {"that": ["'{{ word }}' {{ operator }} lookup('env', 'SYNTHETIC_SHADOWED')"]},
+        "examples": {"that": ["'{{ word }}' {{ operator }} lookup('env', 'SYNTHETIC_DATA')"]},
+    }
+    tasks = [{"special": "assert", "args": {"_variable_params": "{{ checks }}"},
+              "vars": {"checks": {"that": ["true"]}}}]
+    sources = _selected_include_lookup_nodes(tasks, [], variables)
+    assert _controller_lookup_names([variables, sources]) == {"env": set(), "config": set()}
+
+    tasks[0]["vars"] = {"checks": variables["checks"]}
+    overridden = _selected_include_lookup_nodes(tasks, [], {}, {"checks"})
+    assert _controller_lookup_names(overridden) == {"env": set(), "config": set()}
+
+    tasks[0].update(loop=[1], loop_var="checks")
+    assert _controller_lookup_names(_selected_include_lookup_nodes(tasks, [])) == {"env": set(), "config": set()}
+
+    child = {"special": "assert", "args": tasks[0]["args"], "role_vars": {"checks": {"that": ["true"]}}}
+    block = {"type": "block", "vars": {"checks": variables["checks"]}, "block": [child]}
+    sources = _selected_include_lookup_nodes([block], [])
+    assert _controller_lookup_names(sources) == {"env": {"SYNTHETIC_SHADOWED"}, "config": set()}
+
+
+def test_controller_lookup_names_distinguishes_condition_output_from_debug_expression():
+    from ansiroll.loader import _controller_lookup_names, _selected_include_lookup_nodes
+
+    condition = {"__ansiroll_trusted_condition__": '''{{ "q('env', 'SYNTHETIC_CONDITION')" }}'''}
+    debug = '''{{ "q('env', 'SYNTHETIC_DEBUG')" }}'''
+    tasks = [{"special": "debug", "args": {"var": debug}, "when": [condition]}]
+    assert _controller_lookup_names(_selected_include_lookup_nodes(tasks, [])) == {
+        "env": {"SYNTHETIC_DEBUG"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
+def test_controller_lookup_names_visits_early_alternatives_in_a_bounded_projection(inline):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first = "{% if enabled %}true{% else %}lookup('env', 'SYNTHETIC_USED') == 'ready'{% endif %}"
+    if inline:
+        first = """{{ "lookup('env', 'SYNTHETIC_USED') == 'ready'" if enabled else 'true' }}"""
+    choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
+    source = _lookup_expression_source(first + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
+
+
+def test_controller_lookup_names_combines_guards_before_an_authored_overflow_lookup():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}false and {% else %}true and {% endif %}"
+    lookup = """{{ "lookup('env', 'SYNTHETIC_USED') == 'ready'" if expose else 'true' }}"""
+    suffix = "{% if tail_INDEX %} and true{% else %} and (true){% endif %}"
+    source = "".join(guard.replace("INDEX", str(i)) for i in range(3)) + lookup
+    source += "".join(suffix.replace("INDEX", str(i)) for i in range(7))
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {
+        "env": {"SYNTHETIC_USED"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("prefix_count", "blocking", "suffix_count", "initial"), [
+    (6, (), 7, ""), (6, (0,), 7, ""), (7, (0,), 7, ""), (6, (2, 4), 2, ""), (9, (2, 4, 7), 2, ""),
+    (7, (0,), 2, "(1 == 1) and "),
+], ids=["plain", "short-circuit", "short-circuit-overflow", "multiple-guards", "multiple-guards-overflow",
+        "nonliteral-conjunction"])
+def test_controller_lookup_names_shares_recovery_budget_between_authored_terms(
+        prefix_count, blocking, suffix_count, initial):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    prefix = "{% if pre_INDEX %}FIRST and {% else %}(true) and {% endif %}"
+    term = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
+            "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
+    suffix = "{% if tail_INDEX %} and true{% else %} and (true){% endif %}"
+    source = initial + "".join(prefix.replace("INDEX", str(i)).replace("FIRST", "false" if i in blocking else "true")
+                     for i in range(prefix_count)) + term
+    source += "".join(suffix.replace("INDEX", str(i)) for i in range(suffix_count))
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {
+        "env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize("guard_count", [6, 9])
+def test_controller_lookup_names_finds_a_viable_conjunction_prefix(guard_count):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if enabled_INDEX %}THEN and {% else %}ELSE and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index))
+                     .replace("THEN", "true" if index in (2, 4) else "false")
+                     .replace("ELSE", "false" if index in (2, 4) else "true")
+                     for index in range(guard_count))
+    choice = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
+              "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
+    suffix = ("{% if tail_a %} and true{% else %} and (true){% endif %}"
+              "{% if tail_b %} and true{% else %} and (true){% endif %}")
+    names = _controller_lookup_names(_lookup_expression_source(prefix + choice + suffix))
+    assert names == {"env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set()}
+
+
+@pytest.mark.parametrize(("fixed", "reachable"), [("(1 == 1) and ", True), ("(1 == 0) and ", False)])
+def test_controller_lookup_names_keeps_fixed_text_when_selecting_viable_guards(fixed, reachable):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first_guard = "{% if pre_0 %}false and {% else %}true and {% endif %}"
+    mid_guard = "{% if pre_INDEX %}true and {% else %}(true) and {% endif %}"
+    last_guard = "{% if pre_6 %}true and {% else %}false and {% endif %}"
+    choice = ("{% if chosen %}lookup('env', 'SYNTHETIC_FIRST') == 'ready'"
+              "{% else %}lookup('env', 'SYNTHETIC_SECOND') == 'ready'{% endif %}")
+    suffix = ("{% if tail_a %} and true{% else %} and (true){% endif %}"
+              "{% if tail_b %} and true{% else %} and (true){% endif %}")
+    source = fixed + first_guard + "".join(mid_guard.replace("INDEX", str(index)) for index in range(1, 6))
+    names = _controller_lookup_names(_lookup_expression_source(source + last_guard + choice + suffix))
+    assert names == {"env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"} if reachable else set(), "config": set()}
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["block", "inline"])
+def test_controller_lookup_names_correlates_repeated_flags_in_an_overflow_projection(inline):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if enabled %}false and {% else %}true and {% endif %}"
+    if inline:
+        guard = "{{ 'true and ' if not enabled else 'false and ' }}"
+    condition = ("{% if enabled %}true{% else %}lookup('env', 'SYNTHETIC_USED') == 'ready'{% endif %}")
+    choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
+    source = _lookup_expression_source(guard + condition
+                                       + "".join(choice.replace("INDEX", str(i)) for i in range(7)))
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_USED"}, "config": set()}
+
+
+@pytest.mark.parametrize("call", ["lookup", "query", "q"])
+def test_controller_lookup_names_recovers_all_literal_terms_in_authored_overflow_calls(call):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index == 0 else "(true)")
+                     for index in range(7))
+    choice = ("{% if chosen %}CALL('env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND')"
+              "{% else %}CALL('env', 'SYNTHETIC_THIRD', 'SYNTHETIC_FOURTH', default='')"
+              "{% endif %}").replace("CALL", call)
+    expected = {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND", "SYNTHETIC_THIRD", "SYNTHETIC_FOURTH"}
+    assert _controller_lookup_names(_lookup_expression_source(prefix + choice)) == {
+        "env": expected, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("call", "arguments", "separator"), [
+    ("query", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", r"{{ '\r\n' }}"),
+    ("query", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", r"{{ '\r' }}{{ '\n' }}"),
+    ("((q))", "'env', 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", ""),
+    ("q", "(('env')), 'SYNTHETIC_FIRST', 'SYNTHETIC_SECOND'", ""),
+], ids=["normalized-newline", "split-newline", "grouped-callable", "grouped-plugin"])
+def test_controller_lookup_names_recovers_authored_overflow_call_syntax(call, arguments, separator):
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index < 3 else "(true)")
+                     for index in range(7))
+    source = _lookup_expression_source(prefix + separator + call + "(" + arguments + ") == ['first', 'second']")
+    assert _controller_lookup_names(source) == {
+        "env": {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}, "config": set(),
+    }
+
+
+def test_controller_lookup_names_recovers_nested_defaults_from_authored_overflow():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    guard = "{% if flag_INDEX %}THEN and {% else %}true and {% endif %}"
+    prefix = "".join(guard.replace("INDEX", str(index)).replace("THEN", "false" if index < 3 else "(true)")
+                     for index in range(7))
+    authored = """{% raw %}lookup('env', 'SYNTHETIC_MISS',
+                                      default="{{ lookup('env', 'SYNTHETIC_NESTED') }}") == 'ready'{% endraw %}"""
+    assert _controller_lookup_names(_lookup_expression_source(prefix + authored)) == {
+        "env": {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ q('env', *[('SYNTHETIC_FIRST' if flag else 'SYNTHETIC_INACTIVE')] if flag else ['SYNTHETIC_OTHER']) }}",
+     {"SYNTHETIC_FIRST", "SYNTHETIC_OTHER"}),
+    ("""{{ lookup('env', 'SYNTHETIC_MISS', **{
+                'default': "{{ q('env', 'SYNTHETIC_FIRST') }}" if flag else "{{ q('env', 'SYNTHETIC_INACTIVE') }}"
+            } if flag else {'default': "{{ q('env', 'SYNTHETIC_OTHER') }}"}) }}""",
+     {"SYNTHETIC_MISS", "SYNTHETIC_FIRST", "SYNTHETIC_OTHER"}),
+], ids=["positional", "keyword"])
+def test_controller_lookup_names_preserves_starred_argument_paths(source, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    assert _controller_lookup_names(source) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("keep_extra_guards", [False, True])
+@pytest.mark.parametrize("reachable", [False, True])
+def test_controller_lookup_names_keeps_compatible_guard_on_repeated_nested_calls(reverse, keep_extra_guards, reachable):
+    from ansiroll.loader import _controller_lookup_names
+
+    nested = "{{ q('env', 'ANSIROLL_SYNTHETIC_REACHABLE') | first if not flag else 'fixed' }}"
+    if keep_extra_guards:
+        nested += "{# " + " ".join("separate_%d" % index for index in range(64)) + " #}"
+    source = "{% set nested = " + json.dumps(nested) + " %}"
+    compatible = "{% if not flag %}{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=nested) }}{% endif %}"
+    blocked = ("{% if flag %}{% if separate_INDEX %}"
+               "{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', default=nested) }}{% endif %}{% endif %}")
+    callers = [blocked.replace("INDEX", str(index)) for index in range(64)]
+    expected = {"ANSIROLL_SYNTHETIC_MISS"}
+    if reachable:
+        callers.insert(0, compatible)
+        expected.add("ANSIROLL_SYNTHETIC_REACHABLE")
+    if reverse:
+        callers.reverse()
+    assert _controller_lookup_names(source + "".join(callers)) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize("key_source", ["literal", "bound-alias", "computed-then-literal"])
+def test_compiled_controller_lookup_keeps_only_final_expanded_option_value(tmp_path, monkeypatch, key_source):
+    monkeypatch.setenv("ANSIROLL_SYNTHETIC_OVERWRITTEN", "erased")
+    monkeypatch.setenv("ANSIROLL_SYNTHETIC_RETAINED", "retained")
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_MISS", raising=False)
+    playbook = tmp_path / "play.yml"
+    prefix = "{% set option_name = 'default' %}" if key_source == "bound-alias" else ""
+    key = "option_name" if key_source == "bound-alias" else "'default'"
+    computed = "option_name: 'unused'," if key_source == "computed-then-literal" else ""
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          PREFIX{{ lookup('env', 'ANSIROLL_SYNTHETIC_MISS', **{
+              'default': "{{ q('env', 'ANSIROLL_SYNTHETIC_OVERWRITTEN') | first }}",
+              COMPUTED
+              KEY: "{{ q('env', 'ANSIROLL_SYNTHETIC_RETAINED') | first }}"
+          }) }}
+""".replace("PREFIX", prefix).replace("COMPUTED", computed).replace("KEY", key))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_SYNTHETIC_RETAINED": "retained"}
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_RETAINED")
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                      extra_vars={"option_name": "default"})
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert frames[0]["result"]["msg"] == "retained"
+
+
+def test_compiled_controller_lookup_keeps_possible_default_before_computed_option(tmp_path, monkeypatch):
+    target = "ANSIROLL_SYNTHETIC_COMPUTED_DEFAULT"
+    monkeypatch.setenv(target, "captured-fixture")
+    monkeypatch.delenv("ANSIROLL_SYNTHETIC_COMPUTED_MISS", raising=False)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ lookup('env', 'ANSIROLL_SYNTHETIC_COMPUTED_MISS', **{
+              'default': "{{ lookup('env', 'ANSIROLL_SYNTHETIC_COMPUTED_DEFAULT') }}",
+              option_name: 'fixed'
+          }) }}
+""")
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan.get("controller_env", {}) == {target: "captured-fixture"}
+    monkeypatch.delenv(target)
+    for name, expected in (("other", "captured-fixture"), ("default", "fixed")):
+        frames = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                          extra_vars={"option_name": name})
+        runtime.run_play(plan)
+        assert not runtime.failed
+        assert frames[0]["result"]["msg"] == expected
+
+
+@pytest.mark.parametrize("reachable", [False, True])
+def test_compiled_controller_lookup_preserves_guard_across_adjacent_literals(tmp_path, monkeypatch, reachable):
+    target = "ANSIROLL_SYNTHETIC_ADJACENT_TARGET"
+    monkeypatch.setenv(target, "reachable-fixture")
+    for suffix in ("OUTER", "INNER"):
+        monkeypatch.delenv("ANSIROLL_SYNTHETIC_ADJACENT_" + suffix, raising=False)
+    nested = """{{ lookup('env', 'ANSIROLL_SYNTHETIC_ADJACENT_INNER',
+               default="{{ q('env', 'ANSIROLL_SYNTHETIC_ADJACENT_TARGET') | first if fl"
+                       "ag else 'fixed' }}") }}"""
+    guard = "flag" if reachable else "not flag"
+    source = ("{% if " + guard + " %}"
+              "{{ lookup('env', 'ANSIROLL_SYNTHETIC_ADJACENT_OUTER', default=" + json.dumps(nested) + ") }}"
+              "{% else %}fixed{% endif %}")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: EXPRESSION
+""".replace("EXPRESSION", json.dumps(source)))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    expected_env = {target: "reachable-fixture"} if reachable else {}
+    assert plan.get("controller_env", {}) == expected_env
+    monkeypatch.delenv(target)
+    for flag in (False, True):
+        frames = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append,
+                          extra_vars={"flag": flag})
+        runtime.run_play(plan)
+        assert not runtime.failed
+        assert frames[0]["result"]["msg"] == ("reachable-fixture" if reachable and flag else "fixed")
+
+
+def test_controller_lookup_names_keeps_plugin_associated_with_its_starred_terms():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{{ q(*['env', 'ANSIROLL_SYNTHETIC_TERM' if flag else 'ANSIROLL_SYNTHETIC_UNUSED']
+                      if flag else ['ansible.builtin.config', 'DEFAULT_FORKS']) }}"""
+    assert _controller_lookup_names(source) == {
+        "env": {"ANSIROLL_SYNTHETIC_TERM"}, "config": {"DEFAULT_FORKS"},
+    }
+
+
+@pytest.mark.parametrize("arguments", [
+    "['env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND']",
+    "('ansible.builtin.env', 'ANSIROLL_SYNTHETIC_FIRST', 'ANSIROLL_SYNTHETIC_SECOND')",
+])
+def test_compiled_controller_lookup_with_all_positional_arguments_starred(tmp_path, monkeypatch, arguments):
+    values = {"ANSIROLL_SYNTHETIC_FIRST": "first", "ANSIROLL_SYNTHETIC_SECOND": "second"}
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ q(*ARGUMENTS) }}
+""".replace("ARGUMENTS", arguments))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == values
+    for name in values:
+        monkeypatch.delenv(name)
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, on_result=frames.append)
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert frames[0]["result"]["msg"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("shadow", [False, True], ids=["shared-context", "local-shadow"])
+def test_controller_lookup_names_applies_outer_guard_to_nested_argument(shadow):
+    from ansiroll.loader import _controller_lookup_names
+
+    nested = "{% set flag = false %}" if shadow else ""
+    nested += "{{ q('env', 'SYNTHETIC_NESTED') | join(',') if not flag else 'fixed' }}"
+    template = """{% if flag %}{{ lookup('env', 'SYNTHETIC_MISS', default="NESTED") }}{% endif %}"""
+    expected = {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"} if shadow else {"SYNTHETIC_MISS"}
+    assert _controller_lookup_names(template.replace("NESTED", nested)) == {"env": expected, "config": set()}
+
+
+def test_controller_lookup_names_applies_projected_guard_to_nested_argument():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    source = """{% if flag %}{% raw %}lookup('env', 'SYNTHETIC_MISS',
+                    default="{{ q('env', 'SYNTHETIC_UNUSED') if not flag else 'fixed' }}") == 'fixed'{% endraw %}
+                {% else %}true{% endif %}"""
+    assert _controller_lookup_names(_lookup_expression_source(source)) == {
+        "env": {"SYNTHETIC_MISS"}, "config": set(),
+    }
+
+
+def test_controller_lookup_names_keeps_overflow_terms_together_in_authored_text():
+    from ansiroll.loader import _controller_lookup_names, _lookup_expression_source
+
+    first = ("{% if enabled %}lookup('env', 'SYNTHETIC_PRIMARY"
+             "{% else %}lookup('env', 'SYNTHETIC_SECONDARY{% endif %}")
+    second = "{% if enabled %}_FIRST') == 'ready'{% else %}_SECOND') == 'ready'{% endif %}"
+    suffix = " and lookup('env', 'SYNTHETIC_WHOLE') == 'ready'"
+    choice = "{% if enabled_INDEX %} and true{% else %} and (true){% endif %}"
+    source = _lookup_expression_source(first + second + suffix
+                                       + "".join(choice.replace("INDEX", str(i)) for i in range(6)))
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_PRIMARY_FIRST", "SYNTHETIC_WHOLE"},
+                                               "config": set()}
+
+
+@pytest.mark.parametrize("source", [
+    """{% set fallback = "{{ lookup('env', 'SYNTHETIC_NESTED') }}" %}
+       {% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+       {% with %}{% set fallback = 'local' %}{{ fallback }}{% endwith %}
+       {{ read() }}""",
+    """{% set defaults = {('a', ('b', -1)): "{{ lookup('env', 'SYNTHETIC_NESTED') }}",
+                           ('c', ('d', 1)): "{{ lookup('env', 'SYNTHETIC_UNUSED') }}"} %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=defaults['a', ('b', -1)]) }}""",
+], ids=["macro_scope", "tuple_key"])
+def test_controller_lookup_names_preserves_scoped_defaults(source):
+    from ansiroll.loader import _controller_lookup_names
+
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_MISS", "SYNTHETIC_NESTED"}, "config": set()}
+
+
+@pytest.mark.parametrize(("entries", "expected"), [
+    ("dynamic_key: 'unknown', 'chosen': VALUE", {"SYNTHETIC_MISS", "SYNTHETIC_SELECTED"}),
+    ("'chosen': VALUE, dynamic_key: 'unknown'", {"SYNTHETIC_MISS"}),
+], ids=["known-last", "computed-last"])
+def test_controller_lookup_names_respects_order_of_computed_mapping_keys(entries, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    template = """{% set options = {ENTRIES} %}
+        {{ lookup('env', 'SYNTHETIC_MISS', default=options['chosen']) }}"""
+    entries = entries.replace("VALUE", "\"{{ lookup('env', 'SYNTHETIC_SELECTED') }}\"")
+    assert _controller_lookup_names(template.replace("ENTRIES", entries)) == {"env": expected, "config": set()}
+
+
+def test_controller_lookup_names_tracks_finite_argument_expansions_and_bindings():
+    from ansiroll.loader import _controller_lookup_names
+
+    sources = [
+        """{% set defaults = {'default': "{{ lookup('env', 'SYNTHETIC_FIRST') }}"} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', **defaults) }}""",
+        """{% set definite = "{{ lookup('env', 'SYNTHETIC_SECOND') }}" %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=definite if choose else "") }}""",
+        """{{ q('env', 'SYNTHETIC_LEFT' if choose else 'SYNTHETIC_RIGHT',
+                    'SYNTHETIC_KNOWN' if true else 'SYNTHETIC_PRUNED') }}""",
+        """{{ q('config', *['SYNTHETIC_CONFIG_ONE', 'SYNTHETIC_CONFIG_TWO']) }}""",
+        """{{ q('env', 'SYNTHETIC_OVERRIDDEN') if 'sample' | upper == 'custom' else '' }}""",
+        """{% macro read(lookup) %}{{ lookup('env', 'SYNTHETIC_MACRO', 'SYNTHETIC_UNKNOWN') }}
+           {% endmacro %}{{ read(lookup) }}""",
+        """{% set lookup = 'plain data' %}{{ lookup('env', 'SYNTHETIC_SHADOWED') }}""",
+        """{{ lookup('env', unresolved_term) }}""",
+        """{{ q(unresolved_plugin, 'SYNTHETIC_UNRESOLVED') }}""",
+        """{% set entries = {'use': ("{{ lookup('env', 'SYNTHETIC_SELECTED') }}",
+                                    "{{ lookup('env', 'SYNTHETIC_UNSELECTED') }}")} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=entries['use'][0]) }}""",
+        """{% set defaults = {'fallback': "{{ lookup('env', 'SYNTHETIC_DOTTED') }}",
+                              'keys': "{{ lookup('env', 'SYNTHETIC_METHOD_NAME') }}"} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults.fallback) }}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults.keys) }}""",
+        """{% set defaults = ["{{ lookup('env', 'SYNTHETIC_HEAD') }}",
+                              "{{ lookup('env', 'SYNTHETIC_TAIL') }}"] %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults[-1]) }}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults[+0]) }}""",
+        """{% set defaults = {-0.5: "{{ lookup('env', 'SYNTHETIC_SIGNED_KEY') }}"} %}
+           {{ lookup('env', 'SYNTHETIC_MISS', default=defaults[-0.5]) }}""",
+    ]
+    names = _controller_lookup_names(sources)
+    assert names == {
+        "env": {"SYNTHETIC_FIRST", "SYNTHETIC_MISS", "SYNTHETIC_SECOND", "SYNTHETIC_LEFT",
+                "SYNTHETIC_RIGHT", "SYNTHETIC_KNOWN", "SYNTHETIC_OVERRIDDEN", "SYNTHETIC_MACRO",
+                "SYNTHETIC_SELECTED", "SYNTHETIC_DOTTED", "SYNTHETIC_HEAD", "SYNTHETIC_TAIL",
+                "SYNTHETIC_SIGNED_KEY"},
+        "config": {"SYNTHETIC_CONFIG_ONE", "SYNTHETIC_CONFIG_TWO"},
+    }
+
+
+def test_controller_lookup_names_drops_rebound_closure_values():
+    from ansiroll.loader import _controller_lookup_names
+
+    rebound = """{% set selected = 'SYNTHETIC_BEFORE' %}
+        {% macro use() %}{{ lookup('env', selected) }}{% endmacro %}
+        {% set selected = 'SYNTHETIC_AFTER' %}{{ use() }}"""
+    stable = """{% set selected = 'SYNTHETIC_STABLE' %}
+        {% macro use() %}{{ lookup('env', selected) }}{% endmacro %}{{ use() }}"""
+    assert _controller_lookup_names([rebound, stable]) == {"env": {"SYNTHETIC_STABLE"}, "config": set()}
+
+
+@pytest.mark.parametrize("caller", ["direct", "nested", "forwarded", "forward-declared", "unused-forward",
+                                    "forward-shadowed"])
+@pytest.mark.parametrize("expand", [False, True], ids=["keyword", "kwargs"])
+def test_controller_lookup_names_recovers_macro_defaults_from_the_direct_call_scope(caller, expand):
+    from ansiroll.loader import _controller_lookup_names
+
+    reader = "{% macro read() %}{{ lookup('env', 'SYNTHETIC_MISS', OPTION) }}{% endmacro %}"
+    forward = "{% macro forward() %}{{ read() }}{% endmacro %}"
+    macros = (forward, reader) if caller in ("forward-declared", "forward-shadowed") else (reader, forward)
+    template = """{% set fallback = "{{ lookup('env', 'SYNTHETIC_STALE') }}" %}
+       MACRO_DEFINITIONS
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_OVERWRITTEN') }}" %}
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_REACHED') }}" %}
+       {% if false %}{% set fallback = "{{ lookup('env', 'SYNTHETIC_UNREACHABLE') }}" %}{% endif %}
+       MACRO_INVOCATION
+       {% set fallback = "{{ lookup('env', 'SYNTHETIC_AFTER_CALL') }}" %}"""
+    template = template.replace("MACRO_DEFINITIONS", "\n".join(macros))
+    if expand:
+        template = template.replace("OPTION", "**fallback").replace(
+            '{% set fallback = "', '{% set fallback = {"default": "').replace(' }}" %}', ' }}"} %}')
+    else:
+        template = template.replace("OPTION", "default=fallback")
+    call = "{{ forward() }}" if caller.startswith("forward") else "{{ read() }}"
+    if caller == "forward-shadowed":
+        call = "{% set read = 'not a macro' %}{{ forward() }}"
+    if caller == "nested":
+        call = """{% with fallback = "{{ lookup('env', 'SYNTHETIC_SHADOW') }}" %}{{ read() }}{% endwith %}"""
+    elif caller == "unused-forward":
+        call = ""
+    template = template.replace("MACRO_INVOCATION", call)
+    expected = {"SYNTHETIC_MISS"}
+    if call and caller != "forward-shadowed":
+        expected.add("SYNTHETIC_REACHED")
+    assert _controller_lookup_names(template) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize(("call", "expected"), [
+    ("read()", {"SYNTHETIC_MISS", "SYNTHETIC_NEEDED"}),
+    ("read(*[])", {"SYNTHETIC_MISS", "SYNTHETIC_NEEDED"}),
+    ("read(**{})", {"SYNTHETIC_MISS", "SYNTHETIC_NEEDED"}),
+    ("read('fixture')", {"SYNTHETIC_MISS"}),
+    ("read(fallback='fixture')", {"SYNTHETIC_MISS"}),
+    ("read(*['fixture'])", {"SYNTHETIC_MISS"}),
+    ("read(**{'fallback': 'fixture'})", {"SYNTHETIC_MISS"}),
+])
+def test_controller_lookup_names_reads_authored_defaults_for_omitted_macro_arguments(call, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    template = """{% macro read(fallback="{{ lookup('env', 'SYNTHETIC_NEEDED') }}") %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}{{ CALL }}"""
+    assert _controller_lookup_names(template.replace("CALL", call)) == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize(("definitions", "call", "expected"), [
+    ("""{% macro forward() %}{{ read() }}{% endmacro %}
+       {% if select %}{% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+       {% endmacro %}{% else %}
+       {% macro read(fallback=SECOND) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+       {% endmacro %}{% endif %}""", "forward()", {"SYNTHETIC_FIRST", "SYNTHETIC_SECOND"}),
+    ("""{% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+       {% set alias = read %}
+       {% macro read(fallback=SECOND) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}""",
+     "alias()", {"SYNTHETIC_FIRST"}),
+    ("""{% macro forward() %}{% set alias = read %}{{ alias() }}{% endmacro %}
+       {% macro read(fallback=FIRST) %}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}""",
+     "forward()", {"SYNTHETIC_FIRST"}),
+], ids=["forwarded-variants", "assignment-time-alias", "forwarded-local-alias"])
+def test_controller_lookup_names_follows_reachable_macro_bindings(definitions, call, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    for name in ("FIRST", "SECOND"):
+        definitions = definitions.replace(name, '"{{ lookup(\'env\', \'SYNTHETIC_%s\') }}"' % name)
+    source = definitions + "{{ " + call + " }}"
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("call", "expected"), [
+    ("", set()),
+    ("{{ outer() }}", {"SYNTHETIC_REACHED", "SYNTHETIC_OUTER_BINDING"}),
+    ("{% set read = 'not a macro' %}{{ outer() }}", {"SYNTHETIC_OUTER_BINDING"}),
+], ids=["unused-outer", "forwarded-inner", "shadowed-macro"])
+def test_controller_lookup_names_uses_nested_macro_bindings_at_invocation(call, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% macro outer() %}
+      {% set fallback = "{{ lookup('env', 'SYNTHETIC_STALE_OUTER_BINDING') }}" %}
+      {% macro inner() %}{{ read() }}{{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}{% endmacro %}
+      {% set fallback = "{{ lookup('env', 'SYNTHETIC_OUTER_BINDING') }}" %}
+      {{ inner() }}
+    {% endmacro %}
+    {% macro read(fallback="{{ lookup('env', 'SYNTHETIC_REACHED') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}"""
+    assert _controller_lookup_names(source + call) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("test", "expected"), [
+    ("flag", {"SYNTHETIC_READ", "SYNTHETIC_OTHER"}),
+    ("true", {"SYNTHETIC_READ"}),
+    ("false", {"SYNTHETIC_OTHER"}),
+], ids=["both-arms", "true-arm", "false-arm"])
+def test_controller_lookup_names_replays_conditional_aliases_inside_nested_macros(test, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% macro outer() %}
+      {% macro inner() %}{% set reader = read if CONDITION else other %}{{ reader() }}{% endmacro %}
+      {{ inner() }}
+    {% endmacro %}
+    {% macro read(fallback="{{ lookup('env', 'SYNTHETIC_READ') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}
+    {% macro other(fallback="{{ lookup('env', 'SYNTHETIC_OTHER') }}") %}
+      {{ lookup('env', 'SYNTHETIC_MISS', default=fallback) }}
+    {% endmacro %}
+    {{ outer() }}"""
+    assert _controller_lookup_names(source.replace("CONDITION", test)) == {
+        "env": expected | {"SYNTHETIC_MISS"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize(("prefix", "default", "expected"), [
+    ("", "SOURCE ~ '-suffix'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set alias = SOURCE %}", "'prefix-' ~ (alias ~ '-suffix')", {"SYNTHETIC_SECONDARY"}),
+    ("{% set fallback = SOURCE ~ '-suffix' %}", "fallback ~ '-tail'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set first = SOURCE ~ '-suffix' %}{% set second = first ~ '-middle' %}",
+     "second ~ '-tail'", {"SYNTHETIC_SECONDARY"}),
+    ("{% set fallback = SOURCE ~ runtime_value %}", "fallback ~ '-tail'", set()),
+    ("", "SOURCE ~ runtime_value", set()),
+], ids=["literal", "literal-alias", "assigned", "chained", "assigned-unknown", "unknown-operand"])
+def test_controller_lookup_names_joins_finite_concatenated_defaults(prefix, default, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=" + default + ") }}"
+    source = source.replace("SOURCE", '"{{ lookup(\'env\', \'SYNTHETIC_SECONDARY\') }}"')
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+def test_controller_lookup_names_correlates_concatenated_default_branches():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% set first = "{{ lookup('env', 'SYNTHETIC_LEFT" if choose else "{{ lookup('env', 'SYNTHETIC_RIGHT" %}
+       {% set last = "_ON') }}" if choose else "_OFF') }}" %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=first ~ last) }}"""
+    assert _controller_lookup_names(source) == {
+        "env": {"SYNTHETIC_MISS", "SYNTHETIC_LEFT_ON", "SYNTHETIC_RIGHT_OFF"}, "config": set(),
+    }
+
+
+@pytest.mark.parametrize("inverts_branch", [True, False], ids=["reachable", "unreachable"])
+def test_controller_lookup_names_keeps_enclosing_branch_when_expanding_concat(inverts_branch):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% set fallback = "{{ q('env', 'SYNTHETIC_NESTED') }}" if not flag else '' %}
+       {{ lookup('env', 'SYNTHETIC_MISS', default=(fallback ~ '-suffix') if TEST else '') }}"""
+    names = _controller_lookup_names(source.replace("TEST", "not flag" if inverts_branch else "flag"))
+    expected = {"SYNTHETIC_MISS"}
+    if inverts_branch:
+        expected.add("SYNTHETIC_NESTED")
+    assert names == {"env": expected, "config": set()}
+
+
+@pytest.mark.parametrize(("prefix", "argument", "expected"), [
+    ("", "fallback | default(VALUE)", {"SYNTHETIC_NESTED"}),
+    ("{% set fallback = 'ready' %}", "fallback | default(VALUE)", set()),
+    ("", "'' | d(default_value=VALUE, boolean=true)", {"SYNTHETIC_NESTED"}),
+    ("", "'' | default(VALUE)", set()),
+], ids=["unknown-value", "known-value", "boolean-fallback", "false-without-boolean-fallback"])
+def test_controller_lookup_names_keeps_literal_templates_in_default_filter(prefix, argument, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    expression = argument.replace("VALUE", '"{{ lookup(\'env\', \'SYNTHETIC_NESTED\', \'SYNTHETIC_SECOND\') }}"')
+    source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=(" + expression + ")) }}"
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+def test_controller_lookup_names_bounds_growth_of_concatenated_aliases():
+    from ansiroll.loader import _controller_lookup_names
+
+    source = """{% set repeated = "{{ lookup('env', 'SYNTHETIC_REPEATED') }}" %}"""
+    source += "{% set repeated = repeated ~ repeated %}" * 40
+    source += "{{ lookup('env', 'SYNTHETIC_MISS', default=repeated ~ '-tail') }}"
+    assert _controller_lookup_names(source) == {"env": {"SYNTHETIC_MISS"}, "config": set()}
+
+
+@pytest.mark.parametrize(("prefix", "default", "expected"), [
+    ("", "fallback or RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "fallback and RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "LEFT and RIGHT", {"SYNTHETIC_RIGHT"}),
+    ("", "LEFT or RIGHT", {"SYNTHETIC_LEFT"}),
+    ("{% set enabled = false %}", "enabled and RIGHT", set()),
+    ("{% set enabled = true %}", "enabled or RIGHT", set()),
+    ("{% set alias = LEFT %}", "alias and RIGHT", {"SYNTHETIC_RIGHT"}),
+], ids=["unknown-or", "unknown-and", "truthy-and", "truthy-or", "false-and", "true-or", "literal-alias"])
+def test_controller_lookup_names_follows_short_circuit_defaults(prefix, default, expected):
+    from ansiroll.loader import _controller_lookup_names
+
+    source = prefix + "{{ lookup('env', 'SYNTHETIC_MISS', default=" + default + ") }}"
+    for name in ("LEFT", "RIGHT"):
+        source = source.replace(name, '"{{ lookup(\'env\', \'SYNTHETIC_%s\') }}"' % name)
+    assert _controller_lookup_names(source) == {"env": expected | {"SYNTHETIC_MISS"}, "config": set()}
+
+
+def test_controller_lookup_names_uses_effective_template_lexer_options():
+    from ansiroll.loader import _controller_lookup_names
+
+    templates = [
+        ("OPENq('env', 'SYNTHETIC_WORD')CLOSE",
+         {"variable_start_string": "OPEN", "variable_end_string": "CLOSE"}, False),
+        ("{{< q('env', 'SYNTHETIC_UNSAFE_DELIMITER') >}}",
+         {"variable_start_string": {"__ansiroll_unsafe__": "{{<"}, "variable_end_string": ">}}"}, False),
+        ("#jinja2: line_statement_prefix: 42\n{{ lookup('env', 'SYNTHETIC_HEADER_INVALID') }}", {}, False),
+        ("{{ lookup('env', 'SYNTHETIC_LF') if '\n' == '\\n' else lookup('env', 'SYNTHETIC_CRLF') }}",
+         {"newline_sequence": "\\r\\n"}, False),
+    ]
+    names = _controller_lookup_names({}, template_files=templates)
+    assert names == {"env": {"SYNTHETIC_WORD", "SYNTHETIC_UNSAFE_DELIMITER", "SYNTHETIC_CRLF"}, "config": set()}
+
+
+def test_legacy_controller_lookup_names_accepts_template_header_after_overlay():
+    from ansiroll.loader import _controller_lookup_names, _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("legacy template headers apply settings after overlay validation")
+    template = "#jinja2: comment_start_string: '{{'\n{% set value = q('env', 'SYNTHETIC_LEGACY_HEADER') %}"
+    names = _controller_lookup_names({}, template_files=[(template, {}, False)])
+    assert names == {"env": {"SYNTHETIC_LEGACY_HEADER"}, "config": set()}
+
+
+def test_strategy_scans_selected_lookup_sources_once(monkeypatch):
+    from ansiroll import loader
+
+    selected = [{"value": "{{ lookup('env', 'SYNTHETIC_ONE_PASS') }}"}]
+    calls = []
+
+    def collect(sources, *, trusted_only):
+        calls.append((sources, trusted_only))
+        return {"env": {"SYNTHETIC_ONE_PASS"}, "config": {"SYNTHETIC_OPTION"}}
+
+    monkeypatch.setattr(loader, "_controller_lookup_names", collect)
+    monkeypatch.setattr(loader, "_controller_config_values", lambda names: dict.fromkeys(names, "option"))
+    monkeypatch.setenv("SYNTHETIC_ONE_PASS", "value")
+    strategy = _load_strategy_module().StrategyModule
+    assert strategy._controller_lookups(selected) == {
+        "controller_env": {"SYNTHETIC_ONE_PASS": "value"},
+        "controller_config": {"SYNTHETIC_OPTION": "option"},
+    }
+    assert calls == [(selected, True)]
+
+
 def test_unreadable_deferred_vars_file_reports_an_error_only_when_selected(tmp_path, monkeypatch):
     import builtins
 
@@ -8318,11 +9309,17 @@ sys.exit(compiled['main'](
 
 
 def test_strategy_captures_env_from_host_selected_vars_file(tmp_path):
-    (tmp_path / "settings-localhost.yml").write_text(
-        'value: "{{ lookup(\'env\', \'ANSIROLL_TEST_HOST_SELECTED_ENV\') }}"\n'
-        'prefix: "{{ lookup(\'env\', \'ANSIROLL_TEST_HOST_SELECTED_PREFIX\', default=\'wrong\') }}"\n')
+    (tmp_path / "settings-localhost.yml").write_text("""\
+value: >-
+  {{ query('env', 'ANSIROLL_TEST_HOST_SELECTED_ENV', 'ANSIROLL_TEST_HOST_SELECTED_SECOND',
+           'ANSIROLL_TEST_HOST_SELECTED_MISSING',
+           default={'value': "{{ lookup('env', 'ANSIROLL_TEST_HOST_SELECTED_DEFAULT') }}"}) }}
+prefix: "{{ lookup('env', 'ANSIROLL_TEST_HOST_SELECTED_PREFIX', default='wrong') }}"
+fact_args:
+  "{{ lookup('env', 'ANSIROLL_TEST_HOST_SELECTED_FACT') }}": hello
+""")
     (tmp_path / "settings-other.yml").write_text(
-        'value: "{{ lookup(\'env\', \'ANSIROLL_TEST_OTHER_HOST_ENV\') }}"\n')
+        'value: "{{ q(\'env\', \'ANSIROLL_TEST_OTHER_HOST_ENV\') }}"\n')
     (tmp_path / "chosen-right.yml").write_text("prefix: overridden\nchoice: right\n")
     (tmp_path / "chosen-wrong.yml").write_text("prefix: overridden\nchoice: wrong\n")
     proc = _run_strategy_play(
@@ -8332,14 +9329,21 @@ def test_strategy_captures_env_from_host_selected_vars_file(tmp_path):
   connection: local
   vars_files: ['settings-{{ inventory_hostname }}.yml', 'chosen-{{ prefix }}.yml']
   tasks:
+    - set_fact: {}
+      args: '{{ fact_args }}'
     - assert:
         that:
-          - value == 'host-selected'
+          - "value == ['host-selected', 'second', {'value': 'fallback'}]"
           - choice == 'right'
           - prefix == 'overridden'
+          - greeting == 'hello'
+          - "'ANSIROLL_TEST_OTHER_HOST_ENV' not in __ansiroll_controller_env"
 """,
         environment={
             "ANSIROLL_TEST_HOST_SELECTED_ENV": "host-selected",
+            "ANSIROLL_TEST_HOST_SELECTED_SECOND": "second",
+            "ANSIROLL_TEST_HOST_SELECTED_DEFAULT": "fallback",
+            "ANSIROLL_TEST_HOST_SELECTED_FACT": "greeting",
             "ANSIROLL_TEST_HOST_SELECTED_PREFIX": "right",
             "ANSIROLL_TEST_OTHER_HOST_ENV": "other",
         },

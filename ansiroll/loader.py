@@ -14,9 +14,12 @@ import pkgutil
 import re
 import stat
 import time
+from bisect import bisect_left, bisect_right
+from collections import deque
 from copy import copy
 from contextlib import contextmanager
 from functools import lru_cache, partial
+from itertools import accumulate, chain, product
 
 from .compat import find_module, init_loader
 from .accelerated_modules import NAMES as ACCELERATED_ACTIONS
@@ -53,14 +56,14 @@ _PLAYBOOK_DIR_RE = re.compile(r"{{\s*playbook_dir\s*}}")
 _ROLE_PATH_RE = re.compile(r"{{\s*role_path\s*}}")
 _ROLE_DIRECTORY_SEARCH_FLAG = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
 _USES_PLAYBOOK_DIR_RE = re.compile(r"({{|{%)((?!}}|%}).)*(?<![.\w])playbook_dir\b", re.S)
-_ENV_LOOKUP_RE = re.compile(
-    r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?env["']\s*,\s*["']"""
-    r"""([A-Za-z_][A-Za-z0-9_]*)["']"""
+_CONTROLLER_LOOKUP_TERMS = {
+    "env": re.compile(r"[A-Za-z_][A-Za-z0-9_]*"),
+    "config": re.compile(r"[A-Z][A-Z0-9_]*"),
+}
+_LEGACY_FIRST_LOOKUP = re.compile(
+    r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?(env|config)["']\s*,\s*["']([A-Za-z_][A-Za-z0-9_]*)["']"""
 )
-_CONFIG_LOOKUP_RE = re.compile(
-    r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?config["']\s*,\s*["']"""
-    r"""([A-Z][A-Z0-9_]*)["']"""
-)
+_LOOKUP_CALL_TEXT = re.compile(r"(?:lookup|query|q)\s*(?:\)\s*)*\(")
 
 
 def _vault_secrets(vault_password_file=None):
@@ -950,10 +953,20 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
             result["_gather_setup_compile_vars"] = play_vars
     # Retain authored selectors and compile-selected definitions, including
     # definitions needed during ordered replay before later files shadow them.
+    template_files = []
+    written = includes.runtime_writes | includes.vars_file_writes
+    assertion_vars = {
+        name: value for name, value in result["vars"].items()
+        if isinstance(value, (dict, list, tuple)) and not _can_write_var(written, name)
+    } if not includes.incomplete else {}
+    unstable_assertion_vars = written | manager.extra_vars.keys()
     lookup_sources = {
         **result,
-        "tasks": _selected_include_lookup_nodes(result["tasks"]),
-        "handlers": _selected_include_lookup_nodes(result["handlers"]),
+        "gather_when": [_lookup_expression_source(cond, _LookupCondition) for cond in result["gather_when"]],
+        "tasks": _selected_include_lookup_nodes(
+            result["tasks"], template_files, assertion_vars, unstable_assertion_vars),
+        "handlers": _selected_include_lookup_nodes(
+            result["handlers"], template_files, assertion_vars, unstable_assertion_vars),
         "deferred_vars_files": [entry["names"] for entry in deferred],
         "ordered_vars_file_inputs": ordered_lookup_sources,
     }
@@ -962,7 +975,9 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     lookup_sources.pop("gather_setup_defaults", None)
     lookup_sources.pop("gather_action_defaults", None)
     lookup_sources.pop("_gather_setup_compile_vars", None)
-    names = _controller_env_names(lookup_sources)
+    lookup_sources.pop("jinja_plugins", None)
+    lookups = _controller_lookup_names(lookup_sources, template_files=template_files)
+    names = lookups["env"]
     if "_gather_setup_scoped" in result:
         result["_gather_compile_env_names"] = sorted(names)
     if names:
@@ -971,7 +986,7 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         }
     from ansible import constants as C
 
-    config_names = _controller_config_names(lookup_sources)
+    config_names = lookups["config"]
     config_names.update(("ALLOW_BROKEN_CONDITIONALS", "DEFAULT_JINJA2_NATIVE",
                          "INJECT_FACTS_AS_VARS", "DEFAULT_HASH_BEHAVIOUR"))
     if core_version < (2, 19):
@@ -1079,19 +1094,117 @@ def _ordered_vars_file_inputs(ordered, deferred, compile_selections):
     return mutable, sources
 
 
-def _selected_include_lookup_nodes(nodes):
+def _selected_include_lookup_nodes(nodes, template_files, assertion_vars=None, unstable_assertion_vars=frozenset(),
+                                   *, block_assertions=None):
     """Controller values are captured for tasks selected at build time."""
     selected = []
     for node in nodes:
         node = dict(node)
+        scoped_assertions = assertion_vars
+        unstable = unstable_assertion_vars.union(*(node.get(key) or {} for key in (
+            "role_params", "include_params", "apply_vars", "role_magic",
+        )))
+        task_vars = node.get("vars") or {}
+        if node.get("tasks_ref"):
+            unstable = {None}
+        elif node.get("loop") is not None:
+            index = node.get("index_var")
+            if isinstance(index, dict) and index.keys() == {"__ansiroll_unsafe__"}:
+                index = index["__ansiroll_unsafe__"]
+            names = (node.get("loop_var") or "item",) + ((index,) if index not in (None, "") else ())
+            if all(isinstance(name, str) and name.isidentifier() for name in names):
+                unstable = unstable.union(_loop_binding_names(names[0], index, node.get("loop_extended")))
+            else:
+                unstable = {None}
+        if None in unstable:
+            scoped_assertions = None
+        elif scoped_assertions:
+            shadowed = unstable.union(task_vars, node.get("role_vars") or {})
+            if shadowed & scoped_assertions.keys():
+                scoped_assertions = {key: value for key, value in scoped_assertions.items() if key not in shadowed}
         if "include_selector" in node:
             node["tasks"] = [branch for branch in node["tasks"]
                              if branch["include_build_selected"]]
+        nested_block_assertions = block_assertions
+        if node.get("type") == "block" and task_vars:
+            nested_block_assertions = {**(block_assertions or {}), **task_vars}
         for key in ("block", "rescue", "always", "tasks", "handlers"):
             if node.get(key):
-                node[key] = _selected_include_lookup_nodes(node[key])
+                node[key] = _selected_include_lookup_nodes(
+                    node[key], template_files, scoped_assertions, unstable, block_assertions=nested_block_assertions)
+        for key in ("when", "changed_when", "failed_when", "until", "loop_break_when"):
+            if node.get(key):
+                node[key] = [_lookup_expression_source(cond, _LookupCondition) for cond in node[key]]
+        args = node.get("args") or {}
+        baked = node.pop("_baked", None)
+        if baked and node.get("special") == "template":
+            unresolved = bool(node.get("_baked_tree") or node.get("_baked_absolute_tree"))
+            template_files.extend((source, args, unresolved) for source in baked.values() if isinstance(source, str))
+        if node.get("special") == "assert":
+            if "that" in args:
+                node["args"] = {**args, "that": [_lookup_expression_source(cond, _LookupAssertion)
+                                               for cond in args["that"]]}
+            # Block and task mappings outrank ordinary play and role variables,
+            # but a later write or a higher-precedence override can replace them.
+            candidates = {**(scoped_assertions or {}), **(block_assertions or {}), **task_vars}
+            assertion_bindings = {
+                key: value for key, value in candidates.items()
+                if isinstance(value, (dict, list, tuple)) and not _can_write_var(unstable, key)
+            }
+            indirect = _indirect_assert_lookup_sources(args, assertion_bindings)
+            if indirect:
+                node["_assert_lookup_conditions"] = indirect
+        elif node.get("special") == "debug" and "var" in args:
+            node["args"] = {**args, "var": _lookup_expression_source(args["var"])}
         selected.append(node)
     return selected
+
+
+class _LookupExpression(str):
+    """A source whose rendered output is evaluated as an expression."""
+
+
+class _LookupCondition(_LookupExpression):
+    """A condition subject to the runtime's whole-template string guard."""
+
+
+class _LookupAssertion(_LookupCondition):
+    """An assertion condition can also render to a list of conditions."""
+
+
+class _LookupIndirectAssertion(_LookupAssertion):
+    """A condition read through a proven assertion argument binding."""
+
+
+def _lookup_expression_source(value, source_type=_LookupExpression):
+    if isinstance(value, dict) and value.keys() == {"__ansiroll_trusted_condition__"}:
+        value = value["__ansiroll_trusted_condition__"]
+    if isinstance(value, str) and not getattr(value, "__UNSAFE__", False):
+        return source_type(value)
+    return value
+
+
+def _indirect_assert_lookup_sources(args, variables):
+    if not variables:
+        return []
+    from .runtime import _bare_template_expression
+
+    explicit = "that" in args
+    references = args.get("that") if explicit else args.get("_variable_params")
+    if references is None and set(args) == {"_raw_params"}:
+        references = args["_raw_params"]
+    sources = []
+    for raw in _as_list(references):
+        source = _lookup_expression_source(raw)
+        if not isinstance(source, _LookupExpression):
+            continue
+        value = variables.get(_bare_template_expression(source))
+        if explicit and not isinstance(value, (list, tuple)):
+            continue  # A whole assertion template rejects a rendered string.
+        if not explicit:
+            value = value.get("that") if isinstance(value, dict) else None
+        sources.extend(_lookup_expression_source(cond, _LookupIndirectAssertion) for cond in _as_list(value))
+    return sources
 
 
 def _apply_force_handlers_default(play):
@@ -1142,17 +1255,14 @@ def _setup_module_defaults(play, action):
     return [entry for entry in inherited if entry]
 
 
-def _controller_env_names(value, *, trusted_only=False):
-    """Find literal controller-side env lookups that the target must reproduce."""
-    return _controller_lookup_names(value, _ENV_LOOKUP_RE, trusted_only=trusted_only)
+def _controller_lookup_names(value, *, trusted_only=False, template_files=()):
+    from jinja2 import Environment, TemplateSyntaxError, nodes
 
+    from .runtime import (_FactKeyTemplate, _LateMacroLookupBinding, _UNRESOLVED_SELECTOR_KEY, _WHOLE_CONDITIONAL_TEMPLATE,
+                          _selector_default_arguments, _selector_local_values, _selector_scope,
+                          _setup_builtin_lookup, _template_file_options, _template_newline_sequence,
+                          _template_task_only_args)
 
-def _controller_config_names(value, *, trusted_only=False):
-    """Find literal config lookups whose controller values must be preserved."""
-    return _controller_lookup_names(value, _CONFIG_LOOKUP_RE, trusted_only=trusted_only)
-
-
-def _controller_lookup_names(value, pattern, *, trusted_only=False):
     if trusted_only:
         try:
             from ansible.template import is_trusted_as_template
@@ -1160,20 +1270,765 @@ def _controller_lookup_names(value, pattern, *, trusted_only=False):
             def is_trusted_as_template(value):
                 return not getattr(value, "__UNSAFE__", False)
 
-    names = set()
+    env = Environment()
+    names = {plugin: set() for plugin in _CONTROLLER_LOOKUP_TERMS}
+    sources = {}
+
+    def collect_first_terms(text):
+        for plugin, term in _LEGACY_FIRST_LOOKUP.findall(text):
+            if _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
+                names[plugin].add(term)
+
+    def literal_scalar(node):
+        if isinstance(node, nodes.Const) and isinstance(node.value, (str, int, float, type(None))):
+            return node.value
+        if (isinstance(node, (nodes.Neg, nodes.Pos)) and isinstance(node.node, nodes.Const)
+                and type(node.node.value) in (int, float)):
+            return -node.node.value if isinstance(node, nodes.Neg) else node.node.value
+        return _UNRESOLVED_SELECTOR_KEY
+
+    def bound_scalar(node, bindings):
+        if isinstance(node, nodes.Name):
+            sources = bindings.get(id(node), {}).get(node.name, ())
+            return _selector_local_values({node.name: sources}, bindings)[node.name]
+        return literal_scalar(node)
+
+    def literal_default_fallback(node, bindings):
+        trims = []
+        while isinstance(node, nodes.Filter) and node.name == "trim":
+            if node.dyn_args is not None or node.dyn_kwargs is not None or len(node.args) + len(node.kwargs) > 1:
+                return None
+            if node.kwargs and node.kwargs[0].key != "chars":
+                return None
+            args = node.args or [keyword.value for keyword in node.kwargs]
+            chars = literal_scalar(args[0]) if args else None
+            if chars is not None and not isinstance(chars, str):
+                return None
+            trims.append(chars)
+            node = node.node
+        if not isinstance(node, nodes.Filter) or node.name not in ("default", "d"):
+            return None
+        options = _selector_default_arguments(node)
+        fallback = options.get("default_value") if options is not None else None
+        if not isinstance(fallback, nodes.Const) or not _is_templated(fallback.value):
+            return None
+
+        primary = bound_scalar(node.node, bindings)
+        if primary is not _UNRESOLVED_SELECTOR_KEY:
+            boolean = bound_scalar(options["boolean"], bindings) if "boolean" in options else False
+            if primary or (boolean is not _UNRESOLVED_SELECTOR_KEY and not boolean):
+                return None
+        text = fallback.value
+        for chars in reversed(trims):
+            text = text.strip(chars)
+        return text if _is_templated(text) else None
+
+    def literal_key(node):
+        if isinstance(node, nodes.Tuple):
+            members = tuple(literal_key(item) for item in node.items)
+            if all(member is not _UNRESOLVED_SELECTOR_KEY for member in members):
+                return members
+            return _UNRESOLVED_SELECTOR_KEY
+        return literal_scalar(node)
+
+    def literal_concatenations(node, analysis, text_limit, macro_options, required):
+        # Reuse the finite value walk for each operand. Join only complete
+        # strings so runtime operands cannot change what counts as a template.
+        cached = {}
+        active = set()
+
+        def expand(concat):
+            if concat in cached:
+                return cached[concat]
+            if concat in active or len(active) >= 64:
+                return ()
+            active.add(concat)
+            try:
+                segments = []
+                for part in concat.nodes:
+                    choices = {}
+                    for candidate, path in values((part,), analysis, trace=True, macro_options=macro_options,
+                                                  required=required):
+                        scalar = literal_scalar(candidate)
+                        if scalar is not _UNRESOLVED_SELECTOR_KEY:
+                            alternatives = ((str(scalar), frozenset()),)
+                        elif isinstance(candidate, nodes.Concat):
+                            alternatives = expand(candidate)
+                        else:
+                            continue
+                        for text, decisions in alternatives:
+                            merged = merge_projection_decisions(path, decisions)
+                            if merged is not None:
+                                choices[text, merged] = None
+                                if len(choices) == 64:
+                                    break
+                        if len(choices) == 64:
+                            break
+                    if not choices:
+                        cached[concat] = ()
+                        return ()
+                    segments.append(tuple(choices))
+                cached[concat] = bounded_projections(segments, [], text_limit=text_limit)
+                return cached[concat]
+            finally:
+                active.remove(concat)
+
+        return expand(node)
+
+    def values(inputs, analysis, *, containers=False, trace=False, macro_options=False, text_limit=None,
+               required=frozenset(), expanded=()):
+        """Yield syntactically finite values without invoking plugins or resolving runtime data."""
+        bindings, unreachable, value_branches, guards = analysis
+        empty = frozenset()
+        pending = [(node, (), required) for node in inputs]
+        pending.extend((node, (), path) for node, path in expanded)
+        visited = {}
+        while pending:
+            node, members, decisions = pending.pop()
+            late_option = macro_options and isinstance(node, _LateMacroLookupBinding)
+            if (not isinstance(node, nodes.Node) and not late_option) or id(node) in unreachable:
+                continue
+            if trace and id(node) in guards:
+                guard = guards[id(node)]
+                decisions = merge_projection_decisions(decisions, guard) if guard is not None else None
+                if decisions is None:
+                    continue
+            paths = visited.setdefault((id(node), members), set())
+            # Repeated aliases can converge with many different branch histories.
+            if decisions in paths or len(paths) >= 64:
+                continue
+            paths.add(decisions)
+            if late_option:
+                pending.extend((source, members, decisions) for source in node.sources)
+            elif isinstance(node, nodes.Name):
+                pending.extend((source, members, decisions)
+                               for source in bindings.get(id(node), {}).get(node.name, ()))
+            elif isinstance(node, nodes.CondExpr):
+                for arm, chosen in ((node.expr1, True), (node.expr2, False)):
+                    required = branch_decision(node.test, chosen, bindings) if trace else empty
+                    selected = merge_projection_decisions(decisions, required)
+                    if selected is not None:
+                        pending.append((arm, members, selected))
+            elif isinstance(node, (nodes.And, nodes.Or)):
+                forced = value_branches.get(id(node))
+                short_circuit = isinstance(node, nodes.Or)
+                for arm, chosen in ((node.left, short_circuit), (node.right, not short_circuit)):
+                    if forced is not None and arm is not forced:
+                        continue
+                    required = branch_decision(node.left, chosen, bindings) if trace else empty
+                    selected = merge_projection_decisions(decisions, required)
+                    if selected is not None:
+                        pending.append((arm, members, selected))
+            elif isinstance(node, nodes.Getitem):
+                index = literal_key(node.arg)
+                if index is not _UNRESOLVED_SELECTOR_KEY:
+                    pending.append((node.node, (index, *members), decisions))
+            elif isinstance(node, nodes.Getattr) and not hasattr({}, node.attr):
+                # Jinja tries attributes before mapping keys for dotted access.
+                # A real dict attribute such as keys() shadows the literal key.
+                pending.append((node.node, (node.attr, *members), decisions))
+            elif members:
+                index, rest = members[0], members[1:]
+                if isinstance(node, (nodes.List, nodes.Tuple)) and isinstance(index, int):
+                    if -len(node.items) <= index < len(node.items):
+                        pending.append((node.items[index], rest, decisions))
+                elif isinstance(node, nodes.Dict):
+                    for pair in reversed(node.items):
+                        key = literal_key(pair.key)
+                        if key is _UNRESOLVED_SELECTOR_KEY:
+                            # A later computed key may replace the earlier entry.
+                            break
+                        if key == index:
+                            pending.append((pair.value, rest, decisions))
+                            break
+            elif containers and isinstance(node, (nodes.List, nodes.Tuple)):
+                pending.extend((item, (), decisions) for item in node.items)
+            elif containers and isinstance(node, nodes.Dict):
+                for pair in node.items:
+                    pending.extend(((pair.key, (), decisions), (pair.value, (), decisions)))
+            else:
+                if text_limit is not None and isinstance(node, nodes.Concat):
+                    for text, path in literal_concatenations(node, analysis, text_limit, macro_options, decisions):
+                        result = nodes.Const(text)
+                        yield (result, path) if trace else result
+                else:
+                    yield (node, decisions) if trace else node
+
+    def merge_projection_decisions(first, second):
+        if any((name, not value) in first for name, value in second):
+            return None
+        return first | second
+
+    def branch_decision(test, value, bindings):
+        if isinstance(test, nodes.Not):
+            test, value = test.node, not value
+        # An external variable keeps its value across occurrences in one
+        # render. Locally bound names may be rebound between the tests.
+        if isinstance(test, nodes.Name) and test.name not in bindings.get(id(test), {}):
+            return frozenset(((test.name, value),))
+        return frozenset()
+
+    def lookup_guards(tree, bindings, unreachable, inherited):
+        # Keep external conditions both for direct calls and for references to
+        # assignments. Nested argument templates start in the enclosing context.
+        empty = frozenset()
+        guards = {}
+        pending = [(tree, inherited)]
+        while pending:
+            node, decisions = pending.pop()
+            if id(node) in unreachable:
+                continue
+            if decisions != empty:
+                guards[id(node)] = decisions
+            if isinstance(node, nodes.If) and decisions is not None:
+                remaining = decisions
+                for branch in (node, *node.elif_):
+                    pending.append((branch.test, remaining))
+                    chosen = (merge_projection_decisions(remaining, branch_decision(branch.test, True, bindings))
+                              if remaining is not None else None)
+                    pending.extend((child, chosen) for child in branch.body)
+                    if remaining is not None:
+                        remaining = merge_projection_decisions(remaining, branch_decision(branch.test, False, bindings))
+                pending.extend((child, remaining) for child in node.else_)
+            elif isinstance(node, nodes.CondExpr) and decisions is not None:
+                pending.append((node.test, decisions))
+                for child, chosen in ((node.expr1, True), (node.expr2, False)):
+                    if child is not None:
+                        guard = branch_decision(node.test, chosen, bindings)
+                        pending.append((child, merge_projection_decisions(decisions, guard)))
+            elif isinstance(node, (nodes.And, nodes.Or)) and decisions is not None:
+                pending.append((node.left, decisions))
+                guard = branch_decision(node.left, isinstance(node, nodes.And), bindings)
+                pending.append((node.right, merge_projection_decisions(decisions, guard)))
+            else:
+                pending.extend((child, decisions) for child in node.iter_child_nodes())
+        return guards
+
+    def output_projections(body, analysis, unknown, combine, *, keep_spans=False):
+        # Static output is inserted where the template emits it, so quoting and
+        # escaping in the surrounding expression still determine its meaning.
+        bindings, unreachable, _, _ = analysis
+        segments = []
+        empty = frozenset()
+
+        def fragment(text):
+            return (text,) if keep_spans else text
+
+        def project(body):
+            return output_projections(body, analysis, unknown, combine, keep_spans=keep_spans)
+
+        def with_decisions(body, required):
+            if required is not None:
+                for text, decisions in project(body):
+                    merged = merge_projection_decisions(required, decisions)
+                    if merged is not None:
+                        yield text, merged
+
+        for statement in body:
+            if id(statement) in unreachable:
+                continue
+            if isinstance(statement, nodes.Output):
+                for part in statement.nodes:
+                    if isinstance(part, nodes.TemplateData):
+                        segments.append(((fragment(part.data), empty),))
+                        continue
+                    alternatives = {}
+                    for value, decisions in values((part,), analysis, trace=True):
+                        scalar = literal_scalar(value)
+                        text = str(scalar) if isinstance(scalar, (bool, str, int, float)) else unknown
+                        alternatives[fragment(text), decisions] = None
+                    segments.append(tuple(alternatives) or ((fragment(unknown), empty),))
+            elif isinstance(statement, nodes.If):
+                alternatives = []
+                remaining = empty
+                for branch in (statement, *statement.elif_):
+                    if remaining is None:
+                        break
+                    if id(branch) not in unreachable and (not branch.body or
+                            any(id(child) not in unreachable for child in branch.body)):
+                        required = merge_projection_decisions(remaining, branch_decision(branch.test, True, bindings))
+                        alternatives.extend(with_decisions(branch.body, required))
+                    if isinstance(branch.test, nodes.Const) and branch.test.value is True:
+                        remaining = None
+                    else:
+                        remaining = merge_projection_decisions(remaining, branch_decision(branch.test, False, bindings))
+                if not statement.else_ or any(id(child) not in unreachable for child in statement.else_):
+                    alternatives.extend(with_decisions(statement.else_, remaining))
+                segments.append(tuple(dict.fromkeys(alternatives)))
+            elif isinstance(statement, nodes.For):
+                alternatives = project(statement.body) + project(statement.else_)
+                segments.append(tuple(dict.fromkeys(alternatives)))
+            elif isinstance(statement, (nodes.With, nodes.Scope)):
+                segments.append(project(statement.body))
+            elif not isinstance(statement, (nodes.Assign, nodes.AssignBlock, nodes.Macro, nodes.Import, nodes.FromImport)):
+                segments.append(((fragment(unknown), empty),))
+        return combine(segments)
+
+    def bounded_projections(segments, truncated, *, required=frozenset(), spread=False, text_limit=None,
+                            keep_spans=False):
+        # Limit viable prefixes at each step. Filtering a Cartesian product
+        # after generation would still visit exponentially many conflicts.
+        outputs = [((), required)] if keep_spans else [("", required)]
+        for choices in segments:
+            if spread:
+                # Retry each retained prefix before saturation, varying the
+                # chosen arm so early guards remain in the bounded sample.
+                candidates = ((prefix, choices[(index + rank) % len(choices)])
+                              for rank in range(len(choices)) for index, prefix in enumerate(outputs))
+            else:
+                candidates = product(outputs, choices)
+            extended = {}
+            for (prefix, decisions), (suffix, required) in candidates:
+                if text_limit is not None and len(prefix) + len(suffix) > text_limit:
+                    continue
+                merged = merge_projection_decisions(decisions, required)
+                if merged is not None:
+                    extended[prefix + suffix, merged] = None
+                    if len(extended) > 64:
+                        truncated.append(True)
+                        break
+            outputs = list(extended)[:64]
+        return outputs
+
+    def representative_projections(segments):
+        outputs = {}
+
+        def complete(segments, decisions):
+            # Apply forced choices first, including constraints in the suffix.
+            for choices in segments:
+                if len(choices) == 1:
+                    decisions = merge_projection_decisions(decisions, choices[0][1])
+                    if decisions is None:
+                        return None
+            parts = []
+            for choices in segments:
+                for text, required in choices:
+                    merged = merge_projection_decisions(decisions, required)
+                    if merged is not None:
+                        parts.append(text)
+                        decisions = merged
+                        break
+                else:
+                    return None
+            return tuple(chain.from_iterable(parts)), decisions
+
+        boolean = r"(?:true|false|True|False)"
+        conjunction = re.compile(rf"\s*(?:(?:{boolean}|\(\s*{boolean}\s*\))\s+and(?:\s+|$))*")
+        false_guard = re.compile(r"\b(?:false|False)\b")
+
+        def viable_conjunction(segments):
+            # Keep fixed syntax intact. Of the arms that emit literal guards,
+            # prefer the ones that leave the authored call reachable. The
+            # parser still evaluates the entire resulting expression.
+            result = []
+            for choices in segments:
+                if len(choices) == 1:
+                    result.append(choices)
+                elif all(conjunction.fullmatch("".join(spans)) for spans, _ in choices):
+                    result.append(tuple(choice for choice in choices if not false_guard.search("".join(choice[0]))))
+                else:
+                    return None
+            return result
+
+        # Witness one compatible projection per authored call before spending
+        # the sample budget on alternative prefixes. The normal parser still
+        # decides whether the call is reachable in the complete expression.
+        authored_seeds = [(index, choice) for index, choices in enumerate(segments)
+                          for choice in choices if any(_LOOKUP_CALL_TEXT.search(span) for span in choice[0])]
+        conjunctions = {}
+        for index, seed in authored_seeds:
+            prefix = segments[:index]
+            if index not in conjunctions:
+                conjunctions[index] = viable_conjunction(prefix)
+            viable = conjunctions[index]
+            choices = [*(prefix if viable is None else viable), (seed,), *segments[index + 1:]]
+            projection = complete(choices, seed[1])
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
+                    return list(outputs)
+
+        def prefix_projections(index, seed):
+            text, required = seed
+            prefixes = bounded_projections(segments[:index], [], required=required, spread=True, keep_spans=True)
+            # A witness may be blocked by the fixed syntax. Give both ends
+            # of the fallback sample a turn before other retries consume it.
+            for rank in range(len(prefixes)):
+                position = rank // 2 if rank % 2 == 0 else -1 - rank // 2
+                prefix, decisions = prefixes[position]
+                tail = complete(segments[index + 1:], decisions)
+                if tail is not None:
+                    suffix, selected = tail
+                    yield prefix + text + suffix, selected
+
+        retries = deque(prefix_projections(index, seed) for index, seed in authored_seeds[:64])
+        while retries:
+            retry = retries.popleft()
+            projection = next(retry, None)
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
+                    return list(outputs)
+                retries.append(retry)
+
+        seeds = [(-1, ((), frozenset()))]
+        seeds.extend((index, choice) for index, choices in enumerate(segments) if len(choices) > 1
+                     for choice in choices)
+        for index, seed in seeds:
+            choices = segments if index < 0 else [*segments[:index], (seed,), *segments[index + 1:]]
+            projection = complete(choices, seed[1])
+            if projection is not None:
+                outputs[projection] = None
+                if len(outputs) == 64:
+                    break
+        return list(outputs)
+
+    def projected_first_terms(source, unknown):
+        # An interpolation can supply an operator or other syntax. Use the
+        # lexer even when the projected expression does not parse, so string
+        # contents cannot turn into executable lookup calls.
+        try:
+            tokens = [(kind, value) for _, kind, value in env.lex(source) if kind != "whitespace"]
+        except TemplateSyntaxError:
+            return
+        for index in range(len(tokens) - 4):
+            head = tokens[index:index + 5]
+            if (head[0] == ("name", "lookup") and head[1] == ("operator", "(")
+                    and (index == 0 or tokens[index - 1] != ("operator", "."))
+                    and head[2][0] == "string" and head[3] == ("operator", ",") and head[4][0] == "string"):
+                match = _LEGACY_FIRST_LOOKUP.fullmatch("".join(value for _, value in head))
+                if match:
+                    plugin, term = match.groups()
+                    if unknown not in term and _CONTROLLER_LOOKUP_TERMS[plugin].fullmatch(term):
+                        yield plugin, term
+
+    def mark_authored_lookup_calls(spans):
+        # Lex the complete expression so surrounding quotes and parentheses
+        # remain balanced. Admit a call only when one span supplies it in full.
+        source = "{{ " + "".join(spans) + " }}"
+        # Jinja lexes normalized newlines. Keep span endpoints in the same
+        # coordinates, including a CRLF split across two emitted spans.
+        discarded = [match.start() + 1 for match in re.finditer(r"\r\n", source)]
+        boundaries = tuple(offset - bisect_left(discarded, offset)
+                           for offset in accumulate(map(len, spans), initial=3))
+        source = source.replace("\r\n", "\n").replace("\r", "\n")
+        tokens = []
+        offset = 0
+        try:
+            for _, kind, value in env.lex(source):
+                if not source.startswith(value, offset):
+                    return None
+                if kind != "whitespace":
+                    tokens.append((offset, kind, value))
+                offset += len(value)
+        except TemplateSyntaxError:
+            return None
+
+        openings = []
+        grouped_names = {}
+        targets = set()
+        for end, (offset, kind, value) in enumerate(tokens):
+            if (kind, value) == ("operator", "("):
+                openings.append(end)
+            if (kind, value) != ("operator", ")") or not openings:
+                continue
+            opening = openings.pop()
+            if end == opening + 2 and tokens[opening + 1][1] == "name":
+                grouped_names[end] = opening, opening + 1
+            elif end - 1 in grouped_names and grouped_names[end - 1][0] == opening + 1:
+                grouped_names[end] = opening, grouped_names[end - 1][1]
+            start, target = grouped_names.get(opening - 1, (opening - 1, opening - 1))
+            if start < 1:
+                continue
+            name_offset, name_kind, name = tokens[target]
+            if (name_kind != "name" or name not in ("lookup", "query", "q")
+                    or tokens[start - 1][1:] == ("operator", ".")):
+                continue
+            boundary = bisect_right(boundaries, tokens[start][0])
+            if boundary < len(boundaries) and offset + 1 <= boundaries[boundary]:
+                targets.add(name_offset)
+        if not targets:
+            return None
+
+        # Distinguish authorized call nodes by occurrence. Restore the names
+        # before analyzing scopes, so lexical shadowing applies as usual.
+        prefix = "__ansiroll_authored_"
+        while prefix in source:
+            prefix += "_"
+        parts = []
+        begin = 0
+        for offset in sorted(targets):
+            parts.extend((source[begin:offset], prefix))
+            begin = offset
+        return "".join((*parts, source[begin:])), prefix
+
+    def expanded_option_values(mapping, bindings):
+        # A computed key can leave an earlier option intact. Remove only
+        # values known to have a later write to the same key.
+        seen = set()
+        options = []
+        for pair in reversed(mapping.items):
+            key = literal_key(pair.key)
+            if key is _UNRESOLVED_SELECTOR_KEY:
+                key = bound_scalar(pair.key, bindings)
+            if key is _UNRESOLVED_SELECTOR_KEY:
+                options.append(pair.value)
+            elif not isinstance(key, str):
+                return ()
+            elif key not in seen:
+                seen.add(key)
+                options.append(pair.value)
+        return reversed(options)
+
+    @lru_cache(maxsize=64)
+    def parse_guard_projection(source, parser):
+        tree = parser.parse(source)
+        # Jinja joins adjacent literals before analysis. Keep incoming
+        # guards intact when another template or expression can be emitted.
+        if any(_is_templated(literal.value) for literal in tree.find_all(nodes.Const)):
+            return tree, None
+        if any(_LOOKUP_CALL_TEXT.search(part.data) for part in tree.find_all(nodes.TemplateData)):
+            return tree, None
+        return tree, frozenset(name.name for name in tree.find_all(nodes.Name))
+
+    analysis_errors = (AssertionError, TemplateSyntaxError, RecursionError, SyntaxError, TypeError, ValueError, re.error)
+
+    def collect(text, environment, *, evaluate_output=False):
+        indirect = evaluate_output is _LookupIndirectAssertion
+        if evaluate_output and not _is_templated(text):
+            text, evaluate_output = "{{ " + text + " }}", False
+        empty = frozenset()
+        # Additional exact guard contexts may be needed after the usual
+        # projection budget. Bound the fallback by the authored input size.
+        guard_budget = max(64, len(text))
+        guard_visits = {}
+        templates = [(text, environment, evaluate_output, indirect, None, empty)]
+        while templates:
+            queued = templates.pop()
+            source, parser, evaluate_output, first_term_only, projection, inherited = queued
+            projected_unknown, lexical_fallback, authored_prefix = projection or (None, False, None)
+            if not _LOOKUP_CALL_TEXT.search(source):
+                continue
+            tree = None
+            # Recursive syntax, projection and escapes can assemble names.
+            # Restrict projection to templates whose parsed names are final.
+            if (inherited and not evaluate_output and projection is None
+                    and not any(part in source for part in ("~", "\\", "{%", "{#"))):
+                try:
+                    tree, relevant = parse_guard_projection(source, parser)
+                except analysis_errors:
+                    continue
+                if relevant is not None:
+                    inherited = frozenset((name, value) for name, value in inherited if name in relevant)
+            source_key = queued[:-1]
+            paths = sources.setdefault(source_key, set())
+            if inherited in paths or empty in paths or any(path < inherited for path in paths):
+                continue
+            if inherited:
+                paths.difference_update([path for path in paths if inherited < path])
+                visits = guard_visits.get(source_key, 0)
+                if visits >= guard_budget:
+                    raise ValueError("controller lookup capture exceeded the guard analysis limit")
+                guard_visits[source_key] = visits + 1
+            else:
+                paths.clear()
+            paths.add(inherited)
+            try:
+                if tree is None:
+                    tree = parser.parse(source)
+                if projected_unknown:
+                    # An unknown emitted fragment can land inside a quoted
+                    # string. Keep that literal unknown while folding tests
+                    # that are independent of the fragment.
+                    for literal in tree.find_all(nodes.Const):
+                        if isinstance(literal.value, str) and projected_unknown in literal.value:
+                            literal.value = _UNRESOLVED_SELECTOR_KEY
+                allowed_calls = None
+                if authored_prefix:
+                    allowed_calls = set()
+                    for call in tree.find_all(nodes.Call):
+                        target = call.node
+                        if isinstance(target, nodes.Name) and target.name.startswith(authored_prefix):
+                            allowed_calls.add(id(call))
+                    for name in tree.find_all(nodes.Name):
+                        if name.name.startswith(authored_prefix):
+                            name.name = name.name[len(authored_prefix):]
+                value_branches = {}
+                bindings, unreachable, calls, _, _ = _selector_scope(
+                    tree, {}, retain_mutable=True, lookup_inputs=True, value_branches=value_branches)
+                guards = lookup_guards(tree, bindings, unreachable, inherited)
+                analysis = bindings, unreachable, value_branches, guards
+            except analysis_errors:
+                if lexical_fallback:
+                    # Interpolation may supply syntax rather than a value.
+                    for plugin, term in projected_first_terms(source, projected_unknown):
+                        names[plugin].add(term)
+                continue
+            if parser is env and not projected_unknown:
+                output = [part for node in tree.body if isinstance(node, nodes.Output) for part in node.nodes]
+                unknown = "__ansiroll_expr"
+                while unknown in source:
+                    unknown += "_"
+                if evaluate_output:
+                    condition = issubclass(evaluate_output, _LookupCondition)
+                    if not condition or not _WHOLE_CONDITIONAL_TEMPLATE.match(source):
+                        truncated = []
+                        outputs = output_projections(
+                            tree.body, analysis, unknown,
+                            lambda segments: bounded_projections(segments, truncated, required=inherited))
+                        templates.extend(("{{ " + expression + " }}", env, False, first_term_only,
+                                          (unknown, True, None), path) for expression, path in outputs)
+                        if truncated:
+                            representatives = output_projections(
+                                tree.body, analysis, unknown, representative_projections, keep_spans=True)
+                            for spans, path in representatives:
+                                path = merge_projection_decisions(inherited, path)
+                                marked = mark_authored_lookup_calls(spans) if path is not None else None
+                                if marked is not None:
+                                    expression, prefix = marked
+                                    templates.append((expression, env, False, first_term_only,
+                                                      (unknown, False, prefix), path))
+                    # A whole expression may return an indirect list of
+                    # conditions. A list embedded in text is just rendered text.
+                    accepts_list = issubclass(evaluate_output, _LookupAssertion) or (
+                        condition and _core_version() < (2, 19))
+                    if accepts_list and len(tree.body) == 1 and len(output) == 1:
+                        for part in values(output, analysis):
+                            if isinstance(part, (nodes.List, nodes.Tuple)):
+                                for item in values(part.items, analysis, containers=True):
+                                    if isinstance(item, nodes.Const) and isinstance(item.value, str):
+                                        templates.append((item.value, env, evaluate_output, first_term_only, None, inherited))
+                elif (all(isinstance(node, (nodes.Output, nodes.Assign, nodes.AssignBlock)) for node in tree.body)
+                      and any(isinstance(part, nodes.TemplateData) and _LOOKUP_CALL_TEXT.search(part.data)
+                              for part in output)):
+                    # Keep the authored expression text. The generated segments
+                    # are unknown and cannot provide additional lookup terms.
+                    projected = "".join(part.data if isinstance(part, nodes.TemplateData) else unknown
+                                        for part in output)
+                    templates.append(("{{ " + projected + " }}", env, False, True, (unknown, False, None), inherited))
+            for call in calls:
+                target = call.node
+                if not isinstance(target, nodes.Name) or target.name not in ("lookup", "query", "q"):
+                    continue
+                local = bindings.get(id(target), {}).get(target.name, (None,))
+                rebound = None not in local
+                if rebound and (target.name != "lookup" or all(
+                        isinstance(binding, (nodes.Const, nodes.List, nodes.Tuple, nodes.Dict)) for binding in local)):
+                    continue
+                if first_term_only and target.name != "lookup":
+                    continue
+                required = guards.get(id(call), inherited)
+                if required is None or (allowed_calls is not None and id(call) not in allowed_calls):
+                    continue
+                positional = call.args[1:]
+                expanded_args = []
+                starred_plugins = []
+                if call.dyn_args is not None:
+                    for expansion, path in values((call.dyn_args,), analysis, trace=True, required=required):
+                        if isinstance(expansion, (nodes.List, nodes.Tuple)) and expansion.items:
+                            terms = expansion.items
+                            if not call.args:
+                                plugin, *terms = terms
+                                if (first_term_only or rebound or not isinstance(plugin, nodes.Const)
+                                        or not isinstance(plugin.value, str)):
+                                    continue
+                                starred_plugins.append((plugin, terms, (), path))
+                            expanded_args.extend((item, path) for item in terms)
+                # The runtime templates string terms and options in the same
+                # context before dispatch. Bind expansion members to their arm.
+                inputs = [*positional, *(keyword.value for keyword in call.kwargs)]
+                expanded_options = []
+                if call.dyn_kwargs is not None:
+                    for expansion, path in values((call.dyn_kwargs,), analysis, macro_options=True,
+                                                  trace=True, required=required):
+                        if isinstance(expansion, nodes.Dict):
+                            expanded_options.extend((value, path)
+                                                    for value in expanded_option_values(expansion, bindings))
+                # Bound synthesized text and alternatives when aliases repeat
+                # an operand. A shadowed callable may render in another scope.
+                same_context = all(binding is None for binding in local)
+                for arg, path in values(inputs, analysis, containers=True, trace=True, macro_options=True,
+                                        text_limit=64 * len(source), required=required,
+                                        expanded=(*expanded_args, *expanded_options)):
+                    nested_path = path if same_context else empty
+                    if isinstance(arg, nodes.Const) and _is_templated(arg.value):
+                        templates.append((arg.value, env, False, first_term_only or rebound, None, nested_path))
+                    else:
+                        fallback = literal_default_fallback(arg, bindings)
+                        if fallback is not None:
+                            templates.append((fallback, env, False, True, None, nested_path))
+                if first_term_only or rebound:
+                    positional, expanded_args, starred_plugins = positional[:1], (), []
+                argument_groups = ([(call.args[0], positional, expanded_args, required)]
+                                   if call.args else starred_plugins)
+                for plugin_node, args, expanded_terms, guard in argument_groups:
+                    if not isinstance(plugin_node, nodes.Const) or not isinstance(plugin_node.value, str):
+                        continue
+                    plugin = _setup_builtin_lookup(plugin_node.value)
+                    if plugin not in names:
+                        continue
+                    pattern = _CONTROLLER_LOOKUP_TERMS[plugin]
+                    terms = values(args, analysis, trace=True, required=guard, expanded=expanded_terms)
+                    names[plugin].update(arg.value for arg, _ in terms
+                                         if isinstance(arg, nodes.Const) and isinstance(arg.value, str)
+                                         and pattern.fullmatch(arg.value))
+
     seen = set()
     pending = [value]
     while pending:
         item = pending.pop()
-        if isinstance(item, str) and (not trusted_only or is_trusted_as_template(item)):
-            names.update(pattern.findall(item))
+        if isinstance(item, str):
+            if not trusted_only or is_trusted_as_template(item):
+                if isinstance(item, _LookupExpression):
+                    collect(item, env, evaluate_output=type(item))
+                elif _is_templated(item):
+                    collect(item, env)
+                else:
+                    # Some plain strings become expressions only at runtime,
+                    # such as conditions supplied through an assert args mapping.
+                    collect_first_terms(item)
         elif isinstance(item, (dict, list, tuple)) and id(item) not in seen:
             seen.add(id(item))
             if isinstance(item, dict):
-                pending.extend(item)
-                pending.extend(item.values())
+                if item.keys() not in ({"__ansiroll_unsafe__"}, {"__ansiroll_vault__"},
+                                       {"__ansiroll_untrusted_condition__"}):
+                    pending.extend(item.values())
+                    # Explicitly templated fact keys also appear as sources in
+                    # set_fact_key_templates. Other keys are normally data.
+                    for key in item:
+                        if (isinstance(key, _FactKeyTemplate)
+                                or trusted_only and _is_templated(key) and is_trusted_as_template(key)):
+                            collect_first_terms(key)
             else:
                 pending.extend(item)
+
+    template_options = set(_template_task_only_args()) - {"output_encoding"}
+    for source, args, unresolved in template_files:
+        if not _LOOKUP_CALL_TEXT.search(source):
+            continue
+        options = {key: args[key] for key in template_options & args.keys()}
+        literals = {key: value["__ansiroll_unsafe__"] for key, value in options.items()
+                    if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}}
+        dynamic = any(_contains_dynamic_value(value) for key, value in options.items() if key not in literals)
+        if unresolved or dynamic or {"_raw_params", "_variable_params"} & args.keys():
+            # Preserve the previous single-term behavior where the source or
+            # its delimiters are only resolved at launch.
+            collect_first_terms(source)
+            continue
+        options.update(literals)
+        try:
+            body, settings, _ = _template_file_options(source, options, lambda _: None)
+            newline = _template_newline_sequence(options)
+            if newline not in ("\n", "\r", "\r\n"):
+                continue
+            parser = env.overlay()
+            settings = {"newline_sequence": newline, "keep_trailing_newline": False, **dict(settings)}
+            for key, value in settings.items():
+                setattr(parser, key, value)
+        except (AssertionError, SyntaxError, TypeError, ValueError):
+            # Invalid options are reported by the template task if it runs.
+            continue
+        collect(body, parser)
     return names
 
 

@@ -33,7 +33,7 @@ from collections import ChainMap
 from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
-from itertools import groupby
+from itertools import count, groupby
 from numbers import Number
 
 RESULT_MARKER = "__ANSIROLL_RESULT__"
@@ -248,6 +248,7 @@ def _restore_bundle_mapping_keys(value, paths):
     return value
 _LOCALHOST_NAMES = ("localhost", "127.0.0.1", "::1")
 _NO_CONDITIONAL_LIST = object()
+_WHOLE_CONDITIONAL_TEMPLATE = re.compile(r"^\s*\{\{.*\}\}\s*$", re.S)
 _MISSING_VARS_FILE_INPUT = object()
 _UNRESOLVED_SELECTOR_KEY = object()
 _NO_LOOP_LABEL = object()
@@ -392,7 +393,14 @@ def _selector_local_values(names, bindings, variables=None):
     return values
 
 
-def _selector_scope(expression, variables, *, retain_mutable=False):
+class _LateMacroLookupBinding:
+    """Authored lookup-option values reached through known macro calls."""
+
+    def __init__(self):
+        self.sources = set()
+
+
+def _selector_scope(expression, variables, *, retain_mutable=False, lookup_inputs=False, value_branches=None):
     nodes = jinja2.nodes
     bindings = {}
     unreachable = set()
@@ -402,6 +410,57 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
     external = frozenset({None})
     unknown_local = frozenset({_UNRESOLVED_SELECTOR_KEY})
     in_closure = False
+    active_macro = None
+    closure_positions = {}
+    closure_bindings = {}
+    lexical_frames = {}
+    active_frame_names = {}
+    forwarded_calls = {}
+    positions = count()
+
+    def record_writes(node, frames):
+        # Assignments in a sibling frame never change a closure's binding.
+        position = next(positions)
+        writes = frames[-1]
+        lexical_frames[id(node)] = frames
+        if isinstance(node, (nodes.Macro, nodes.CallBlock)):
+            closure_positions[id(node)] = position, frames
+        if isinstance(node, nodes.Name) and node.ctx in ("store", "param"):
+            writes[node.name] = position
+        elif isinstance(node, (nodes.Import, nodes.Macro)):
+            writes[node.target if isinstance(node, nodes.Import) else node.name] = position
+        elif isinstance(node, nodes.FromImport):
+            for name in node.names:
+                writes[name[1] if isinstance(name, tuple) else name] = position
+        if isinstance(node, nodes.For):
+            record_writes(node.iter, frames)
+            loop_frames = frames + ({"loop": position},)
+            for child in (node.target, node.test, *node.body):
+                if child is not None:
+                    record_writes(child, loop_frames)
+            else_frames = frames + ({},)
+            for child in node.else_:
+                record_writes(child, else_frames)
+            return
+        if isinstance(node, (nodes.With, nodes.Scope, nodes.Block, nodes.FilterBlock, nodes.AssignBlock,
+                             nodes.OverlayScope, nodes.Macro, nodes.CallBlock)):
+            if isinstance(node, nodes.Block) and not node.scoped:
+                frames = frames[:1]
+            local = frames + ({},)
+        else:
+            local = frames
+        for field, value in node.iter_fields():
+            child_frames = frames if (
+                isinstance(node, nodes.AssignBlock) and field == "target"
+                or isinstance(node, nodes.With) and field == "values"
+                or isinstance(node, nodes.CallBlock) and field == "call"
+            ) else local
+            for child in value if isinstance(value, list) else (value,):
+                if isinstance(child, nodes.Node):
+                    record_writes(child, child_frames)
+
+    if lookup_inputs:
+        record_writes(expression, ({},))
 
     def target_names(target):
         if isinstance(target, nodes.Name):
@@ -409,6 +468,11 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
         return {name.name for name in target.find_all(nodes.Name) if name.ctx != "load"}
 
     def branch_value(test, names):
+        if lookup_inputs and (
+                isinstance(test, (nodes.Filter, nodes.Test))
+                or next(test.find_all((nodes.Filter, nodes.Test)), None) is not None):
+            # A baked plugin can override the Jinja filter or test.
+            return None
         if retain_mutable or in_closure:
             variables_in_test = (test,) if isinstance(test, nodes.Name) else test.find_all(nodes.Name)
             if any(node.name not in names for node in variables_in_test):
@@ -418,8 +482,107 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
         value = _selector_vars_key(test, scope, (), template_variables=variables)
         return _selector_truth(value)
 
+    def record_macro_defaults(call, defaults):
+        positional = len(call.args)
+        if isinstance(call.dyn_args, (nodes.List, nodes.Tuple)):
+            positional += len(call.dyn_args.items)
+        elif call.dyn_args is not None:
+            return
+        supplied = {keyword.key for keyword in call.kwargs}
+        if isinstance(call.dyn_kwargs, nodes.Dict):
+            for pair in call.dyn_kwargs.items:
+                if not isinstance(pair.key, nodes.Const) or not isinstance(pair.key.value, str):
+                    return
+                supplied.add(pair.key.value)
+        elif call.dyn_kwargs is not None:
+            return
+        for name, (position, value, binding) in defaults.items():
+            if position >= positional and name not in supplied:
+                binding.sources.add(value)
+
+    def bound_sources(sources, resolved, *, follow_branches=False):
+        pending = list(sources)
+        seen = set()
+        while pending:
+            source = pending.pop()
+            if id(source) in seen or id(source) in unreachable:
+                continue
+            seen.add(id(source))
+            if isinstance(source, nodes.Name):
+                # Assignments bind the value visible when their RHS is evaluated.
+                pending.extend(bindings.get(id(source), {}).get(source.name, ()))
+            elif source in resolved:
+                pending.extend(resolved[source])
+            elif follow_branches and isinstance(source, nodes.CondExpr):
+                pending.extend((source.expr1, source.expr2))
+            elif follow_branches and isinstance(source, (nodes.And, nodes.Or)):
+                selected = value_branches.get(id(source)) if value_branches is not None else None
+                pending.extend((source.left, source.right) if selected is None else (selected,))
+            else:
+                yield source
+
+    def macro_targets(sources, resolved):
+        return {source for source in bound_sources(sources, resolved, follow_branches=True)
+                if isinstance(source, nodes.Macro)}
+
+    def record_macro_call(call, names):
+        if not isinstance(call.node, nodes.Name):
+            return
+        sources = names.get(call.node.name, ())
+        if not sources:
+            return
+        if active_macro is not None:
+            # Snapshot only frames inside this closure. Its inherited frames
+            # are supplied by the actual call, after any external rebinding.
+            _, owner_frames = closure_positions[id(active_macro)]
+            local_frames = {
+                id(frame): active_frame_names[id(frame)].copy()
+                for frame in lexical_frames[id(call)][len(owner_frames):] if id(frame) in active_frame_names
+            }
+            forwarded_calls.setdefault(id(active_macro), []).append((call, sources, local_frames))
+            return
+        pending = [(call, target, active_frame_names, {}) for target in macro_targets(sources, {})]
+        visited = set()
+        while pending:
+            invocation, macro, frames, resolved = pending.pop()
+            key = id(invocation), id(macro)
+            if key in visited:
+                continue
+            visited.add(key)
+            _, definition_frames = closure_positions[id(macro)]
+            defining_frame = definition_frames[-1]
+            definition = frames.get(id(defining_frame))
+            if definition is None or not any(frame is defining_frame for frame in lexical_frames[id(invocation)]):
+                continue
+            rebound, defaults = closure_bindings[id(macro)]
+            current = {binding: tuple(bound_sources(definition.get(name, ()), resolved))
+                       for name, binding in rebound.items()}
+            for binding, values in current.items():
+                binding.sources.update(values)
+            record_macro_defaults(invocation, defaults)
+            resolved = {**resolved, **current}
+            for forwarded, sources, local_frames in forwarded_calls.get(id(macro), ()):
+                callees = macro_targets(sources, resolved)
+                if callees:
+                    call_frames = {**frames, **local_frames}
+                    pending.extend((forwarded, callee, call_frames, resolved) for callee in callees)
+
     def visit(node, names, top=None):
-        nonlocal in_closure
+        if not lookup_inputs:
+            return visit_node(node, names, top)
+        frame = id(lexical_frames[id(node)][-1])
+        previous = active_frame_names.get(frame)
+        active_frame_names[frame] = names
+        try:
+            return visit_node(node, names, top)
+        finally:
+            if previous is None:
+                active_frame_names.pop(frame)
+            else:
+                active_frame_names[frame] = previous
+
+    def visit_node(node, names, top):
+        nonlocal in_closure, active_macro
         if in_closure:
             closure_nodes.add(id(node))
             if isinstance(node, nodes.Name) and node.ctx == "load" and None in names.get(node.name, external):
@@ -428,6 +591,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             bindings[id(node)] = names.copy()
         if isinstance(node, nodes.Call):
             calls.append(node)
+            if lookup_inputs:
+                record_macro_call(node, names)
         context = names if top is None else top
         if isinstance(node, nodes.If):
             outcomes = []
@@ -473,6 +638,8 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             visit(node.left, names, top)
             left = branch_value(node.left, names)
             short_circuit_on = isinstance(node, nodes.Or)
+            if value_branches is not None and left is not None:
+                value_branches[id(node)] = node.left if left is short_circuit_on else node.right
             if left is short_circuit_on:
                 unreachable.add(id(node.right))
             else:
@@ -495,6 +662,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
                 visit(value, names, top)
             targets = set().union(*(target_names(target) for target in node.targets))
             local = {**names, **dict.fromkeys(targets, unknown_local)}
+            if lookup_inputs:
+                local.update({target.name: frozenset({value}) for target, value in zip(node.targets, node.values)
+                              if isinstance(target, nodes.Name)})
             for child in node.body:
                 visit(child, local, context)
             return
@@ -503,21 +673,40 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             if isinstance(node, nodes.CallBlock):
                 visit(node.call, names, top)
             # The closure can run after captured names are reassigned.
-            # Keep their possible outer reads and avoid folding their values.
-            captured = {name: sources | external for name, sources in names.items()}
-            captured_context = {name: sources | external for name, sources in context.items()}
+            # Do not use an old assignment as a literal lookup argument.
+            rebound = {}
+            defaults = {}
+            if lookup_inputs:
+                position, frames = closure_positions[id(node)]
+                for name in set().union(*frames):
+                    write = next((frame[name] for frame in reversed(frames) if name in frame), -1)
+                    if write > position:
+                        rebound[name] = _LateMacroLookupBinding()
+                if isinstance(node, nodes.Macro):
+                    defaults = {
+                        node.args[index].name: (index, value, _LateMacroLookupBinding())
+                        for index, value in enumerate(node.defaults, len(node.args) - len(node.defaults))
+                    }
+                closure_bindings[id(node)] = rebound, defaults
+            deferred = {name: frozenset({binding}) for name, binding in rebound.items()}
+            captured = {**{name: sources | external for name, sources in names.items()}, **deferred}
+            captured_context = {**{name: sources | external for name, sources in context.items()}, **deferred}
             was_in_closure, in_closure = in_closure, True
+            previous_macro, active_macro = active_macro, None
             for default in node.defaults:
                 visit(default, captured, captured_context)
             parameters = {arg.name for arg in node.args} | {"caller", "kwargs", "varargs"}
             if isinstance(node, nodes.Macro):
                 parameters.add(node.name)
             local = {**captured, **dict.fromkeys(parameters, unknown_local)}
+            local.update({name: frozenset({binding}) for name, (_, _, binding) in defaults.items()})
+            active_macro = node if isinstance(node, nodes.Macro) else None
             for child in node.body:
                 visit(child, local, captured_context)
+            active_macro = previous_macro
             in_closure = was_in_closure
             if isinstance(node, nodes.Macro):
-                names[node.name] = unknown_local
+                names[node.name] = frozenset({node}) if lookup_inputs else unknown_local
             return
         elif isinstance(node, nodes.Block) and not node.scoped:
             local = context.copy()
@@ -526,8 +715,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             local = names.copy()
         for child in node.iter_child_nodes():
             visit(child, local, top if local is names else context)
-        if isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name) and isinstance(
-                node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const)):
+        if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
+                and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
+                     or lookup_inputs)):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -5685,7 +5875,7 @@ class Runtime:
                     "Encountered untrusted template or expression."
                 )
             if isinstance(result, str):
-                whole_template = re.match(r"^\s*\{\{.*\}\}\s*$", cond, re.S)
+                whole_template = _WHOLE_CONDITIONAL_TEMPLATE.match(cond)
                 boolean_text = result.strip().lower() in ("true", "false")
                 if whole_template and (modern or not boolean_text):
                     raise UntrustedConditional(
@@ -8887,10 +9077,7 @@ class Runtime:
                     return {"failed": True, "changed": False,
                             "msg": "%s is expected to be a string, but got %s instead"
                                    % (key, type(value))}
-            newline_sequence = args.get("newline_sequence", "\n")
-            wrong = ["\\n", "\\r", "\\r\\n"]
-            if newline_sequence in wrong:
-                newline_sequence = ["\n", "\r", "\r\n"][wrong.index(newline_sequence)]
+            newline_sequence = _template_newline_sequence(args)
             if args.get("state") is not None:
                 return {"failed": True, "changed": False,
                         "msg": "'state' cannot be specified on a template"}
@@ -10171,6 +10358,12 @@ def _template_task_only_args():
     if _core_at_least(2, 11):
         return _TEMPLATE_ONLY_ARGS
     return tuple(key for key in _TEMPLATE_ONLY_ARGS if key not in ("comment_start_string", "comment_end_string"))
+
+
+def _template_newline_sequence(args):
+    sequence = args.get("newline_sequence", "\n")
+    escaped = {"\\n": "\n", "\\r": "\r", "\\r\\n": "\r\n"}
+    return escaped.get(sequence, sequence) if isinstance(sequence, str) else sequence
 
 
 def _template_file_options(source, args, warn):
