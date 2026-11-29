@@ -2660,6 +2660,264 @@ def test_legacy_template_header_preserves_expression_formatting(tmp_path, expres
     assert output.read_bytes() == expected
 
 
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize(("source", "content"), [
+    ("{{ {omit: 'kept'} }}\n", b"{<<Omit>>: 'kept'}"),
+    (" {{ {omit: 'kept'} }}\n", b" {<<Omit>>: 'kept'}\n"),
+    ("prefix {{ [{omit_key: 'kept', '<<Omit>>': 'literal', '__omit_place_holder__ansiroll': 'text'}, omit_mapping] }}\n",
+     b"prefix [{<<Omit>>: 'kept', '<<Omit>>': 'literal', '__omit_place_holder__ansiroll': 'text'}, "
+     b"{'__omit_place_holder__ansiroll': 'text', <<Omit>>: 'aliased'}]\n"),
+])
+def test_template_file_preserves_omit_mapping_keys(tmp_path, source, content):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    omit_key: "{{ omit }}"
+    omit_mapping: "{{ {'__omit_place_holder__ansiroll': 'text', omit: 'aliased'} }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == content
+    output.unlink()
+    assert _ansiroll(path, tmp_path) == native
+    assert output.read_bytes() == content
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize(("delegated", "lazy"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("looped", [False, True])
+def test_template_file_can_look_up_an_omit_key_before_serialization(tmp_path, delegated, lazy, looped):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    play_alias: "{{ omit }}"
+    fixture: ready
+    alias_name: fixture
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      ignore_errors: "{{ omit }}"
+      notify: "{{ omit }}"
+      vars:
+        task_alias: "{{ omit }}"
+""" + ("        lazy_trigger: \"prefix {{ lookup('vars', alias_name) }}\"\n" if lazy else "")
+        + ("      delegate_to: localhost\n" if delegated else "")
+        + ("      loop: \"{{ [{omit: 'kept', '__omit_place_holder__ansiroll': 'literal'}] }}\"\n" if looped else ""),
+        {"sample.j2": "{{ (item if item is defined else {omit: 'kept'}).get(play_alias, 'missed') }} "
+                      "{{ {omit: 'kept'}.get(task_alias, 'missed') }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == b"kept kept"
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual == native
+    assert output.read_bytes() == b"kept kept"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("delegated,override", [(False, True), (True, False), (True, True)])
+def test_template_file_distinguishes_omit_override_from_magic_variable(tmp_path, delegated, override):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else "")
+        + ("      vars: {omit: '__omit_place_holder__ansiroll'}\n" if override else ""),
+        {"sample.j2": "prefix {{ {omit: 'value'} }}\n"})
+    output = tmp_path / "rendered.txt"
+    expected = b"prefix {'__omit_place_holder__ansiroll': 'value'}\n" if override else b"prefix {<<Omit>>: 'value'}\n"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == expected
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual == native
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("delegated", [False, True])
+def test_template_file_looks_up_an_omit_key_saved_by_set_fact(tmp_path, delegated):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        prior: "{{ {'__omit_place_holder__ansiroll': 'literal', '<<Omit>>': 'marker', omit: 'kept'} }}"
+    - assert:
+        that: "prior[omit] == 'kept'"
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+""" + ("      delegate_to: localhost\n" if delegated else ""),
+        {"sample.j2": "{{ prior[omit] }} {{ prior['<<Omit>>'] }} {{ prior['__omit_place_holder__ansiroll'] }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == b"kept marker literal"
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
+    assert actual[1] == native[1]
+    assert output.read_bytes() == b"kept marker literal"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_delegated_template_looks_up_omit_keys_saved_by_a_loop(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: fixture}
+      loop: "{{ [{omit: 'kept'}, {'__omit_place_holder__ansiroll': 'literal'}] }}"
+      register: saved
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ saved.results[0].item.get(omit, 'missing') }} "
+                   "{{ saved.results[1].item['__omit_place_holder__ansiroll'] }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_bytes() == b"kept literal"
+    output.unlink()
+    actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
+    assert actual[1] == native[1]
+    assert output.read_bytes() == b"kept literal"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_strategy_dynamic_inventory_keeps_omit_keys_from_ordinary_task_expression(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - add_host:
+        name: added
+        ansible_connection: local
+        mapping: "{{ {omit: 'kept', '__omit_place_holder__ansiroll': 'literal'} }}"
+      register: saved
+    - assert:
+        that:
+          - saved.add_host.host_vars.mapping[omit] == 'kept'
+          - saved.add_host.host_vars.mapping['__omit_place_holder__ansiroll'] == 'literal'
+- hosts: added
+  gather_facts: false
+  tasks:
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['__omit_place_holder__ansiroll'] == 'literal'
+- hosts: added
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['__omit_place_holder__ansiroll'] == 'literal'
+""")
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        proc = _ansible(path, tmp_path, strategy=strategy, raw=True)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_modern_debug_var_registers_omit_as_display_text(tmp_path, use_strategy):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {var: omit}
+      register: saved
+    - assert:
+        that:
+          - saved.omit is string
+          - saved.omit == '<<Omit>>'
+""")
+    native = _ansible(path, tmp_path, raw=True)
+    assert native.returncode == 0, native.stdout + native.stderr
+    if use_strategy:
+        actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    else:
+        actual = _ansiroll(path, tmp_path, raw=True)
+    assert actual.returncode == 0, actual.stdout + actual.stderr
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_cacheable_omit_key_survives_jsonfile_in_live_facts(tmp_path, monkeypatch):
+    cache = tmp_path / "facts"
+    cache.mkdir()
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN", "jsonfile")
+    monkeypatch.setenv("ANSIBLE_CACHE_PLUGIN_CONNECTION", str(cache))
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        ordinary: first
+        cacheable: true
+    - set_fact:
+        mapping: "{{ {omit: 'kept', '<<Omit>>': 'literal'} }}"
+        ordinary: second
+        cacheable: true
+    - set_fact:
+        next_fact: third
+        cacheable: true
+- hosts: localhost
+  gather_facts: false
+  tasks: &checks
+    - assert:
+        that:
+          - mapping[omit] == 'kept'
+          - mapping['<<Omit>>'] == 'literal'
+          - ordinary == 'second'
+          - next_fact == 'third'
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks: *checks
+""")
+    proc = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "jsonfile cannot persist facts containing omit keys" in proc.stderr
+    cached, = cache.iterdir()
+    data = json.loads(cached.read_text())
+    if "__payload__" in data:
+        data = json.loads(data["__payload__"])
+    assert data == {"ordinary": "second", "next_fact": "third"}
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+def test_delegated_template_does_not_replace_undefined_omit_override(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      vars:
+        omit: "{{ missing_variable }}"
+""", {"sample.j2": "{{ {omit: 'value'} }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("original")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "original"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "original"
+
+
 def test_template_file_newline_mode_does_not_affect_later_expressions():
     from ansiroll.runtime import Runtime
 
