@@ -10275,73 +10275,95 @@ _SYNCHRONIZE_VARS = frozenset((
 ))
 
 
-def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths, on_bad_key):
-    try:
-        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
-                                        on_bad_key)
-    except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
-        errors.append((path, str(error)))
-    except jinja2.UndefinedError as error:
-        if error.__cause__ is None:
-            undefined.append(path)
-        else:
-            # Native Ansible chains a deferred template error to its cause.
-            errors.append((path, str(error.__cause__)))
-    except Exception as error:
-        errors.append((path, "%s: %s" % (type(error).__name__, error)))
-    return None
-
-
-def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
+def _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=None, unsafe_paths=None,
                              on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
-    if isinstance(value, _UnavailableControllerVault):
-        errors.append((path, _CONTROLLER_VAULT_ERROR))
-        return None
-    if isinstance(value, (dict, _RawSnapshotMapping)):
-        keys = list(value)
-        native_text_type = scalars[2] if scalars is not None else None
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
-               and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
-            wire_keys = keys
+    def prepare(value, path):
+        if isinstance(value, _UnavailableControllerVault):
+            errors.append((path, _CONTROLLER_VAULT_ERROR))
+            return None, None
+        if isinstance(value, (dict, _RawSnapshotMapping)):
+            keys = list(value)
+            native_text_type = scalars[2] if scalars is not None else None
+            if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+                   and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
+                wire_keys = keys
+            else:
+                # Index this mapping on the wire so 8080 and '8080' never collide.
+                encoded_keys = []
+                supported_keys = []
+                for key in keys:
+                    try:
+                        encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
+                    except (TypeError, ValueError):
+                        if on_bad_key is None:
+                            raise
+                        on_bad_key()
+                        continue
+                    encoded_keys.append(encoded)
+                    supported_keys.append(key)
+                keys = supported_keys
+                wire_keys = [str(index) for index in range(len(keys))]
+                if keys:
+                    mapping_keys.append((path, encoded_keys))
+            return {}, zip(wire_keys, keys)
+        if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
+            indices = range(len(value))
+            return [None] * len(indices), zip(indices, indices)
+        value = _fail_on_undef(value)
+        if scalars is not None:
+            paths, scalar_types, native_text_type = scalars
+            if native_text_type is not None and isinstance(value, native_text_type):
+                marker = _wire_mapping_key(value, native_text_type)
+                paths.append((path, marker))
+                return marker["native_text"][0], None
+            if isinstance(value, scalar_types):
+                paths.append((path, _encode_delegated_key(value)))
+                return None, None
+        if unsafe_paths is not None and _needs_template_literal_marker(value):
+            unsafe_paths.append(path)
+        return value, None
+
+    result, children = prepare(value, ())
+    if children is None:
+        return result
+    active = {id(value)}
+    stack = [(value, (), result, children)]
+    depth_limit = sys.getrecursionlimit()
+    # Preserve depth-first resolution without consuming Python stack frames
+    # for each nesting level in an otherwise JSON-compatible binding.
+    while stack:
+        source, path, encoded, children = stack[-1]
+        for wire_key, key in children:
+            member_path = (*path, wire_key)
+            member, descendants = None, None
+            try:
+                # A lazy view can create a fresh wrapper each time a cycle is read.
+                if len(stack) >= depth_limit:
+                    raise RecursionError("maximum recursion depth exceeded")
+                value = source[key]
+                if id(value) in active:
+                    raise ValueError("Circular reference detected")
+                member, descendants = prepare(value, member_path)
+            except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
+                errors.append((member_path, str(error)))
+            except jinja2.UndefinedError as error:
+                if error.__cause__ is None:
+                    undefined.append(member_path)
+                else:
+                    # Native Ansible chains a deferred template error to its cause.
+                    errors.append((member_path, str(error.__cause__)))
+            except Exception as error:
+                errors.append((member_path, "%s: %s" % (type(error).__name__, error)))
+            encoded[wire_key] = member
+            if descendants is not None:
+                active.add(id(value))
+                stack.append((value, member_path, member, descendants))
+                break
         else:
-            # Index this mapping on the wire so 8080 and '8080' never collide.
-            encoded_keys = []
-            supported_keys = []
-            for key in keys:
-                try:
-                    encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
-                except (TypeError, ValueError):
-                    if on_bad_key is None:
-                        raise
-                    on_bad_key()
-                    continue
-                encoded_keys.append(encoded)
-                supported_keys.append(key)
-            keys = supported_keys
-            wire_keys = [str(index) for index in range(len(keys))]
-            if keys:
-                mapping_keys.append((path, encoded_keys))
-        return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
-                                                    (*path, wire_key), scalars, unsafe_paths, on_bad_key)
-                for wire_key, key in zip(wire_keys, keys)}
-    if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
-        return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
-                                          (*path, index), scalars, unsafe_paths, on_bad_key)
-                for index in range(len(value))]
-    value = _fail_on_undef(value)
-    if scalars is not None:
-        paths, scalar_types, native_text_type = scalars
-        if native_text_type is not None and isinstance(value, native_text_type):
-            marker = _wire_mapping_key(value, native_text_type)
-            paths.append((path, marker))
-            return marker["native_text"][0]
-        if isinstance(value, scalar_types):
-            paths.append((path, _encode_delegated_key(value)))
-            return None
-    if unsafe_paths is not None and _needs_template_literal_marker(value):
-        unsafe_paths.append(path)
-    return value
+            active.remove(id(source))
+            stack.pop()
+    return result
 
 
 class _LegacyDatetimeKey:

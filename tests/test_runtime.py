@@ -2200,6 +2200,33 @@ def test_delegated_template_keeps_ordinary_result_text_on_json_path():
     assert metadata["protected"]["unsafe_paths"] == [("files", 0, "path")]
 
 
+@pytest.mark.parametrize("native_text", [False, True])
+def test_delegated_template_keeps_deep_sibling_with_literal_marker(native_text):
+    from ansiroll import runtime
+
+    nested = "leaf"
+    for _ in range(600):
+        nested = [nested]
+    literal = runtime._UnsafeText("{{ fixture }}")
+    value = {"data": nested, "literal": literal, "mixed": {1: False, "1": 17}}
+    metadata = {}
+    sent = runtime._delegate_vars({"result": value}, template_metadata=metadata,
+                                  template_native_text=native_text)
+    packed = metadata["result"]
+    assert packed["unsafe_paths"] == [("literal",)]
+    assert packed["mapping_keys"] == [[["mixed"], [1, "1"]]]
+    assert not packed.get("errors")
+    restored = runtime._restore_delegated_mapping_keys(sent["result"], packed["mapping_keys"])
+    assert restored["mixed"] == {1: False, "1": 17}
+    assert restored["literal"] == "{{ fixture }}"
+    branch = restored["data"]
+    for _ in range(600):
+        assert len(branch) == 1
+        branch = branch[0]
+    assert branch == "leaf"
+    assert value["literal"] is literal
+
+
 def test_delegated_template_scans_shared_registered_result_once(monkeypatch):
     from ansiroll import runtime
 
