@@ -9475,6 +9475,11 @@ def test_skipped_include_loop_register_and_recap(tmp_path, runner, all_skipped):
 """.replace("FIRST_SKIPPED", "true" if all_skipped else "false").replace(
         "EXPECTED", "true" if aggregate_skipped else "false").replace(
         "MESSAGE", "All items skipped" if aggregate_skipped else "All items completed")
+    if _core_version() < (2, 15):
+        playbook += "          - selected.results[1].false_condition is undefined\n"
+    else:
+        expected_condition = "false" if all_skipped else "'item == 1'"
+        playbook += f"          - selected.results[1].false_condition == {expected_condition}\n"
     if all_skipped and legacy:
         playbook += """\
           - selected.skipped is undefined

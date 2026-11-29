@@ -6446,7 +6446,8 @@ class Runtime:
             # Core 2.21 installs the register projection once. Later item
             # bindings can shadow it during label and break_when evaluation.
             project_register = register and (not unified_results or i == 0 or register not in loop_vars)
-            if label_source or (unified_results and project_register and register == loop_var):
+            projected_default_label = unified_results and project_register and register == loop_var
+            if label_source or projected_default_label:
                 label_ctx = self._loop_control_template_context(ctx)
                 # On 2.19 and 2.20, a successful include labels the item using
                 # the variable snapshot from before the current result.
@@ -6518,7 +6519,9 @@ class Runtime:
                     item_diagnostic, label_diagnostic, break_diagnostic)):
                 if presentation is reported:
                     presentation = _LoopItemResult(reported, reported.extended)
-                item_diagnostics.append((presentation, item_diagnostic, label_diagnostic, break_diagnostic))
+                default_label_has_diagnostic = projected_default_label and not label_source and item_diagnostic is not None
+                item_diagnostics.append((presentation, item_diagnostic, label_diagnostic, break_diagnostic,
+                                         default_label_has_diagnostic))
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars, label if not unified_results or label is not None
@@ -6536,6 +6539,7 @@ class Runtime:
             if (metadata_flags[0] or carries_register) and (aggregate_no_log or unchecked_items):
                 private_neighbors = True
             hide_labels = label_source and private_neighbors
+            hidden_label = "(label censored due to no_log)"
             hidden_item_error = "Include item failed: details censored due to no_log"
             hidden_label_error = "Failed to template loop_control label: details censored due to no_log"
             hidden_break_error = "Failed to evaluate break_when: details censored due to no_log"
@@ -6544,11 +6548,13 @@ class Runtime:
                 # item's provenance. Keep child labels and mask callback output.
                 for (_, _, presentation, hidden), registered in zip(results, registered_items):
                     if not hidden and presentation is not registered and "_ansible_item_label" in presentation:
-                        presentation["_ansible_item_label"] = "(label censored due to no_log)"
+                        presentation["_ansible_item_label"] = hidden_label
             # A public item can read the previous register or extended loop
             # metadata. Redact diagnostics on its callback copy.
-            for presentation, item_error, label_error, break_error in item_diagnostics:
+            for presentation, item_error, label_error, break_error, default_label_has_diagnostic in item_diagnostics:
                 if private_neighbors:
+                    if default_label_has_diagnostic:
+                        presentation["_ansible_item_label"] = hidden_label
                     if item_error is not None and presentation.get("msg") is item_error:
                         presentation["msg"] = hidden_item_error
                     if break_error is not None and presentation.get("break_when_result") is break_error:
@@ -7311,7 +7317,8 @@ class Runtime:
             for condition in self._when_of(task):
                 if not self.when((condition,), ctx):
                     skipped = self._conditional_skip()
-                    if task.get("type") == "include" and task.get("loop") is not None:
+                    if (task.get("type") == "include" and task.get("loop") is not None
+                            and _core_at_least(2, 15)):
                         if isinstance(condition, dict) and "__ansiroll_trusted_condition__" in condition:
                             condition = condition["__ansiroll_trusted_condition__"]
                         skipped["false_condition"] = condition

@@ -3781,6 +3781,43 @@ def test_include_loop_item_failure_censors_protected_register_diagnostic(monkeyp
         assert failed_item["result"]["msg"] == raw_message
 
 
+@pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
+def test_include_default_register_label_redacts_mocked_diagnostic(monkeypatch, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    gate = Runtime._task_gate
+    diagnostic = "synthetic protected diagnostic"
+
+    def mocked_gate(self, node, ctx):
+        if node.get("file") == "fixture.yml" and ctx["item"] == "first":
+            return {"failed": True, "changed": False, "msg": diagnostic}, True
+        return gate(self, node, ctx)
+
+    monkeypatch.setattr(Runtime, "_task_gate", mocked_gate)
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="item", ignore_errors=True, loop=["first", "second"], loop_extended=True,
+        no_log=no_log, tasks=[
+            _task("2", "check child scope", "assert", args={
+                "that": ["item == 'second'", "ansible_loop.previtem == 'first'"],
+            }),
+        ],
+    )
+    rt, frames = run([include])
+    assert not rt.failed
+    public = next(frame["result"] for frame in frames if frame["status"] == "failed" and frame["is_item"])
+    assert rt.vars["item"]["results"][0]["msg"] == diagnostic
+    aggregate = next(frame for frame in by_name(frames, "include") if not frame["is_item"])
+    assert aggregate["include_register"]["value"]["results"][0]["msg"] == diagnostic
+    if no_log:
+        assert diagnostic not in repr(public)
+        assert public["_ansible_item_label"] == "(label censored due to no_log)"
+    else:
+        assert public["_ansible_item_label"]["msg"] == diagnostic
+    assert by_name(frames, "check child scope")[0]["status"] == "ok"
+
+
 @pytest.mark.parametrize("version", ["2.20.11", "2.21.1"])
 @pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
 def test_include_loop_break_when_censors_private_neighbor_without_label(monkeypatch, capsys, version, no_log):
