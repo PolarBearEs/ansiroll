@@ -807,6 +807,45 @@ def test_legacy_setup_config_lookup_skips_a_missing_setting(tmp_path):
     assert recap[3] == "0"
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.16"),
+                    reason="legacy setup with plugin config origins")
+def test_legacy_setup_replays_scoped_config_with_origin(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    ansible_remote_tmp: REMOTE_TMP
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if query('config', 'remote_tmp', plugin_type='shell', plugin_name='sh',
+                            show_origin=true)[0][0] == ansible_remote_tmp
+           and query('config', 'remote_tmp', plugin_type='shell', plugin_name='sh',
+                     show_origin=true)[0][1] == 'var: ansible_remote_tmp'
+           and query('config', 'remote_tmp', on_missing='skip') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("REMOTE_TMP", json.dumps(str(tmp_path / "remote-tmp"))))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.13"),
+                    reason="legacy setup with env lookup defaults")
+@pytest.mark.parametrize("fail_on_undefined", [True, False])
+def test_legacy_setup_env_undefined_default_raises_before_comparison(tmp_path, monkeypatch, fail_on_undefined):
+    monkeypatch.delenv("ANSIROLL_ABSENT_SETUP_ENV", raising=False)
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", str(fail_on_undefined))
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ query('env', 'ANSIROLL_ABSENT_SETUP_ENV', default=undef(), errors='ignore') is none }}"
+  tasks: []
+""")
+    assert recap[3] == ("1" if fail_on_undefined else "0")
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
 def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     _, recap = _assert_parity(tmp_path, """
