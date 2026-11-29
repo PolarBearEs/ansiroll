@@ -6163,6 +6163,7 @@ class Runtime:
                 loop_item = self._loop_item(loop_node, items, i, base_ctx,
                                             metadata_flags=metadata_flags, loop_var=loop_var)
                 loop_vars = loop_item.variables()
+                result_vars = loop_item.variables(for_result=True) if unified_results else loop_vars
             except (jinja2.UndefinedError, TypeError) as ex:
                 failed_no_log, _ = self._resolve_task_no_log(node, base_ctx)
                 legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)},
@@ -6197,12 +6198,12 @@ class Runtime:
                 result.setdefault("failed", False)
             else:
                 result.update(loop_vars)
-            label = loop_vars[loop_var] if loop_var == loop_node.get("index_var") else item
+            label = loop_vars[loop_var] if unified_results or loop_var == loop_node.get("index_var") else item
             valid_label = True
             # Core 2.21 installs the register projection once. Later item
             # bindings can shadow it during label and break_when evaluation.
             project_register = register and (not unified_results or i == 0 or register not in loop_vars)
-            if label_source:
+            if label_source or (unified_results and project_register and register == loop_var):
                 label_ctx = self._loop_control_template_context(ctx)
                 # On 2.19 and 2.20, a successful include labels the item using
                 # the variable snapshot from before the current result.
@@ -6210,9 +6211,13 @@ class Runtime:
                               and not _result_failed(result) and not result.get("skipped"))
                 if carries_register and project_register and not uses_prior:
                     label_ctx[register] = self._include_item_register(
-                        node, result, loop_vars, include_args, shared_items=shared_register_items)
+                        node, result, result_vars, include_args, shared_items=shared_register_items)
+                if unified_results:
+                    label = label_ctx[loop_var]
+            if label_source:
                 try:
-                    label = _fail_on_undef(self.template(label_source, label_ctx, strict=True, comment_only=True))
+                    rendered = _fail_on_undef(self.template(label_source, label_ctx, strict=True, comment_only=True))
+                    label = self._finalize_loop_label(rendered) if unified_results else rendered
                 except Exception as ex:
                     valid_label = False
                     if unified_results:
@@ -6232,7 +6237,7 @@ class Runtime:
                 break_ctx = dict(ctx)
                 if project_register:
                     break_ctx[register] = self._include_item_register(
-                        node, result, loop_vars, include_args, label_fields, shared_items=shared_register_items)
+                        node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
@@ -6247,14 +6252,15 @@ class Runtime:
             ignore_loop = ignore_loop or ignored
             if _result_failed(result):
                 failed_items_ignored = failed_items_ignored and ignored
-            reported = _LoopItemResult({**result, **loop_vars}, loop_item.extended)
+            reported = _LoopItemResult({**result, **result_vars}, loop_item.extended)
             registered_items.append(reported)
             if carries_register:
                 base_ctx[register] = self._include_item_register(
-                    node, result, loop_vars, include_args, label_fields, shared_items=shared_register_items)
+                    node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
             presentation = (
                 _LoopItemResult({**reported, "_ansible_item_label": label}, reported.extended)
-                if label_source and (not unified_results or label is not None) else reported
+                if (label_source or (unified_results and label is not item))
+                and (not unified_results or label is not None) else reported
             )
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
@@ -6363,7 +6369,7 @@ class Runtime:
         rendered["apply"] = {**rendered.get("apply", {}), **resolved}
         return _setup_omit(rendered)
 
-    def _include_item_register(self, node, result, loop_vars, include_args, label_fields=None, *, shared_items=None):
+    def _include_item_register(self, node, result, result_vars, include_args, label_fields=None, *, shared_items=None):
         item_result = dict(result)
         modern_result = _core_at_least(2, 21)
         if modern_result or node.get("action") == "include_role":
@@ -6376,11 +6382,11 @@ class Runtime:
             item_result["include_args"] = include_args
             item_result.pop("changed", None)
         memo = dict(shared_items) if shared_items is not None else None
-        registered = _registered_result(node, {**item_result, **loop_vars, **(label_fields or {})}, memo=memo)
+        registered = _registered_result(node, {**item_result, **result_vars, **(label_fields or {})}, memo=memo)
         if shared_items is not None and not shared_items:
             # Retain only the common sanitized allitems list. The rest of
             # each projection describes the current item and has its own memo.
-            identity = id(loop_vars["ansible_loop"]["allitems"])
+            identity = id(result_vars["ansible_loop"]["allitems"])
             shared_items[identity] = memo[identity]
         return registered
 
@@ -7093,6 +7099,12 @@ class Runtime:
         ctx[_LOOP_CONTROL_TEMPLATE] = True
         return ctx
 
+    @staticmethod
+    def _finalize_loop_label(label):
+        if _core_at_least(2, 21) and (isinstance(label, _Omit) or label is _KEYWORD_OMIT):
+            raise ValueError("A template was resolved to an Omit scalar.")
+        return _setup_omit(label) if _core_at_least(2, 19) else label
+
     def _run_loop(self, task, items, base_ctx, become=False, notifications=None, *, rescue_overrides=None):
         agg = {"changed": False, "failed": False, "msg": "All items completed"}
         item_results = []
@@ -7167,13 +7179,10 @@ class Runtime:
                     if task.get("register"):
                         label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
-                        loop_label = _fail_on_undef(self.template(
+                        rendered = _fail_on_undef(self.template(
                             label_source, label_ctx, strict=modern_labels, comment_only=True
                         ))
-                        if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
-                            raise ValueError("A template was resolved to an Omit scalar.")
-                        if _core_at_least(2, 19):
-                            loop_label = _setup_omit(loop_label)
+                        loop_label = self._finalize_loop_label(rendered)
                         if not modern_labels:
                             res["_ansible_item_label"] = loop_label
                     except Exception as ex:

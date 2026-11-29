@@ -8895,14 +8895,18 @@ def test_expanded_include_loop_matches_undefined_label_behavior(tmp_path, runner
         assert re.search(r"Failed to template loop_control[. ]label", proc.stdout + proc.stderr)
 
 
-@pytest.mark.parametrize("case", ["invocation", "previous-label", "current-binding", "legacy-error", "default", "null"])
+@pytest.mark.parametrize("case", [
+    "invocation", "previous-label", "current-binding", "legacy-error", "default", "null",
+    "null-item", "default-current", "omit-current", "omit-list",
+])
 def test_expanded_include_loop_label_and_register_context(tmp_path, case):
     from ansiroll.loader import _core_version
 
     version = _core_version()
     if (case == "invocation" and version != (2, 17)
             or case == "previous-label" and version not in ((2, 19), (2, 20))
-            or case in ("current-binding", "null") and version < (2, 21)
+            or case in ("current-binding", "null", "null-item", "default-current", "omit-current", "omit-list")
+            and version < (2, 21)
             or case == "legacy-error" and version >= (2, 21)):
         pytest.skip("checks version-specific loop behavior")
     child = tmp_path / "child.yml"
@@ -8926,6 +8930,29 @@ def test_expanded_include_loop_label_and_register_context(tmp_path, case):
   loop_control: {label: outer-label}
 """
         expected = ["selected=inner label=" + ("outer-label" if case == "null" else "inner")]
+    elif case == "null-item":
+        child.write_text('- debug: {msg: "processed={{ item | default(\'null\', true) }}"}\n')
+        tasks = """- include_tasks: child.yml
+  loop: [null, 1]
+  register: out
+  when: item is none or out.item is undefined
+- assert: {that: 'out.results[0].item is undefined'}
+"""
+        expected = ["processed=null", "processed=1"]
+    elif case in ("default-current", "omit-current", "omit-list"):
+        child.write_text('- debug: {msg: "processed={{ item }} label={{ \'projection\' '
+                         'if _ansible_item_label is mapping else _ansible_item_label }}"}\n')
+        tasks = """- include_tasks: child.yml
+  loop: [1, 2]
+  register: item
+"""
+        if case == "omit-list":
+            tasks += "  loop_control: {label: '{{ [omit, item.item if item is mapping else item] }}'}\n"
+            expected = ["processed=1 label=[1]", "processed=2 label=[2]"]
+        else:
+            if case == "omit-current":
+                tasks += "  loop_control: {label: '{{ omit }}'}\n"
+            expected = ["processed=1 label=projection", "processed=2 label=2"]
     else:
         child.write_text('- debug: {msg: "processed={{ item }} label={{ _ansible_item_label }}"}\n')
         if case == "previous-label":
