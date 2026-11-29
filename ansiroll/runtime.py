@@ -4428,21 +4428,28 @@ def _file_undefined(value):
     return value
 
 
-def _file_update_pairs(mapping, source):
+def _file_update_source(mapping, source):
     # Dict update consumes positional entries one at a time. A self-reference
     # sees the entries already applied, unlike keyword arguments.
     if isinstance(source, dict) and type(source).__iter__ is dict.__iter__:
+        if not any(value is mapping for value in dict.values(source)):
+            # Native dict-to-dict updates can reuse stored hashes.
+            return source
         pairs = dict.items(source)
     elif hasattr(source, "keys"):
         pairs = ((key, source[key]) for key in list(source.keys()))
     else:
         pairs = source
-    for pair in pairs:
-        members = tuple(pair)
-        if len(members) == 2 and members[1] is mapping:
-            yield members[0], mapping.copy()
-        else:
-            yield members
+
+    def update_pairs():
+        for pair in pairs:
+            members = tuple(pair)
+            if len(members) == 2 and members[1] is mapping:
+                yield members[0], mapping.copy()
+            else:
+                yield members
+
+    return update_pairs()
 
 
 class _FileContext(_AnsirollContext):
@@ -4464,7 +4471,7 @@ class _FileContext(_AnsirollContext):
                 mapping = __obj.__self__
                 if __obj.__name__ == "update" and len(args) <= 1:
                     if args and args[0] is not mapping:
-                        args = (_file_update_pairs(mapping, args[0]),)
+                        args = (_file_update_source(mapping, args[0]),)
                     if any(value is mapping for value in kwargs.values()):
                         snapshot = mapping.copy()
                         kwargs = {key: snapshot if value is mapping else value for key, value in kwargs.items()}

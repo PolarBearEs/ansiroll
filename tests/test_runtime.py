@@ -1795,6 +1795,30 @@ def test_modern_file_update_does_not_retry_a_pair_that_raises_type_error(monkeyp
     assert pair.attempts == 1
 
 
+def test_modern_file_update_reuses_native_dict_key_hashes(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    templater = Runtime({}, "", {}).templater
+
+    class Key:
+        calls = 0
+
+        def __hash__(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise TypeError("key cannot be hashed twice")
+            return 42
+
+    key = Key()
+    source = {key: "stored"}
+    templater.env.globals["fixture_source"] = lambda: source
+    assert templater.render_string(
+        "{% set data = {} %}{% set _ = data.update(fixture_source()) %}{{ data.values() | first }}",
+        {}, file_newline="\n") == "stored"
+    assert key.calls == 1
+
+
 def test_modern_file_dump_object_accepts_error_markers(monkeypatch):
     from ansiroll import runtime
 
