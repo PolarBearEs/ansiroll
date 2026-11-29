@@ -10244,8 +10244,12 @@ def _chan_send(out_fd, obj):
         view = view[written:]
 
 
+def _needs_template_literal_marker(value):
+    return isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True)
+
+
 def _delegate_template_value(value):
-    if isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
+    if _needs_template_literal_marker(value):
         return {"__ansiroll_unsafe__": str(value)}
     if isinstance(value, (dict, _RawSnapshotMapping)):
         return {key: _delegate_template_value(item) for key, item in value.items()}
@@ -10335,7 +10339,7 @@ def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), sc
         if isinstance(value, scalar_types):
             paths.append((path, _encode_delegated_key(value)))
             return None
-    if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
+    if unsafe_paths is not None and _needs_template_literal_marker(value):
         unsafe_paths.append(path)
     return value
 
@@ -10434,17 +10438,18 @@ def _contains_typed_mapping_keys(value):
     return False
 
 
-def _contains_wire_types(value, scalar_types):
+def _contains_wire_types(value, scalar_types=(), *, template_literals=False):
     pending = [value]
     seen = set()
     while pending:
         member = pending.pop()
-        if isinstance(member, scalar_types):
+        if isinstance(member, scalar_types) or (template_literals and _needs_template_literal_marker(member)):
             return True
         if isinstance(member, (dict, list, tuple)) and id(member) not in seen:
             seen.add(id(member))
             if isinstance(member, dict):
-                pending.extend(dict.keys(member))
+                if scalar_types:
+                    pending.extend(dict.keys(member))
                 pending.extend(dict.values(member))
             elif isinstance(member, list):
                 pending.extend(list.__iter__(member))
@@ -10795,7 +10800,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             # Direct task bindings, including loop items, can already be
             # resolved. JSON alone would discard their literal markers.
             literal_data = (template_metadata is not None and not eager_snapshot
-                            and _contains_wire_types(value, _NO_TEMPLATE))
+                            and _contains_wire_types(value, template_literals=True))
             if eager_snapshot and not unavailable_vault:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot

@@ -2183,6 +2183,23 @@ def test_delegated_template_alias_uses_agent_filters():
     assert sent["sequence"] == ["TASK"]
 
 
+
+def test_delegated_template_keeps_ordinary_result_text_on_json_path():
+    from ansiroll.runtime import _delegate_vars, _registered_result
+
+    rt = Runtime({}, "", {})
+    task = {"action": "find"}
+    files = [{"path": "fixture-%d" % index} for index in range(30)]
+    result = _registered_result(task, {"files": files})
+    protected = _registered_result(task, {"files": [{"path": "{{ 6 * 7 }}"}]})
+    metadata = {}
+    values = _delegate_vars({"result": result, "protected": protected}, rt.templater,
+                            template_metadata=metadata)
+    assert values["result"] == {"files": files}
+    assert set(metadata) == {"protected"}
+    assert metadata["protected"]["unsafe_paths"] == [("files", 0, "path")]
+
+
 def test_delegation_resolves_selected_action_variables():
     from ansiroll.runtime import _delegate_vars
 
