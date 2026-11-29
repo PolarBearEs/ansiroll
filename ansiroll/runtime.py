@@ -10635,8 +10635,12 @@ def _chan_send(out_fd, obj):
         view = view[written:]
 
 
+def _needs_template_literal_marker(value):
+    return isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True)
+
+
 def _delegate_template_value(value):
-    if isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
+    if _needs_template_literal_marker(value):
         return {"__ansiroll_unsafe__": str(value)}
     if isinstance(value, (dict, _RawSnapshotMapping)):
         return {key: _delegate_template_value(item) for key, item in value.items()}
@@ -10662,73 +10666,155 @@ _SYNCHRONIZE_VARS = frozenset((
 ))
 
 
-def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path, scalars, unsafe_paths, on_bad_key):
-    try:
-        return _delegate_fallback_value(value[key], undefined, errors, mapping_keys, path, scalars, unsafe_paths,
-                                        on_bad_key)
-    except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
-        errors.append((path, str(error)))
-    except jinja2.UndefinedError as error:
-        if error.__cause__ is None:
-            undefined.append(path)
+# Packed values can sit inside a result frame, private_result, and loop_allitems.
+_WIRE_VALUE_ENVELOPE_DEPTH = 4
+# Bound capability probes even on a codec with no recursion guard.
+_WIRE_DEPTH_PROBE_LIMIT = 65536
+
+
+def _json_wire_depth(requested, *, decode_only=False):
+    """Find a supported container depth using the channel's JSON codec."""
+    def supported(depth):
+        try:
+            if decode_only:
+                wire = '{"x":' * depth + "null" + "}" * depth
+            else:
+                nested = None
+                for _ in range(depth):
+                    nested = {"x": nested}
+                wire = json.dumps(nested, default=str)
+            json.loads(wire)
+        except RecursionError:
+            return False
+        return True
+
+    if supported(requested):
+        return requested
+    low, high = 0, requested
+    while high - low > 1:
+        depth = (low + high) // 2
+        if supported(depth):
+            low = depth
         else:
-            # Native Ansible chains a deferred template error to its cause.
-            errors.append((path, str(error.__cause__)))
-    except Exception as error:
-        errors.append((path, "%s: %s" % (type(error).__name__, error)))
-    return None
+            high = depth
+    return low
 
 
-def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
-                             on_bad_key=None):
+def _json_wire_receive_depth():
+    # The controller can run under a different interpreter from its agent.
+    requested = max(1, min(sys.getrecursionlimit(), _WIRE_DEPTH_PROBE_LIMIT))
+    while True:
+        depth = _json_wire_depth(requested, decode_only=True)
+        if depth < requested or depth == _WIRE_DEPTH_PROBE_LIMIT:
+            return depth
+        requested = min(requested * 2, _WIRE_DEPTH_PROBE_LIMIT)
+
+
+def _delegate_fallback_value(value, undefined, errors, mapping_keys, scalars=None, unsafe_paths=None,
+                             on_bad_key=None, *, envelope_depth=_WIRE_VALUE_ENVELOPE_DEPTH):
     """Keep each member's position and classify failures at its own path."""
-    if isinstance(value, _UnavailableControllerVault):
-        errors.append((path, _CONTROLLER_VAULT_ERROR))
-        return None
-    if isinstance(value, (dict, _RawSnapshotMapping)):
-        keys = list(value)
-        native_text_type = scalars[2] if scalars is not None else None
-        if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
-               and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
-            wire_keys = keys
+    peer_depth = globals().get("_INJECTED_WIRE_RECEIVE_DEPTH", _WIRE_DEPTH_PROBE_LIMIT)
+    depth_limit = max(1, min(512, sys.getrecursionlimit() // 2, peer_depth - envelope_depth))
+    depth_verified = False
+    path = []
+
+    def prepare(value):
+        nonlocal depth_limit, depth_verified
+        mapping = isinstance(value, (dict, _RawSnapshotMapping))
+        sequence = not mapping and isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList))
+        if (mapping or sequence) and len(path) >= depth_limit:
+            if not depth_verified:
+                requested = min(2 * depth_limit + envelope_depth, peer_depth)
+                supported = _json_wire_depth(requested)
+                depth_verified = supported < requested or requested == peer_depth
+                depth_limit = max(1, supported - envelope_depth)
+            if len(path) >= depth_limit:
+                # Some lazy cycles yield distinct wrappers on each access.
+                raise RecursionError("JSON wire nesting limit exceeded")
+        if isinstance(value, _UnavailableControllerVault):
+            errors.append((tuple(path), _CONTROLLER_VAULT_ERROR))
+            return None, None
+        if mapping:
+            keys = list(value)
+            native_text_type = scalars[2] if scalars is not None else None
+            if all(isinstance(key, str) and not isinstance(key, _FactKeyTemplate)
+                   and (native_text_type is None or not isinstance(key, native_text_type)) for key in keys):
+                wire_keys = keys
+            else:
+                # Index this mapping on the wire so 8080 and '8080' never collide.
+                encoded_keys = []
+                supported_keys = []
+                for key in keys:
+                    try:
+                        encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
+                    except (TypeError, ValueError):
+                        if on_bad_key is None:
+                            raise
+                        on_bad_key()
+                        continue
+                    encoded_keys.append(encoded)
+                    supported_keys.append(key)
+                keys = supported_keys
+                wire_keys = [str(index) for index in range(len(keys))]
+                if keys:
+                    mapping_keys.append((tuple(path), encoded_keys))
+            return {}, zip(wire_keys, keys)
+        if sequence:
+            indices = range(len(value))
+            return [None] * len(indices), zip(indices, indices)
+        value = _fail_on_undef(value)
+        if scalars is not None:
+            paths, scalar_types, native_text_type = scalars
+            if native_text_type is not None and isinstance(value, native_text_type):
+                marker = _wire_mapping_key(value, native_text_type)
+                paths.append((tuple(path), marker))
+                return marker["native_text"][0], None
+            if isinstance(value, scalar_types):
+                paths.append((tuple(path), _encode_delegated_key(value)))
+                return None, None
+        if unsafe_paths is not None and _needs_template_literal_marker(value):
+            unsafe_paths.append(tuple(path))
+        return value, None
+
+    result, children = prepare(value)
+    if children is None:
+        return result
+    active = {id(value)}
+    stack = [(value, result, children)]
+    # Preserve depth-first resolution without consuming Python stack frames
+    # for each nesting level in an otherwise JSON-compatible binding.
+    while stack:
+        source, encoded, children = stack[-1]
+        for wire_key, key in children:
+            path.append(wire_key)
+            member, descendants = None, None
+            try:
+                value = source[key]
+                if id(value) in active:
+                    raise ValueError("Circular reference detected")
+                member, descendants = prepare(value)
+            except (_CapturedTemplateError, _UnavailableControllerVaultError) as error:
+                errors.append((tuple(path), str(error)))
+            except jinja2.UndefinedError as error:
+                if error.__cause__ is None:
+                    undefined.append(tuple(path))
+                else:
+                    # Native Ansible chains a deferred template error to its cause.
+                    errors.append((tuple(path), str(error.__cause__)))
+            except Exception as error:
+                errors.append((tuple(path), "%s: %s" % (type(error).__name__, error)))
+            encoded[wire_key] = member
+            if descendants is not None:
+                active.add(id(value))
+                stack.append((value, member, descendants))
+                break
+            path.pop()
         else:
-            # Index this mapping on the wire so 8080 and '8080' never collide.
-            encoded_keys = []
-            supported_keys = []
-            for key in keys:
-                try:
-                    encoded = _wire_mapping_key(key, native_text_type, encode=on_bad_key is not None)
-                except (TypeError, ValueError):
-                    if on_bad_key is None:
-                        raise
-                    on_bad_key()
-                    continue
-                encoded_keys.append(encoded)
-                supported_keys.append(key)
-            keys = supported_keys
-            wire_keys = [str(index) for index in range(len(keys))]
-            if keys:
-                mapping_keys.append((path, encoded_keys))
-        return {wire_key: _delegate_fallback_member(value, key, undefined, errors, mapping_keys,
-                                                    (*path, wire_key), scalars, unsafe_paths, on_bad_key)
-                for wire_key, key in zip(wire_keys, keys)}
-    if isinstance(value, (list, tuple, _LazyMappingEntries, _RawSnapshotList)):
-        return [_delegate_fallback_member(value, index, undefined, errors, mapping_keys,
-                                          (*path, index), scalars, unsafe_paths, on_bad_key)
-                for index in range(len(value))]
-    value = _fail_on_undef(value)
-    if scalars is not None:
-        paths, scalar_types, native_text_type = scalars
-        if native_text_type is not None and isinstance(value, native_text_type):
-            marker = _wire_mapping_key(value, native_text_type)
-            paths.append((path, marker))
-            return marker["native_text"][0]
-        if isinstance(value, scalar_types):
-            paths.append((path, _encode_delegated_key(value)))
-            return None
-    if unsafe_paths is not None and isinstance(value, _NO_TEMPLATE) and _looks_templated(value, comments=True):
-        unsafe_paths.append(path)
-    return value
+            active.remove(id(source))
+            stack.pop()
+            if path:
+                path.pop()
+    return result
 
 
 class _LegacyDatetimeKey:
@@ -10789,14 +10875,15 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
 
 
 def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+                          on_bad_key=None, envelope_depth=_WIRE_VALUE_ENVELOPE_DEPTH):
     undefined, errors, mapping_keys = [], [], []
     scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
     scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
-                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
+                                     scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key,
+                                     envelope_depth=envelope_depth)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
     if errors:
         result["errors"] = errors
@@ -10842,6 +10929,49 @@ def _contains_wire_types(value, scalar_types):
             else:
                 pending.extend(member)
     return False
+
+
+def _template_wire_markers(value, check_literals, plain_containers):
+    """Inspect raw members and reuse clean containers during one serialization."""
+    pending = [value]
+    seen = {}
+    vault = literal = False
+    reusable = check_literals
+    while pending:
+        member = pending.pop()
+        kind = type(member)
+        if kind in (str, int, float, bool, type(None)):
+            continue
+        if isinstance(member, (dict, list, tuple)):
+            identity = id(member)
+            if identity in seen or identity in plain_containers:
+                continue
+            seen[identity] = member
+            reusable &= kind in (dict, list, tuple, _RegisteredResult)
+            if isinstance(member, dict):
+                for key in dict.keys(member):
+                    if type(key) is not str:
+                        vault |= isinstance(key, _UnavailableControllerVault)
+                        reusable &= type(key) in _NO_TEMPLATE
+                pending.extend(dict.values(member))
+            elif isinstance(member, list):
+                pending.extend(list.__iter__(member))
+            else:
+                pending.extend(member)
+        elif isinstance(member, _UnavailableControllerVault):
+            vault = True
+        elif check_literals and _needs_template_literal_marker(member):
+            literal = True
+        else:
+            reusable &= kind in _NO_TEMPLATE
+        if vault and (literal or not check_literals):
+            break
+    if reusable and not (vault or literal):
+        plain_containers.update(seen)
+    else:
+        # Encoding or resolving non-plain values can evaluate user templates.
+        plain_containers.clear()
+    return vault, literal
 
 
 def _pack_include_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
@@ -10997,6 +11127,31 @@ def _restore_rescue_scalars(packed):
     return _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
 
 
+def _mark_rescued_wire_value(value):
+    """Mark decoded rescue data without recursing into wire containers."""
+    pending = []
+
+    def copy_member(member):
+        if type(member) is dict:
+            copy = {}
+        elif type(member) is list:
+            copy = []
+        else:
+            return _mark_unsafe(member)
+        pending.append((member, copy))
+        return copy
+
+    restored = copy_member(value)
+    while pending:
+        source, copy = pending.pop()
+        if type(source) is dict:
+            for key, member in source.items():
+                copy[_mark_unsafe_key(key)] = copy_member(member)
+        else:
+            copy.extend(map(copy_member, source))
+    return restored
+
+
 def _restore_agent_rescue_value(packed):
     restored = _restore_rescue_scalars(packed)
     missing = _AnsirollUndefined(hint="Undefined element in rescued task state")
@@ -11004,7 +11159,7 @@ def _restore_agent_rescue_value(packed):
     replacements.extend((path, _captured(message)) for path, message in packed.get("errors", ()))
     restored = _replace_delegated_values(restored, replacements)
     _restore_delegated_mapping_keys(restored, packed.get("mapping_keys", ()))
-    return _mark_unsafe(restored)
+    return _mark_rescued_wire_value(restored)
 
 
 def _restore_startup_loop_items(wire, snapshots):
@@ -11144,6 +11299,7 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                    template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
+    plain_containers = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
@@ -11175,31 +11331,37 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
             eager_snapshot = False
             if templater is not None and (resolve_keys is None or key in resolve_keys):
                 if isinstance(value, _PlayVarTemplate):
+                    plain_containers.clear()
                     value = scope[key]
                     eager_snapshot = resolve_keys is None
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
+                    plain_containers.clear()
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
+            unavailable_vault = literal_data = False
+            if template_metadata is not None:
+                unavailable_vault, literal_data = _template_wire_markers(
+                    value, not eager_snapshot, plain_containers)
             if eager_snapshot and not unavailable_vault:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if metadata is not None:
-                packed = _pack_delegated_value(value, preserve_scalars=True)
+                plain_containers.clear()
+                packed = _pack_delegated_value(value, preserve_scalars=True, envelope_depth=2)
                 safe[key] = packed.pop("value")
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or (template_native_text and (
+                    unavailable_vault or literal_data or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
+                plain_containers.clear()
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                    preserve_unsafe=literal_data or (unavailable_vault and eager_snapshot), envelope_depth=2)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:

@@ -2194,6 +2194,144 @@ def test_delegated_template_alias_uses_agent_filters():
     assert sent["sequence"] == ["TASK"]
 
 
+
+def test_delegated_template_keeps_ordinary_result_text_on_json_path():
+    from ansiroll.runtime import _delegate_vars, _registered_result
+
+    rt = Runtime({}, "", {})
+    task = {"action": "find"}
+    files = [{"path": "fixture-%d" % index} for index in range(30)]
+    result = _registered_result(task, {"files": files})
+    protected = _registered_result(task, {"files": [{"path": "{{ 6 * 7 }}"}]})
+    metadata = {}
+    values = _delegate_vars({"result": result, "protected": protected}, rt.templater,
+                            template_metadata=metadata)
+    assert values["result"] == {"files": files}
+    assert set(metadata) == {"protected"}
+    assert metadata["protected"]["unsafe_paths"] == [("files", 0, "path")]
+
+
+@pytest.mark.parametrize("native_text", [False, True])
+def test_delegated_template_keeps_deep_sibling_with_literal_marker(native_text):
+    from ansiroll import runtime
+
+    nested = "leaf"
+    for _ in range(600):
+        nested = [nested]
+    literal = runtime._UnsafeText("{{ fixture }}")
+    value = {"data": nested, "literal": literal, "mixed": {1: False, "1": 17}}
+    metadata = {}
+    sent = runtime._delegate_vars({"result": value}, template_metadata=metadata,
+                                  template_native_text=native_text)
+    packed = metadata["result"]
+    assert packed["unsafe_paths"] == [("literal",)]
+    assert packed["mapping_keys"] == [[["mixed"], [1, "1"]]]
+    assert not packed.get("errors")
+    restored = runtime._restore_delegated_mapping_keys(sent["result"], packed["mapping_keys"])
+    assert restored["mixed"] == {1: False, "1": 17}
+    assert restored["literal"] == "{{ fixture }}"
+    branch = restored["data"]
+    for _ in range(600):
+        assert len(branch) == 1
+        branch = branch[0]
+    assert branch == "leaf"
+    assert value["literal"] is literal
+
+
+@pytest.mark.parametrize("peer_depth", [None, 840], ids=["local-codec", "shallower-peer"])
+def test_delegated_template_deep_binding_uses_wire_nesting_budget(tmp_path, monkeypatch, peer_depth):
+    import struct
+    from ansiroll import runtime
+
+    if peer_depth is not None:
+        monkeypatch.setattr(runtime, "_INJECTED_WIRE_RECEIVE_DEPTH", peer_depth, raising=False)
+
+    nested = "leaf"
+    for _ in range(1200):
+        nested = [nested]
+    fixture = {"data": nested, "literal": runtime._UnsafeText("{{ fixture }}"),
+               "vault": runtime._UnavailableControllerVault(), "shallow": "ready"}
+    try:
+        json.loads(json.dumps({"t": "delegate", "vars": {"fixture": {"data": nested}}}, default=str))
+    except RecursionError:
+        supported = False
+    else:
+        supported = True
+
+    metadata = {}
+    values = runtime._delegate_vars({"fixture": fixture}, template_metadata=metadata)
+    with (tmp_path / "frame").open("w+b") as stream:
+        runtime._chan_send(stream.fileno(), {"t": "delegate", "vars": values, "template_metadata": metadata})
+        stream.seek(0)
+        size, = struct.unpack(">I", stream.read(4))
+        frame = json.loads(stream.read(size))
+    sent = frame["vars"]["fixture"]
+    assert sent["shallow"] == "ready"
+    assert sent["literal"] == "{{ fixture }}"
+    assert sent["vault"] is None
+    packed = frame["template_metadata"]["fixture"]
+    assert packed["unsafe_paths"] == [["literal"]]
+    errors = packed["errors"]
+    assert errors[-1] == [["vault"], runtime._CONTROLLER_VAULT_ERROR]
+    if supported and peer_depth is None:
+        assert len(errors) == 1
+        leaf = sent["data"]
+        for _ in range(1200):
+            leaf = leaf[0]
+        assert leaf == "leaf"
+    else:
+        assert len(errors) == 2
+        path, reason = errors[0]
+        assert path[0] == "data" and path[1:] == [0] * (len(path) - 1)
+        assert "RecursionError" in reason
+        leaf = sent
+        for key in path:
+            leaf = leaf[key]
+        assert leaf is None
+
+
+def test_delegated_template_scans_shared_registered_result_once(monkeypatch):
+    from ansiroll import runtime
+
+    rt = Runtime({}, "", {})
+    result = runtime._registered_result({"action": "find"}, {"files": [{"path": "fixture-only"}]})
+    scan = runtime._needs_template_literal_marker
+    checks = []
+
+    def record(value):
+        if value == "fixture-only":
+            checks.append(value)
+        return scan(value)
+
+    monkeypatch.setattr(runtime, "_needs_template_literal_marker", record)
+    metadata = {}
+    sent = runtime._delegate_vars({"result": result, "hostvars": {"host": {"result": result}}},
+                                  rt.templater, template_metadata=metadata)
+    assert sent["result"] == sent["hostvars"]["host"]["result"]
+    assert metadata == {}
+    assert len(checks) == 1
+
+
+def test_delegated_template_rescans_shared_members_after_evaluating_alias():
+    from ansiroll import runtime
+
+    rt = Runtime({}, "", {})
+    shared = ["before"]
+
+    def mutate():
+        shared.append(runtime._UnsafeText("{{ 6 * 7 }}"))
+        return "updated"
+
+    rt.templater.env.globals["mutate"] = mutate
+    metadata = {}
+    sent = runtime._delegate_vars({"first": shared, "alias": runtime._TaskVarTemplate("{{ mutate() }}"),
+                                   "later": shared}, rt.templater, template_metadata=metadata)
+    assert sent["first"] == ["before"]
+    assert sent["alias"] == "updated"
+    assert sent["later"] == ["before", "{{ 6 * 7 }}"]
+    assert metadata["later"]["unsafe_paths"] == [(1,)]
+
+
 def test_delegation_resolves_selected_action_variables():
     from ansiroll.runtime import _delegate_vars
 
