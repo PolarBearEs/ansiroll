@@ -2212,10 +2212,7 @@ def _lookup_values(name, args, kwargs, ctx=None):
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
         if plugin_config and setup_lookups is not None:
             if not (isinstance(plugin_type, str) and plugin_type and isinstance(plugin_name, str) and plugin_name):
-                error = ValueError("Both plugin_type and plugin_name are required, cannot use one without the other")
-                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
-                    return None
-                raise error
+                raise _SetupLookupError("Both plugin_type and plugin_name are required, cannot use one without the other")
             plugin_options = setup_lookups.get("plugin_config", {}).get(plugin_type, {}).get(plugin_name, {})
             if any(str(term) not in plugin_options for term in args):
                 raise _SetupLookupError("setup requires an uncaptured controller config option for %s plugin %r"
@@ -2236,7 +2233,13 @@ def _lookup_values(name, args, kwargs, ctx=None):
             values = []
             for term in map(str, args):
                 if term in controller_config:
-                    value = tuple(controller_config[term]) if plugin_config else (controller_config[term], None)
+                    entry = controller_config[term]
+                    if plugin_config and isinstance(entry, dict):
+                        error = ValueError(entry["error"])
+                        if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                            return None
+                        raise error
+                    value = tuple(entry) if plugin_config else (entry, None)
                     values.append(value if show_origin else value[0])
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)

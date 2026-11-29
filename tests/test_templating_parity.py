@@ -847,6 +847,42 @@ def test_legacy_setup_env_undefined_default_raises_before_comparison(tmp_path, m
     assert recap[3] == ("1" if fail_on_undefined else "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup eagerly renders unrelated defaults")
+def test_legacy_setup_captures_global_config_when_plugin_scope_is_inactive(tmp_path):
+    scope = ("plugin_type='shell', plugin_name='sh'" if LEGACY_SETUP
+             else "plugin_type=none, plugin_name=none")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if query('config', 'DEFAULT_FORKS', SCOPE)[0] is number
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("SCOPE", scope))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with plugin-scoped config")
+@pytest.mark.parametrize("plugin_scope,failures", [
+    ("plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'", "0"),
+    ("plugin_type='shell'", "1"),
+])
+def test_legacy_setup_replays_scoped_config_error_policy(tmp_path, plugin_scope, failures):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if query('config', 'remote_tmp', SCOPE, errors='ignore') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("SCOPE", plugin_scope))
+    assert recap[3] == failures
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
 def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     _, recap = _assert_parity(tmp_path, """
