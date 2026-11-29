@@ -5709,6 +5709,40 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+def test_debug_registered_omit_key_crosses_controller_and_agent_plays(tmp_path):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  strategy: ansiroll.core.ansiroll
+  tasks:
+    - debug:
+        msg: '{{ {omit: "typed", "<<Omit>>": "literal"} }}'
+      register: saved
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that:
+          - omit in saved.msg
+          - saved.msg[omit] == 'typed'
+          - saved.msg['<<Omit>>'] == 'literal'
+- hosts: localhost
+  gather_facts: false
+  strategy: ansiroll.core.ansiroll
+  tasks:
+    - assert:
+        that:
+          - omit in saved.msg
+          - saved.msg[omit] == 'typed'
+          - saved.msg['<<Omit>>'] == 'literal'
+""")
+    result = _ansible(playbook, tmp_path, raw=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr)[1][0] == "3"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_debug_var_omits_nested_registered_values(tmp_path, use_strategy):
     messages, _ = _assert_parity(tmp_path, """

@@ -10462,7 +10462,10 @@ def _encode_delegated_key(key):
         return {"complex": [key.real, key.imag]}
     if key is Ellipsis:
         return {"ellipsis": True}
-    if key is _KEYWORD_OMIT:
+    # The controller can send back a register containing Core's omit key.
+    # The standalone agent keeps its own marker and needs no Ansible import.
+    core_templating = sys.modules.get("ansible._internal._templating._utils")
+    if key is _KEYWORD_OMIT or key is getattr(core_templating, "Omit", _KEYWORD_OMIT):
         return {"keyword_omit": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
@@ -10597,9 +10600,11 @@ def _restore_loop_allitems(result, packed, restore):
     return result
 
 
-def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text,
+                          keyword_omit=_KEYWORD_OMIT):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
+        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text,
+                                           keyword_omit=keyword_omit) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
             return fact_template(key["fact_template"])
@@ -10614,7 +10619,7 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
         if "ellipsis" in key:
             return Ellipsis
         if "keyword_omit" in key:
-            return _KEYWORD_OMIT
+            return keyword_omit
         if "native_text" in key:
             return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
@@ -10724,14 +10729,17 @@ def _restore_startup_loop_items(wire, snapshots):
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
-                                    native_text=_legacy_native_text):
+                                    native_text=_legacy_native_text, keyword_omit=_KEYWORD_OMIT):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
-                   for index, key in enumerate(keys)}
+        entries = {
+            _decode_delegated_key(key, fact_template=fact_template, native_text=native_text,
+                                  keyword_omit=keyword_omit): container[str(index)]
+            for index, key in enumerate(keys)
+        }
         container.clear()
         container.update(entries)
     return value
