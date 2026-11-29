@@ -3607,6 +3607,41 @@ def test_include_loop_label_error_hides_private_neighbor(monkeypatch, capsys, ve
         assert "details censored due to no_log" not in public
 
 
+
+def test_include_loop_hides_private_label_diagnostics_from_break_when(monkeypatch, capsys):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["first", "private fixture"], loop_extended=True,
+        loop_label="{{ ansible_loop.nextitem | regex_replace('absent', 'value', mandatory_count=1) }}",
+        loop_break_when=["prior.warnings[0] | regex_replace('also-absent', 'value', mandatory_count=1)"],
+        no_log="{{ ansible_loop.last }}", tasks=[],
+    )
+    rt, frames = run([include])
+    assert rt.failed
+    public = capsys.readouterr().err + repr([frame["result"] for frame in frames])
+    assert "private fixture" not in public
+    assert "details censored due to no_log" in public
+    assert "private fixture" in rt.vars["prior"]["results"][0]["break_when_result"]
+
+
+def test_include_loop_index_cannot_replace_deferred_label_warning(monkeypatch, capsys):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        loop=["fixture"], index_var="warnings", loop_label="{{ missing_label }}", tasks=[],
+    )
+    rt, frames = run([include])
+    assert not rt.failed
+    public = next(frame for frame in frames if frame.get("is_item"))
+    assert public["result"]["warnings"] == 0
+    assert "missing_label" in capsys.readouterr().err
+
+
 def test_no_log_censors_emitted_result_but_register_keeps_value():
     tasks = [
         _task("1", "secret", "set_fact", args={"secret_value": "hidden"},

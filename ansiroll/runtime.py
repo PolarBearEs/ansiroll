@@ -6305,16 +6305,18 @@ class Runtime:
                         message = "Failed to template loop_control label: %s" % ex
                         result.setdefault("warnings", []).append(message)
                         label_warnings.append(message)
-                        label_diagnostic = "warnings"
+                        label_diagnostic = ("warnings", message)
                     elif isinstance(ex, jinja2.UndefinedError) and not isinstance(ex, _CapturedTemplateError):
-                        result.update(failed=True, msg="Failed to template loop_control.label: %s" % ex)
-                        label_diagnostic = "msg"
+                        message = "Failed to template loop_control.label: %s" % ex
+                        result.update(failed=True, msg=message)
+                        label_diagnostic = ("msg", message)
                     else:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
                         legacy_label_failure = True
                         break
             label_fields = {"_ansible_item_label": label} if valid_label and register_include_args else {}
             stop = False
+            break_diagnostic = None
             if node.get("loop_break_when"):
                 break_ctx = dict(ctx)
                 if project_register:
@@ -6326,7 +6328,8 @@ class Runtime:
                     if not unified_results:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
                         break
-                    result.update(failed=True, break_when_result=str(ex))
+                    break_diagnostic = str(ex)
+                    result.update(failed=True, break_when_result=break_diagnostic)
                     stop = True
                 else:
                     if unified_results:
@@ -6345,10 +6348,10 @@ class Runtime:
                 if (label_source or (unified_results and label is not item))
                 and (not unified_results or label is not None) else reported
             )
-            if label_diagnostic is not None:
+            if label_diagnostic is not None or break_diagnostic is not None:
                 if presentation is reported:
                     presentation = _LoopItemResult(reported, reported.extended)
-                label_diagnostics.append((presentation, label_diagnostic, item_no_log))
+                label_diagnostics.append((presentation, label_diagnostic, break_diagnostic, item_no_log))
             if not _result_failed(result) and not result.get("skipped"):
                 selected.append((ctx, loop_vars, presentation, item, item_no_log, body, body_handlers,
                                  item_flags, item_vars, label if not unified_results or label is not None
@@ -6371,16 +6374,22 @@ class Runtime:
                 for (_, _, presentation, hidden), registered in zip(results, registered_items):
                     if not hidden and presentation is not registered and "_ansible_item_label" in presentation:
                         presentation["_ansible_item_label"] = "(label censored due to no_log)"
-            for presentation, diagnostic, hidden in label_diagnostics:
+            for presentation, diagnostic, break_error, hidden in label_diagnostics:
                 if hidden:
                     continue
-                if diagnostic == "warnings":
-                    warnings = presentation[diagnostic]
+                if hide_labels and break_error is not None and presentation.get("break_when_result") is break_error:
+                    presentation["break_when_result"] = "Failed to evaluate break_when: details censored due to no_log"
+                if diagnostic is None:
+                    continue
+                field, message = diagnostic
+                if field == "warnings":
                     if hide_labels:
-                        warnings = presentation[diagnostic] = warnings[:-1] + [hidden_error]
-                    self.on_warning(warnings[-1])
-                elif hide_labels:
-                    presentation[diagnostic] = hidden_error
+                        warnings = presentation.get(field)
+                        if type(warnings) is list and warnings and warnings[-1] is message:
+                            presentation[field] = warnings[:-1] + [hidden_error]
+                    self.on_warning(hidden_error if hide_labels else message)
+                elif hide_labels and presentation.get(field) is message:
+                    presentation[field] = hidden_error
             if legacy_failure is not None:
                 aggregate, ignored, failed_no_log = legacy_failure
                 aggregate_no_log = aggregate_no_log or failed_no_log
