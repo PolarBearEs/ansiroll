@@ -3497,6 +3497,9 @@ def test_expanded_include_label_keeps_neighbor_metadata_private(monkeypatch, ver
     assert not rt.failed
     first = next(frame for frame in frames if frame.get("is_item"))
     label = first["result"]["_ansible_item_label"]
+    if label_source:
+        assert label == "(label censored due to no_log)"
+        return
     for part in access:
         label = label[part]
     assert label["index"] == 1
@@ -3522,9 +3525,61 @@ def test_expanded_include_label_keeps_prior_neighbor_metadata_private(monkeypatc
     rt, frames = run([include])
     assert not rt.failed
     second = [frame for frame in frames if frame.get("is_item")][1]
-    label = second["result"]["_ansible_item_label"]["prior"][0]
-    assert label["index"] == 1
-    assert not {"allitems", "previtem", "nextitem"}.intersection(label)
+    assert second["result"]["_ansible_item_label"] == "(label censored due to no_log)"
+    assert "third" not in str(second)
+
+
+
+@pytest.mark.parametrize("label", [
+    "prior metadata: {{ prior.ansible_loop | default({}) }}",
+    "{{ {'summary': 'prior metadata: ' ~ (prior.ansible_loop | default({}))} }}",
+    "{{ prior.ansible_loop.allitems[-1] if prior is defined else 'first' }}",
+])
+@pytest.mark.parametrize("no_log", [False, "{{ ansible_loop.last }}"])
+def test_include_loop_public_label_handles_formatted_private_metadata(monkeypatch, label, no_log):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.20.11")
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["first", "second", "private fixture"], loop_extended=True,
+        loop_label=label, no_log=no_log, tasks=[
+            _task("2", "check child label", "assert", when=["ansible_loop.index == 2"], args={
+                "that": ["'private fixture' in (_ansible_item_label | string)"],
+            }),
+        ],
+    )
+    rt, frames = run([include])
+    assert not rt.failed
+    public_second = [frame for frame in frames if frame.get("is_item")][1]
+    shown = public_second["result"]["_ansible_item_label"]
+    if no_log:
+        assert shown == "(label censored due to no_log)"
+        assert "private fixture" not in str(public_second)
+    else:
+        assert "private fixture" in str(shown)
+
+
+
+def test_include_loop_label_hides_unchecked_neighbors_after_break_when(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.1")
+    include = _task(
+        "1", "include", "include_tasks", type="include", file="fixture.yml",
+        register="prior", loop=["first", "private fixture"], loop_extended=True,
+        loop_label="metadata: {{ ansible_loop }}", no_log="{{ ansible_loop.last }}",
+        loop_break_when=[True], tasks=[
+            _task("2", "check child label", "assert", args={
+                "that": ["'private fixture' in _ansible_item_label"],
+            }),
+        ],
+    )
+    rt, frames = run([include])
+    assert not rt.failed
+    public = next(frame for frame in frames if frame.get("is_item"))
+    assert public["result"]["_ansible_item_label"] == "(label censored due to no_log)"
+    assert "private fixture" not in str(public)
 
 
 def test_no_log_censors_emitted_result_but_register_keeps_value():

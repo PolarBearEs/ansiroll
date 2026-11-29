@@ -6352,6 +6352,15 @@ class Runtime:
         failure = None
         if looped:
             aggregate_no_log = any(hidden for _, _, _, hidden in results)
+            if label_source and (metadata_flags[0] or carries_register):
+                # Formatting can erase the provenance of a neighboring item.
+                # Keep the original label in child scope, but withhold it from
+                # callbacks if any neighboring result can be private.
+                unchecked_items = len(results) < len(items) and node.get("no_log") not in (None, False)
+                if aggregate_no_log or unchecked_items:
+                    for (_, _, presentation, hidden), registered in zip(results, registered_items):
+                        if not hidden and presentation is not registered:
+                            presentation["_ansible_item_label"] = "(label censored due to no_log)"
             if legacy_failure is not None:
                 aggregate, ignored, failed_no_log = legacy_failure
                 aggregate_no_log = aggregate_no_log or failed_no_log
