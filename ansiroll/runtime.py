@@ -7612,7 +7612,8 @@ class Runtime:
     @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
-        for index, part in enumerate(parts[:-1]):
+        omitted_depth = None
+        for part in parts[:-1]:
             if part in ("", "."):
                 continue
             if part == "..":
@@ -7624,6 +7625,8 @@ class Runtime:
                         return None
                 else:
                     prefix.pop()
+                    if omitted_depth is not None and len(prefix) < omitted_depth:
+                        omitted_depth = None
             else:
                 prefix.append(part)
                 directory = "/".join(prefix)
@@ -7631,19 +7634,22 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
-                    if part.startswith("."):
+                    if omitted_depth is not None or part.startswith("."):
                         marker = Runtime._omitted_role_directory(directory)
-                        if marker in directories:
-                            next_step = next((step for step in parts[index + 1:-1] if step not in ("", ".")), None)
-                            # A simple cancellation never enters the omitted
-                            # subtree. Keep checking this root's raw endpoint.
-                            if next_step == "..":
-                                continue
-                            return "\0live"
                         if marker + ":link" in directories:
                             return "\0live"
+                        if marker in directories:
+                            if omitted_depth is None:
+                                omitted_depth = len(prefix)
+                            continue
                     return None
-        return "/".join(prefix + [parts[-1]])
+        path = "/".join(prefix + [parts[-1]])
+        if omitted_depth is not None:
+            marker = Runtime._omitted_role_directory(path)
+            if marker + ":entry" in directories or parts[-1].startswith("."):
+                return "\0live"
+            return None
+        return path
 
     @staticmethod
     def _baked_role_traversal(task, src):
