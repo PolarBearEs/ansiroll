@@ -5417,7 +5417,8 @@ def test_legacy_omit_is_not_specialized_when_tree_shaking(tmp_path):
                                  freeze_playbook_vars=True)
     script = tmp_path / "compiled.py"
     script.write_text(source)
-    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=_env(),
+    environment = {**_env(), "ANSIROLL_EXTRA_VARS": '{"omit": "runtime"}'}
+    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=environment,
                               capture_output=True, text=True, timeout=120)
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
     assert _summary(compiled.stdout, compiled.stderr) == expected
@@ -5461,15 +5462,20 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
     - debug:
         var: saved.msg[omit]
       register: access
+    - set_fact:
+        extracted: '{{ saved.msg[omit] }}'
     - assert:
-        that: access['saved.msg[omit]'] == 'kept'
+        that:
+          - access['saved.msg[omit]'] == 'kept'
+          - saved.msg[omit] == 'kept'
+          - extracted == 'kept'
     - debug:
         msg: '{{ {true: "yes", none: "missing"} }}'
 """)
     if mode == "strategy":
         compiled = _ansible(playbook, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "4"
+        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "5"
         return
 
     script = tmp_path / "compiled.py"
@@ -5483,7 +5489,7 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
                    for line in compiled.stdout.splitlines() if line.startswith(RESULT_MARKER)]
         assert results[0]["msg"] == {"<<Omit>>": "kept", "true": "yes", "null": "missing"}
         assert results[1]["saved.msg[omit]"] == "kept"
-        assert results[3]["msg"] == {"true": "yes", "null": "missing"}
+        assert results[4]["msg"] == {"true": "yes", "null": "missing"}
     else:
         assert '"<<Omit>>": "kept"' in compiled.stdout
         assert '"saved.msg[omit]": "kept"' in compiled.stdout

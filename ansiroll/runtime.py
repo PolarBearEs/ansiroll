@@ -4391,6 +4391,14 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
+class _AnsirollEnvironment(jinja2.Environment):
+    def getitem(self, obj, argument):
+        # Modern argument finalization can preserve a typed omit mapping key.
+        if isinstance(argument, _Omit) and isinstance(obj, dict) and _KEYWORD_OMIT in obj:
+            argument = _KEYWORD_OMIT
+        return super().getitem(obj, argument)
+
+
 class _AnsirollTemplate(jinja2.Template):
     def new_context(self, vars=None, shared=False, locals=None):
         # Ansible through 2.14 can bind a typed loop index. Jinja's
@@ -4426,7 +4434,7 @@ class _Templater:
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
-        self.env = jinja2.Environment(
+        self.env = _AnsirollEnvironment(
             undefined=_AnsirollUndefined,
             keep_trailing_newline=True,
             finalize=(getattr(jinja2, "pass_context", None) or jinja2.contextfunction)(_finalize_text_segment),

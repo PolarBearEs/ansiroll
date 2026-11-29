@@ -115,6 +115,9 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
     """Parse, embed modules, and return (source_text, manifest_dict)."""
     from .runtime import _legacy_templating
 
+    if _legacy_templating() and extra_vars and "omit" in extra_vars:
+        # The generated omit marker takes precedence over an authored value.
+        extra_vars = {name: value for name, value in extra_vars.items() if name != "omit"}
     plays, actions = parse_playbook(playbook_path, vault_password_file=vault_password_file,
                                    extra_vars=extra_vars, on_playbook_open=on_playbook_open)
     for play in plays:
@@ -132,9 +135,6 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
     )
     specialized_vars = dict(frozen_vars)
     specialized_vars.update(extra_vars or {})
-    if _legacy_templating():
-        # The generated omit marker takes precedence over an authored variable.
-        specialized_vars.pop("omit", None)
     original_actions = set(actions)
     shake_stats = {"removed_nodes": 0, "simplified_conditions": 0}
     if tree_shake:
