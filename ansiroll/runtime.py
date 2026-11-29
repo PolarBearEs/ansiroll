@@ -3342,6 +3342,9 @@ def _type_name(value):
 
 
 def _type_debug(value):
+    if isinstance(value, _DeferredFileError):
+        return ("CapturedExceptionMarker" if value._undefined_exception is _CapturedTemplateError
+                else "UndefinedMarker")
     if (not isinstance(value, _LegacyNativeUnsafeText)
             and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
@@ -4660,9 +4663,10 @@ class _Templater:
                     setattr(file_env, option, value)
                 if native_file:
                     file_env.context_class = _FileContext
+                    file_env.undefined = _DeferredFileError
                     file_env.filters = ChainMap({
                         name: _propagate_file_error(function) for name, function in env.filters.items()
-                        if name not in ("default", "d")
+                        if name not in ("default", "d", "type_debug")
                     }, env.filters)
                     file_env.tests = ChainMap({
                         name: _propagate_file_error(function) for name, function in env.tests.items()
