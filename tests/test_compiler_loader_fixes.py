@@ -1281,26 +1281,38 @@ def test_compile_dynamic_archive_keeps_reachable_live_lookup(tmp_path, monkeypat
     assert task["_baked_role_live_archive"]
 
 
-def test_compile_dynamic_archive_ignores_live_placeholder_without_required_suffix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("suffix_dir", [None, "unrelated/fixed", "reachable"])
+@pytest.mark.parametrize("omitted", [False, True])
+def test_compile_dynamic_archive_ignores_live_placeholder_without_required_suffix(
+        tmp_path, monkeypatch, suffix_dir, omitted):
     from types import SimpleNamespace
 
     from ansiroll import loader
     from ansiroll.runtime import Runtime
 
     early, late = tmp_path / "early", tmp_path / "late"
-    _write(tmp_path, {"early/app.zip": "early fixture", "late/app.zip": "later fixture"})
+    parent = ".scratch/" if omitted else ""
+    _write(early, {parent + "app.zip": "early fixture"})
+    _write(late, {parent + "app.zip": "later fixture"})
     for root in (early, late):
         (root / "prefix-branch").mkdir()
-    (late / "fixed").mkdir()
+    (late / parent / "fixed").mkdir()
+    if suffix_dir is not None:
+        directory = parent + "fixed" if suffix_dir == "reachable" else suffix_dir
+        (early / directory).mkdir(parents=True)
     roots = [(str(early), False), (str(late), True)]
     monkeypatch.setattr(loader, "_search_dirs", lambda *args, **kwargs: roots)
     task = {"action": "unarchive"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files",
                                     "prefix-{{ name }}/fixed/../app.zip")
 
-    key = Runtime._baked_source_key(task, "prefix-branch/../fixed/../app.zip")
-    assert task["_baked"][key] == "later fixture"
-    assert not task["_baked_role_live_archive"]
+    key = Runtime._baked_source_key(task, "prefix-branch/../" + parent + "fixed/../app.zip")
+    if suffix_dir == "reachable":
+        assert key == "\0live"
+        assert task["_baked_role_live_archive"]
+    else:
+        assert task["_baked"][key] == "later fixture"
+        assert not task["_baked_role_live_archive"]
 
 
 def test_compile_dynamic_role_source_retains_earlier_duplicate_after_later_blocker(tmp_path, monkeypatch):
