@@ -2213,14 +2213,21 @@ def _lookup_values(name, args, kwargs, ctx=None):
             controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
         if _LEGACY_SETUP_TEMPLATE in ctx:
             mode = kwargs.get("on_missing", "error")
+            raw_mode = not _core_at_least(2, 12)
+            if raw_mode and isinstance(mode, str):
+                mode = mode.lower()
             if not isinstance(mode, str) or mode not in ("error", "warn", "skip"):
-                error = ValueError('"on_missing" must be one of "error", "warn" or "skip"')
-                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+                message = '"on_missing" must be one of "error", "warn" or "skip"'
+                if not raw_mode:
+                    raise _SetupLookupError(message)
+                if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, ValueError(message)):
                     return None
+            show_origin = _core_at_least(2, 16) and _ansible_boolean(kwargs.get("show_origin", False))
             values = []
             for term in map(str, args):
                 if term in controller_config:
-                    values.append(controller_config[term])
+                    value = controller_config[term]
+                    values.append((value, None) if show_origin else value)
                 elif mode == "warn":
                     _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
                 elif mode == "error":
@@ -2906,9 +2913,10 @@ class _PlayVarView(dict):
 
     _preserve_legacy_sources = True
 
-    def __init__(self, snapshot, scope, loop_snapshot=False):
+    def __init__(self, snapshot, scope, loop_snapshot=False, *, resolve_setup_vars=False):
         super().__init__(snapshot)
         self.scope = scope
+        self._resolve_setup_vars = resolve_setup_vars
         self._loop_snapshot = loop_snapshot or isinstance(snapshot, _LoopVarsSnapshot)
         self._templates = {}
         if self._preserve_legacy_sources and not _core_at_least(2, 19):
@@ -2924,7 +2932,7 @@ class _PlayVarView(dict):
         return self._read_variable(key, dict.__getitem__(self, key))
 
     def _read_variable(self, key, value):
-        if key == "vars" or _LEGACY_SETUP_TEMPLATE in self.scope:
+        if key == "vars" or (_LEGACY_SETUP_TEMPLATE in self.scope and not self._resolve_setup_vars):
             return value
         if not self._loop_snapshot:
             return self.scope.templater.resolve_variable(key, self.scope[key], self.scope, strict=self.scope.strict)
@@ -3676,7 +3684,34 @@ def _concat_keyword_segments(nodes):
              for part in nodes if preserve_none or part is not None]
     if len(parts) < 2:
         return parts[0] if parts else None
-    return "".join(str(_setup_omit(part)) for part in parts if part is not _KEYWORD_OMIT)
+    return "".join(map(str, _native_output_value(parts)))
+
+
+def _native_output_value(value, plain_strings=False, seen=None):
+    """Materialize the members of a native template segment before stringification."""
+    if seen is None:
+        seen = {}
+    original = value
+    if id(original) in seen:
+        return seen[id(original)][1]
+    value = _concretize(value)
+    if isinstance(value, (KeysView, type({}.keys()))):
+        value = list(value)
+    if isinstance(value, (dict, _RawSnapshotMapping)):
+        result = {
+            (str(key) if plain_strings and isinstance(key, str) else _fail_on_undef(key)):
+            _native_output_value(member, plain_strings, seen)
+            for key, member in value.items()
+            if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT
+        }
+    elif isinstance(value, (list, tuple, _RawSnapshotList)):
+        result = [_native_output_value(member, plain_strings, seen) for member in value
+                  if not isinstance(member, _Omit) and member is not _KEYWORD_OMIT]
+    else:
+        return str(value) if plain_strings and isinstance(value, str) else _fail_on_undef(value)
+    # Lazy containers can create temporary wrappers while materializing members.
+    seen[id(original)] = (original, result)
+    return result
 
 
 def _finalize_text_segment(context, value):
@@ -4063,8 +4098,7 @@ def _concat_file_output(nodes):
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
-    return "".join("None" if value is None else _native_file_text(value)
-                   for value in values if not isinstance(value, _Omit))
+    return "".join(map(str, _native_output_value(values)))
 
 
 def _concat_legacy_setup_native(nodes):
@@ -4114,7 +4148,7 @@ def _join_legacy_setup_text(values):
 def _native_file_text(value):
     if value is None:
         return ""
-    return str(_fail_on_undef(_mark_unsafe(value)))
+    return str(_native_output_value(value, plain_strings=True))
 
 
 class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
@@ -4403,6 +4437,11 @@ class _Templater:
             try:
                 value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
                 if legacy_setup:
+                    if key == "vars" and isinstance(value, _PlayVarView):
+                        # Direct magic vars reads expose source text. The vars
+                        # lookup resolves its selected variable before returning it.
+                        value = _PlayVarView(dict.copy(value), value.scope, value._loop_snapshot,
+                                             resolve_setup_vars=True)
                     value = _mark_unsafe(value, fail_on_undefined=True)
             except _SetupLookupError as error:
                 mode = _setup_lookup_error_mode(kwargs.get("errors"))
@@ -5096,11 +5135,13 @@ class _Templater:
                 prefix = prefix.replace("\n", env.newline_sequence)
                 suffix = suffix.replace("\n", env.newline_sequence)
                 legacy = _legacy_templating()
-                if prefix or suffix:
-                    value = "" if not legacy and isinstance(result, _Omit) else result
+                if (prefix or suffix) and not legacy:
+                    result = _concat_file_output(part for part in (prefix, result, suffix)
+                                                 if not isinstance(part, str) or part)
+                elif prefix or suffix:
                     if _core_at_least(2, 13):
-                        _fail_on_undef(value)
-                    result = prefix + str(_finalize_text_segment(ctx, value)) + suffix
+                        _fail_on_undef(result)
+                    result = prefix + str(_finalize_text_segment(ctx, result)) + suffix
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
@@ -9545,21 +9586,25 @@ def _template_file_options(source, args, warn):
 
     options = {"trim_blocks": _boolean(args.get("trim_blocks", True)),
                "lstrip_blocks": _boolean(args.get("lstrip_blocks", False))}
+    modern = _core_at_least(2, 19)
     for key in _template_task_only_args():
-        if key.endswith(("_start_string", "_end_string")) and args.get(key) is not None:
+        if key.endswith(("_start_string", "_end_string")) and key in args:
             value = args[key]
+            if value is None and not modern:
+                continue
             if not isinstance(value, (str, int, float, bool)):
                 raise ValueError("%s is expected to be a string" % key)
             options[key] = str(value)
-    if _core_at_least(2, 15) and not _core_at_least(2, 19):
+    if _core_at_least(2, 15):
         # Legacy Core validates task overrides when creating the Jinja overlay.
         # Inline headers are applied afterward and bypass that check.
         variable = options.get("variable_start_string", "{{")
-        if variable in (options.get("block_start_string", "{%"), options.get("comment_start_string", "{#")):
+        block = options.get("block_start_string", "{%")
+        comment = options.get("comment_start_string", "{#")
+        if variable in (block, comment) or modern and block == comment:
             raise ValueError("block, variable and comment start strings must be different")
     has_header = source.startswith("#jinja2:")
     if has_header:
-        modern = _core_at_least(2, 19)
         header, delimiter, source = source.partition("\n")
         if not delimiter:
             raise ValueError("missing newline after #jinja2 override")
