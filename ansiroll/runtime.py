@@ -1082,8 +1082,10 @@ def _mark_unsafe_key(key, **options):
 
 def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text=False,
                  preserve_views=False, preserve_lookup_hostvars=False, reject_vault=False,
-                 preserve_native_text=False):
+                 preserve_native_text=False, *, fail_on_undefined=False):
     """Deep-copy `value`, marking template-looking strings as never-templated."""
+    if fail_on_undefined and _is_undef(value):
+        value._fail_with_undefined_error()
     if preserve_lookup_hostvars and isinstance(value, _LookupHostVars):
         return value
     if preserve_included_vars and isinstance(value, _IncludedVars):
@@ -1115,7 +1117,8 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
             out = {}
             _seen[id(value)] = (value, out)
             # Lazy views render on access; plain containers are read raw.
-            if reject_vault and isinstance(value, _LazyTplDict):
+            if (fail_on_undefined and isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping))
+                    or reject_vault and isinstance(value, _LazyTplDict)):
                 items = ((key, value[key]) for key in value)
             elif isinstance(value, (_LazyTplDict, _PlayVarView, _RawSnapshotMapping)):
                 items = value.items()
@@ -1124,19 +1127,23 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
             for key, item in items:
                 marked_key = _mark_unsafe_key(
                     key, _seen=_seen, condition_text=condition_text, preserve_views=preserve_views,
-                    reject_vault=reject_vault, preserve_native_text=preserve_native_text)
+                    reject_vault=reject_vault, preserve_native_text=preserve_native_text,
+                    fail_on_undefined=fail_on_undefined)
                 out[marked_key] = _mark_unsafe(item, _seen, preserve_included_vars, condition_text, preserve_views,
-                                               preserve_lookup_hostvars, reject_vault, preserve_native_text)
+                                               preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                               fail_on_undefined=fail_on_undefined)
             return out
         if isinstance(value, (list, _HostVarEntries, _RawSnapshotList)):
             out = []
             _seen[id(value)] = (value, out)
             items = iter(value) if isinstance(value, (_LazyTplList, _HostVarEntries, _RawSnapshotList)) else list.__iter__(value)
             out.extend(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                    preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in items)
+                                    preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                    fail_on_undefined=fail_on_undefined) for v in items)
             return out
         return tuple(_mark_unsafe(v, _seen, preserve_included_vars, condition_text, preserve_views,
-                                  preserve_lookup_hostvars, reject_vault, preserve_native_text) for v in value)
+                                  preserve_lookup_hostvars, reject_vault, preserve_native_text,
+                                  fail_on_undefined=fail_on_undefined) for v in value)
     return value
 
 
@@ -4387,20 +4394,33 @@ class _Templater:
         view = dict(ctx)
         for term in terms:
             key = str(term)
-            if key in ctx and not key.startswith("__ansiroll"):
-                try:
-                    value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
-                    if legacy_setup and isinstance(value, (dict, list, tuple)):
-                        # Resolve nested members within the vars lookup's error boundary.
-                        value = _mark_unsafe(value)
-                except _SetupLookupError as error:
-                    mode = _setup_lookup_error_mode(kwargs.get("errors"))
-                    if not legacy_setup or mode == "strict":
-                        raise
-                    if mode == "warn":
-                        _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
-                    return None
-                view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
+            if key not in ctx:
+                if legacy_setup and "default" not in kwargs:
+                    break
+                continue
+            if key.startswith("__ansiroll"):
+                continue
+            try:
+                value = _keyword_omit_value(self.resolve_variable(key, ctx[key], ctx), ctx)
+                if legacy_setup:
+                    value = _mark_unsafe(value, fail_on_undefined=True)
+            except _SetupLookupError as error:
+                mode = _setup_lookup_error_mode(kwargs.get("errors"))
+                if not legacy_setup or mode == "strict":
+                    raise
+                if mode == "warn":
+                    _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, error))
+                return None
+            except _CapturedTemplateError:
+                raise
+            except jinja2.UndefinedError:
+                if not legacy_setup:
+                    raise
+                view.pop(key, None)
+                if "default" not in kwargs:
+                    break
+                continue
+            view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
         return view
 
     def _keyword_member(self, access, container, key):

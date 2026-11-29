@@ -1040,6 +1040,32 @@ def test_implicit_setup_cannot_suppress_uncaptured_controller_file(tmp_path):
     assert "setup requires an uncaptured controller file 'target.txt'" in proc.stdout
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")
+@pytest.mark.parametrize(("expression", "failure"), [
+    ("{{ query('vars', 'absent', 'bad', errors='ignore') | length }}", "1"),
+    ("{{ 'ok' if query('vars', 'payload', default='fallback') == ['fallback'] else other_missing }}", "0"),
+])
+def test_legacy_setup_vars_lookup_stops_at_the_first_undefined_value(tmp_path, expression, failure):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    bad: "{{ lookup('file', 'missing-fixture.txt') }}"
+    payload:
+      first: "{{ missing }}"
+      later: "{{ lookup('file', 'missing-fixture.txt') }}"
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("EXPRESSION", json.dumps(expression)))
+    _, native = _ansible(path, tmp_path)
+    _, standalone = _ansiroll(path, tmp_path)
+    assert native[3] == failure
+    assert standalone == native
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core eagerly loads setup defaults")
 @pytest.mark.parametrize(("expression", "failed"), [
     ('query("ansible.builtin.file", path_name)', False),
