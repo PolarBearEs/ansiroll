@@ -1121,10 +1121,11 @@ _ACTION_RESULT_FIELDS = frozenset((
 
 
 class _ExecutorResult(dict):
-    def __init__(self, result, executor_fields=()):
+    def __init__(self, result, executor_fields=(), *, callback_diagnostics=None):
         super().__init__(result)
         self.executor_fields = set(executor_fields)
         self.module_fields = {}
+        self.callback_diagnostics = callback_diagnostics
 
     def set_executor_field(self, key, value):
         if key in self and key not in self.executor_fields and _core_at_least(2, 21):
@@ -1183,24 +1184,33 @@ class _LoopItem:
 
 
 class _LoopItemResult(dict):
-    def __init__(self, result, extended):
+    def __init__(self, result, extended, *, callback_diagnostics=None, diagnostic_bindings=()):
         super().__init__(result)
         self.extended = extended if self.get("ansible_loop") is extended else None
+        self.callback_diagnostics = callback_diagnostics
+        self.diagnostic_bindings = diagnostic_bindings
 
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     executor_fields = getattr(result, "executor_fields", ())
+    module_fields = getattr(result, "module_fields", {})
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
         projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        projected = {**result, **{key: value for key, value in bindings.items()
-                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
-        projected.update(getattr(result, "module_fields", {}))
-    return _LoopItemResult(projected, item.extended)
+        bindings = {key: value for key, value in bindings.items()
+                    if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}
+        projected = {**result, **bindings, **module_fields}
+    diagnostics = getattr(result, "callback_diagnostics", None)
+    diagnostic_bindings = ()
+    if diagnostics:
+        diagnostic_bindings = tuple(key for key in ("exception", "warnings", "deprecations")
+                                    if key in bindings and key not in module_fields)
+    return _LoopItemResult(projected, item.extended, callback_diagnostics=diagnostics,
+                           diagnostic_bindings=diagnostic_bindings)
 
 
 def _public_loop_result(result):
@@ -5740,6 +5750,19 @@ class Runtime:
             frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
                                    else loop_label)
         if self.on_result:
+            if not no_log:
+                diagnostics = getattr(result, "callback_diagnostics", None)
+                if diagnostics:
+                    frame["callback_diagnostics"] = diagnostics
+                entries = result.get("results") if not is_item and node.get("loop") is not None else None
+                if isinstance(entries, list):
+                    loop_diagnostics = {
+                        str(i): {"summaries": entry.callback_diagnostics, "bindings": entry.diagnostic_bindings}
+                        for i, entry in enumerate(entries)
+                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics
+                    }
+                    if loop_diagnostics:
+                        frame["loop_diagnostics"] = loop_diagnostics
             if public_loop_item is not None and controller_transport:
                 frame["loop"] = {
                     "name": public_loop_item.name,
@@ -7100,7 +7123,11 @@ class Runtime:
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
-                        res.set_executor_field("break_when_result", str(ex))
+                        message = str(ex)
+                        res.set_executor_field("break_when_result", message)
+                        res.callback_diagnostics = dict(
+                            res.callback_diagnostics or {}, exception={"event": {"msg": message}},
+                        )
                         stop = True
                     else:
                         if _core_at_least(2, 21):
@@ -7316,8 +7343,17 @@ class Runtime:
             delay = 1
         args_cache = {}
         attempt_ctx = dict(ctx)
+        retry_diagnostics = {}
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
+            diagnostics = getattr(res, "callback_diagnostics", None) or {}
+            for key in ("warnings", "deprecations"):
+                if diagnostics.get(key):
+                    retry_diagnostics.setdefault(key, []).extend(diagnostics[key])
+            if retry_diagnostics:
+                if not isinstance(res, _ExecutorResult):
+                    res = _ExecutorResult(res)
+                res.callback_diagnostics = dict(diagnostics, **retry_diagnostics)
             if (res.pop("_ansiroll_action_skipped", False) or res.pop("_ansiroll_unknown_outcome", False)
                     or res.get("unreachable") or attempts <= 1):
                 return res
@@ -7615,7 +7651,8 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
+                              callback_diagnostics=getattr(res, "callback_diagnostics", None))
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -7841,8 +7878,11 @@ class Runtime:
         cw = task.get("changed_when")
         fw = task.get("failed_when")
         module_failed = res.get("failed", False)
-        module_exception = res.get("exception") or res.get("msg")
+        action_exception = res.get("exception")
+        module_exception = action_exception or res.get("msg")
         changed_when_failed = False
+        rejected_condition = False
+        failed_when_diagnostic = None
         try:
             if cw is not None:
                 try:
@@ -7889,8 +7929,11 @@ class Runtime:
                             "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
+                    failed_when_diagnostic = "A 'failed_when' expression failed: %s" % ex
                 else:
                     res["failed"] = fw_result
+                    if fw_result:
+                        failed_when_diagnostic = "A 'failed_when' expression evaluated to 'True'."
                     res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
                         res.set_executor_field(
@@ -7899,8 +7942,16 @@ class Runtime:
                         if not fw_result:
                             res.pop("exception", None)
         except UntrustedConditional as ex:
+            rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
+        if failed_when_diagnostic is not None and _core_at_least(2, 21):
+            res.callback_diagnostics = dict(res.callback_diagnostics or {}, exception=failed_when_diagnostic)
+        elif res.callback_diagnostics and (
+                rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
+            res.callback_diagnostics = {
+                name: value for name, value in res.callback_diagnostics.items() if name != "exception"
+            }
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
@@ -10788,7 +10839,9 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
-        return reply.get("result", {})
+        result = reply.get("result", {})
+        diagnostics = reply.get("callback_diagnostics")
+        return _ExecutorResult(result, callback_diagnostics=diagnostics) if diagnostics else result
 
     rt.unarchive_fallback_fn = _delegate
     if not delegate_on_target:
