@@ -3900,7 +3900,7 @@ def _bake_sources(node, task, basedir, *, controller_execution=False, unknown_de
                 different_target = resolved != os.path.realpath(path)
                 if different_target:
                     roots = _role_source_roots(task, basedir)
-                    leaf = os.path.basename(args["src"])
+                    leaf = os.path.basename(rel)
                     hidden_leaf = (leaf if leaf.startswith(".") and leaf not in (".", "..")
                                    and leaf == os.path.basename(read_path) == os.path.basename(resolved) else None)
                     if not (any(_visible_below(read_path, root, hidden_leaf=hidden_leaf) for root in roots)
@@ -4480,16 +4480,18 @@ def _omitted_role_parent_routes(base, parents, visible_roots, cache, remaining, 
             entry = Runtime._omitted_role_directory(current + "/" + name)
             if linked:
                 target = os.path.realpath(child)
+                could_be_directory = True
                 if allowed(target) and any(_visible_below(target, root) for root in visible_roots):
                     try:
-                        os.stat(child)
+                        could_be_directory = stat.S_ISDIR(os.stat(child).st_mode)
                     except (FileNotFoundError, NotADirectoryError):
                         # A dangling link inside the search root cannot shadow a later source.
                         continue
                     except OSError:
                         pass
                 # A link not listed as a directory might be unresolved.
-                aliases[entry] = None
+                if could_be_directory:
+                    aliases[entry] = None
             if endpoint:
                 markers.add(entry + ":entry")
     return markers, aliases

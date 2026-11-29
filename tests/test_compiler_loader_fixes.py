@@ -119,7 +119,7 @@ def _bundle_json(source, entry="plays.json"):
 
 
 @pytest.mark.parametrize("action, subdir", [("template", "templates"), ("copy", "files")])
-@pytest.mark.parametrize("literal_loop", [False, True])
+@pytest.mark.parametrize("literal_loop", [False, True, "whole"])
 @pytest.mark.parametrize("basename", ["app.txt", ".app.txt"])
 def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch, action, subdir, literal_loop,
                                                          basename):
@@ -131,6 +131,9 @@ def test_literal_role_source_reads_loader_normalized_path(tmp_path, monkeypatch,
     dest = tmp_path / "installed"
     rendered_name = "{{ item }}/" + basename if literal_loop else source
     loop = "  loop: ['${ANSIROLL_TEST_ROLE_SOURCE_NAME}']\n" if literal_loop else ""
+    if literal_loop == "whole":
+        rendered_name = "{{ item }}"
+        loop = "  loop: ['%s']\n" % source
     selected = "selected payload\n"
     if action == "template":
         selected = "{{ template_fullpath }} ({{ template_mtime.year }})\n"
@@ -1523,7 +1526,7 @@ def test_compile_dynamic_archive_preserves_live_only_omitted_link_endpoints(tmp_
 @pytest.mark.parametrize("suffix", ["app.zip", "sibling/../app.zip"])
 @pytest.mark.parametrize("layout", [
     "missing", "present", "unreadable", "outside", "dangling", "linked", "unreadable-link", "outside-link",
-    "dangling-intermediate", "unreadable-intermediate", "outside-intermediate",
+    "dangling-intermediate", "unreadable-intermediate", "outside-intermediate", "file-intermediate",
 ])
 def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
         tmp_path, monkeypatch, suffix, layout):
@@ -1557,7 +1560,9 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
     if layout.endswith("-intermediate"):
         endpoint = target / "dead"
         link_target = tmp_path / "missing" if layout == "outside-intermediate" else target / "missing"
-        endpoint.symlink_to(link_target, target_is_directory=True)
+        if layout == "file-intermediate":
+            link_target.write_text("ordinary file")
+        endpoint.symlink_to(link_target, target_is_directory=layout != "file-intermediate")
         (late / "dead").mkdir()
         suffix = "dead/../" + suffix
     if layout == "unreadable":
@@ -1591,7 +1596,7 @@ def test_compile_dynamic_archive_follows_physical_parent_of_omitted_symlink(
     task = {"action": "unarchive", "runtime_id": "archive-fixture"}
     assert loader._bake_search_tree(task, SimpleNamespace(_role=object()), str(tmp_path), "files", "{{ name }}.zip")
     task = json.loads(json.dumps(task))
-    if layout in ("missing", "dangling", "dangling-intermediate"):
+    if layout in ("missing", "dangling", "dangling-intermediate", "file-intermediate"):
         runtime = Runtime({}, "", {}, native_only=True)
 
         def fail_live_read(*args, **kwargs):
