@@ -2638,6 +2638,18 @@ class _DelegatedTemplateValue:
         return self._value
 
 
+_CONTROLLER_VAULT_ERROR = "could not serialize selected vars file value: Vault value is undecryptable"
+
+
+class _UnavailableControllerVault(_DelegatedTemplateValue):
+    def __init__(self):
+        super().__init__(self._unavailable)
+
+    @staticmethod
+    def _unavailable():
+        raise VarsFilesError(_CONTROLLER_VAULT_ERROR)
+
+
 class _LoopVarsSnapshot(dict):
     """The task's magic vars mapping before its loop bindings were applied."""
 
@@ -9943,6 +9955,9 @@ def _delegate_fallback_member(value, key, undefined, errors, mapping_keys, path,
 def _delegate_fallback_value(value, undefined, errors, mapping_keys, path=(), scalars=None, unsafe_paths=None,
                              on_bad_key=None):
     """Keep each member's position and classify failures at its own path."""
+    if isinstance(value, _UnavailableControllerVault):
+        errors.append((path, _CONTROLLER_VAULT_ERROR))
+        return None
     if isinstance(value, (dict, _RawSnapshotMapping)):
         keys = list(value)
         native_text_type = scalars[2] if scalars is not None else None
@@ -10398,10 +10413,14 @@ def _is_inline_template_data(value):
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None):
+                   lazy_play=None, controller_vars=None, inline_literals=False, metadata=None, template_metadata=None,
+                   template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+    template_wire_types = (_UnavailableControllerVault,)
+    if template_native_text:
+        template_wire_types += (_LegacyNativeText,) + _WIRE_SCALAR_TYPES
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
@@ -10447,9 +10466,11 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    _contains_typed_mapping_keys(value) or _contains_wire_types(
-                        value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)):
-                packed = _pack_delegated_value(value, preserve_scalars=True, native_text_type=_LegacyNativeText)
+                    (template_native_text and _contains_typed_mapping_keys(value))
+                    or _contains_wire_types(value, template_wire_types)):
+                packed = _pack_delegated_value(
+                    value, preserve_scalars=template_native_text,
+                    native_text_type=_LegacyNativeText if template_native_text else None)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
@@ -10459,17 +10480,22 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     return safe
 
 
-def _decode_controller_vars_file_values(value):
-    def unavailable():
-        raise VarsFilesError("could not serialize selected vars file value: Vault value is undecryptable")
+def _decode_controller_vars_file_values(variables):
+    seen = set()
 
-    if isinstance(value, dict):
-        if value.keys() == {"__ansiroll_vault__"}:
-            return _DelegatedTemplateValue(unavailable)
-        return {key: _decode_controller_vars_file_values(member) for key, member in value.items()}
-    if isinstance(value, list):
-        return [_decode_controller_vars_file_values(member) for member in value]
-    return value
+    def decode(value):
+        if isinstance(value, dict) and value.keys() == {"__ansiroll_vault__"}:
+            return _UnavailableControllerVault()
+        if isinstance(value, (dict, list)) and id(value) not in seen:
+            seen.add(id(value))
+            members = value.items() if isinstance(value, dict) else enumerate(value)
+            for key, member in members:
+                value[key] = decode(member)
+        return value
+
+    for key, value in variables.items():
+        variables[key] = decode(value)
+    return variables
 
 
 def agent_main():
@@ -10502,6 +10528,8 @@ def agent_main():
     _restore_startup_loop_items(g.get("_INJECTED_LOOP_ITEMS"), {
         "host": injected_vars, "overrides": host_var_overrides, "rescue": rescue_vars,
     })
+    for variables in (injected_vars, extra_vars, host_var_overrides):
+        _decode_controller_vars_file_values(variables)
     host_vars.update(injected_vars)
     host_var_overrides.update(rescue_vars)
     _restore_delegated_mapping_keys(extra_vars, mapping_keys.get("extra", ()))
@@ -10604,7 +10632,7 @@ def agent_main():
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
         var_metadata = {} if missing_archive else None
-        template_metadata = {} if template_native_text else None
+        template_metadata = {} if action == "template" else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
@@ -10612,7 +10640,7 @@ def agent_main():
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
-                                   template_metadata=template_metadata),
+                                   template_metadata=template_metadata, template_native_text=template_native_text),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),

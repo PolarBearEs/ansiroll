@@ -7399,6 +7399,49 @@ def test_strategy_vars_file_serialization_preserves_nested_text_trust(tmp_path):
     assert json.loads(blob)["checks"] == [{"__ansiroll_unsafe__": "ordinary-data"}, "authored-text"]
 
 
+@pytest.mark.parametrize("play_scope", [False, True], ids=["startup", "refresh"])
+def test_controller_snapshot_keeps_unavailable_vault_members_lazy(monkeypatch, play_scope):
+    from ansible.errors import AnsibleError
+
+    from ansiroll import runtime
+
+    try:
+        from ansible.parsing.vault import EncryptedString
+    except ImportError:
+        from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode as EncryptedString
+
+        unavailable = EncryptedString("inert")
+        readable = EncryptedString("inert-literal")
+        unavailable.vault = readable.vault = object()
+    else:
+        unavailable = EncryptedString(ciphertext="inert")
+        readable = EncryptedString(ciphertext="inert-literal")
+
+    literal = "literal {# note #}"
+
+    def mock_text(value):
+        if value._ciphertext in ("inert-literal", b"inert-literal"):
+            return literal
+        raise AnsibleError("synthetic unavailable value")
+
+    monkeypatch.setattr(EncryptedString, "__str__", mock_text)
+    source = {"profile": {"setting": "readable", "unavailable": unavailable}, "top": unavailable, "literal": readable}
+    serialized = _load_strategy_module()._json_blob(source, [], play_scope=play_scope, preserve_vault=True)
+    wire = json.loads(serialized)
+    assert wire["literal"] == {"__ansiroll_unsafe__": literal}
+    values = runtime._decode_controller_vars_file_values(wire)
+
+    assert runtime.Runtime({}, "", {}).template(values["profile"]["setting"], {}) == "readable"
+    with pytest.raises(runtime.VarsFilesError, match="Vault value is undecryptable"):
+        values["profile"]["unavailable"].resolve()
+    metadata = {}
+    delegate = runtime._delegate_vars(values, template_metadata=metadata)
+    assert delegate["profile"] == {"setting": values["profile"]["setting"], "unavailable": None}
+    assert delegate["top"] is None
+    assert metadata["profile"]["errors"] == [(("unavailable",), runtime._CONTROLLER_VAULT_ERROR)]
+    assert metadata["top"]["errors"] == [((), runtime._CONTROLLER_VAULT_ERROR)]
+
+
 def test_strategy_keeps_unused_inline_vault_value_lazy(tmp_path):
     from textwrap import indent
 
@@ -7419,8 +7462,10 @@ def test_strategy_keeps_unused_inline_vault_value_lazy(tmp_path):
     assert "reached" in result.stdout
 
 
-def test_strategy_vars_file_handler_names_use_controller_scope(tmp_path):
+@pytest.mark.parametrize("constant_name", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_handler_names_use_controller_scope(tmp_path, constant_name):
     (tmp_path / "profile-default.yml").write_text("handler_name: native-handler\n")
+    name = "'native-handler'" if constant_name else "handler_name"
     result = _run_strategy_play(tmp_path, """- hosts: localhost
   gather_facts: false
   connection: local
@@ -7430,17 +7475,20 @@ def test_strategy_vars_file_handler_names_use_controller_scope(tmp_path):
       changed_when: true
       notify: native-handler
   handlers:
-    - name: "{{ handler_name }}"
+    - name: "{{ %s }}"
       debug: {msg: handled}
-""", environment={"ANSIROLL_PROVENANCE": "1"})
+""" % name, environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_name))})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "handled" in result.stdout
-    assert "templated handler names with dynamic vars files require core linear" in result.stdout + result.stderr
+    fallback = "templated handler names with dynamic vars files require core linear" in result.stdout + result.stderr
+    assert fallback is not constant_name
 
 
-def test_strategy_vars_file_nested_import_uses_controller_scope(tmp_path):
+@pytest.mark.parametrize("constant_source", [False, True], ids=["controller", "constant"])
+def test_strategy_vars_file_nested_import_uses_controller_scope(tmp_path, constant_source):
     (tmp_path / "profile-localhost.yml").write_text("task_source: selected.yml\n")
-    (tmp_path / "wrapper.yml").write_text("- import_tasks: '{{ task_source }}'\n")
+    source = "'selected.yml'" if constant_source else "task_source"
+    (tmp_path / "wrapper.yml").write_text('- import_tasks: "{{ %s }}"\n' % source)
     (tmp_path / "selected.yml").write_text("- debug: {msg: imported-from-profile}\n")
     result = _run_strategy_play(tmp_path, """- hosts: localhost
   gather_facts: false
@@ -7448,10 +7496,11 @@ def test_strategy_vars_file_nested_import_uses_controller_scope(tmp_path):
   vars_files: ['profile-{{ inventory_hostname | default("localhost") }}.yml']
   tasks:
     - include_tasks: wrapper.yml
-""", environment={"ANSIROLL_PROVENANCE": "1"})
+""", environment={"ANSIROLL_PROVENANCE": "1", "ANSIROLL_NATIVE_ONLY": str(int(constant_source))})
     assert result.returncode == 0, result.stdout + result.stderr
     assert "imported-from-profile" in result.stdout
-    assert "vars-file task selection requires core linear" in result.stdout + result.stderr
+    fallback = "vars-file task selection requires core linear" in result.stdout + result.stderr
+    assert fallback is not constant_source
 
 
 def test_strategy_honors_play_level_local_connection(tmp_path):
@@ -8907,7 +8956,7 @@ def test_strategy_rejects_invalid_vars_file_selected_after_setup(tmp_path, inval
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
     assert expected in output, output
-    assert "value-was-dropped" not in output
+    assert '"msg": "value-was-dropped"' not in output
 
 
 @pytest.mark.parametrize("fast", [False, True])

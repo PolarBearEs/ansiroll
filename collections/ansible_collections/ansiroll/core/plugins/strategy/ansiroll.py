@@ -1773,7 +1773,7 @@ class StrategyModule(StrategyBase):
         def snapshot(values, scope):
             return _json_blob(values, mapping_keys[scope],
                               scalars=scalars.setdefault(scope, []) if native_text_type or scope == "overrides" else None,
-                              native_text_type=native_text_type)
+                              native_text_type=native_text_type, preserve_vault=True)
 
         loop_items = []
         references = {}
@@ -2652,7 +2652,8 @@ def _compact_startup_loop_items(values, table, identities, *, private=False, nat
     return snapshot, references
 
 
-def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_scope=False, native_text_type=None):
+def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_scope=False,
+               native_text_type=None, preserve_vault=False):
     from ansiroll.loader import _tag_untrusted
     from ansiroll.runtime import _WIRE_SCALAR_TYPES, _contains_typed_mapping_keys, _contains_wire_types, _pack_delegated_value
 
@@ -2671,8 +2672,9 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
     wire_types = _WIRE_SCALAR_TYPES if scalars is not None else ()
     if native_text_type is not None:
         wire_types += (native_text_type,)
+    preserve_vault = preserve_vault or play_scope
     try:
-        tagged = _tag_untrusted(values, template_syntax_only=not play_scope, preserve_vault=play_scope,
+        tagged = _tag_untrusted(values, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
                                 native_text_type=native_text_type)
         if ((mapping_keys is None or not _contains_typed_mapping_keys(tagged))
                 and (not wire_types or not _contains_wire_types(tagged, wire_types))):
@@ -2682,7 +2684,7 @@ def _json_blob(values, mapping_keys=None, *, strict_keys=(), scalars=None, play_
     safe = {}
     for k, v in (values or {}).items():
         try:
-            v = _tag_untrusted(v, template_syntax_only=not play_scope, preserve_vault=play_scope,
+            v = _tag_untrusted(v, template_syntax_only=not play_scope, preserve_vault=preserve_vault,
                                 native_text_type=native_text_type)
             typed_keys = mapping_keys is not None and _contains_typed_mapping_keys(v)
             typed_values = bool(wire_types) and _contains_wire_types(v, wire_types)

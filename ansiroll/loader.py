@@ -1633,13 +1633,38 @@ def _tag_untrusted(value, template_syntax_only=False, preserve_vault=False, *, t
         def untrusted(v):
             return not TrustedAsTemplate.is_tagged_on(v)
 
+    encrypted = unavailable = ()
+    legacy_vault = False
+    if preserve_vault:
+        try:
+            from ansible._internal._templating._jinja_common import VaultExceptionMarker
+            from ansible.parsing.vault import EncryptedString
+        except ImportError:
+            from ansible.parsing.yaml.objects import AnsibleVaultEncryptedUnicode
+
+            encrypted = (AnsibleVaultEncryptedUnicode,)
+            legacy_vault = True
+        else:
+            encrypted = (EncryptedString,)
+            unavailable = (VaultExceptionMarker,)
+
     def walk(v):
         if native_text_type is not None and isinstance(v, native_text_type):
             return v
-        if preserve_vault and getattr(v, "_ciphertext", None) is not None:
-            from .compiler import _json_default
-
-            return _json_default(v)
+        if isinstance(v, unavailable):
+            return {"__ansiroll_vault__": None}
+        if isinstance(v, encrypted):
+            if legacy_vault and v.vault is None:
+                return {"__ansiroll_vault__": None}
+            try:
+                plaintext = str(v)
+            except Exception:
+                # Only an error marker needs to cross to the execution host.
+                return {"__ansiroll_vault__": None}
+            if legacy_vault and tag_values and untrusted(v):
+                if not template_syntax_only or any(token in plaintext for token in ("{{", "{%", "{#")):
+                    return {"__ansiroll_unsafe__": plaintext}
+            return walk(plaintext)
         if tag_values and isinstance(v, str) and untrusted(v):
             if not template_syntax_only or "{{" in v or "{%" in v or "{#" in v:
                 return {"__ansiroll_unsafe__": str(v)}
@@ -1922,7 +1947,8 @@ def _has_dynamic_include(nodes):
     return False
 
 
-def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True):
+def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_plugins=True,
+                     defer_unknown_lookups=False):
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
@@ -1969,6 +1995,10 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
             if not call.args or not isinstance(call.args[0], nodes.Const):
                 return True
             if call.args[0].value not in ("vars", "ansible.builtin.vars", "ansible.legacy.vars"):
+                # Plugins can inspect their entire variable context. An
+                # opaque lookup cannot prove a controller include is stable.
+                if defer_unknown_lookups:
+                    return True
                 continue
             if call.dyn_args is not None:
                 return True
@@ -2570,7 +2600,7 @@ def _include_import_scope(task, includes):
             from .runtime import _selector_template_sources
 
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
-            if templates and controller_scope:
+            if controller_scope and any(not _is_literal_include_template(source) for source in templates):
                 raise ValueError("templated imports with dynamic vars files require core linear")
             selector_reads = set()
             for source in templates:
@@ -3019,6 +3049,7 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     # Higher mappings can inherit keys from vars_files when hashes are merged.
     higher_names = set().union(*higher_layers)
     incomplete_scope = includes.incomplete or includes.unresolved_vars_file
+    controller_vars_files = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     replayed_names = higher_names if incomplete_scope else higher_names & includes.vars_file_writes
     vars_file_inputs = dict.fromkeys(replayed_names, frozenset())
     for layer in higher_layers:
@@ -3069,10 +3100,11 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
     def is_runtime(name):
         if name in loop_names or variables.get(name) is _UNRESOLVED_INCLUDE_VALUE:
             return True
-        if name == "vars" and includes.controller_execution and incomplete_scope:
+        if ((name == "vars" and includes.controller_execution and incomplete_scope)
+                or (name in ("vars", "hostvars") and controller_vars_files)):
             return True
         if ((incomplete_scope or name in includes.vars_file_writes)
-                and name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)
+                and (controller_vars_files or (name not in _MAGIC_VAR_NAMES and not is_reserved_name(name)))
                 and vars_file_can_change(name)):
             return True
         if not (_can_write_var(includes.runtime_writes, name) or _can_write_var(includes.variant_writes, name)):
@@ -3083,7 +3115,8 @@ def _template_include_value(task, value, includes, *, runtime_portable=False, po
             DEFAULT_HASH_BEHAVIOUR == "merge" and isinstance(extra_vars[name], dict)
         )
 
-    if _depends_on_vars(value, variables, is_runtime):
+    if _depends_on_vars(value, variables, is_runtime, allow_plugins=not controller_vars_files,
+                        defer_unknown_lookups=controller_vars_files):
         return _UNRESOLVED_INCLUDE_VALUE
     if runtime_portable or includes.compile_selected_vars is None or portable:
         from .runtime import _selector_template_sources
@@ -3511,6 +3544,8 @@ def _handler_match(task, *, controller_execution=False):
             return match
         play = _play_of(task)
         if controller_execution and _has_templated_vars_files(play):
+            if _is_literal_include_template(names[0]):
+                return match
             # Core resolves handler names in a hostless scope. That scope can
             # select a vars file whose values must stay on the controller.
             match["controller_handler_name"] = True
