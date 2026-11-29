@@ -409,6 +409,606 @@ def test_implicit_setup_eagerly_renders_legacy_defaults(tmp_path):
     assert result == expected
 
 
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("fail_on_undefined", [True, False], ids=["strict", "keep-undefined"])
+def test_implicit_setup_validates_unrelated_defaults_on_legacy_core(
+        tmp_path, monkeypatch, use_strategy, fail_on_undefined):
+    if MODERN_TEMPLATING and not fail_on_undefined:
+        pytest.skip("modern Core does not offer the legacy undefined-variable setting")
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", str(fail_on_undefined))
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      owner: "{{ undefined_copy_owner }}"
+      group: "{{ [undefined_copy_group] }}"
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"),
+        use_strategy=use_strategy)
+    assert recap[3] == ("1" if fail_on_undefined and not MODERN_TEMPLATING else "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("via_alias", [False, True])
+def test_legacy_setup_rejects_uncaptured_lookups_if_called(tmp_path, monkeypatch, active, via_alias):
+    from ansiroll.runtime import Runtime
+
+    call = 'query("fixture_lookup")'
+    expression = '{{ %s if use_lookup else "inactive" }}' % ("fixture_alias" if via_alias else call)
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    fixture_alias: '{{ CALL }}'
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("CALL", call).replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("EXPRESSION", json.dumps(expression)))
+    plays, _ = parse_playbook(str(path))
+    frames = []
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"use_lookup": active},
+                      on_result=frames.append)
+    calls = []
+    runtime.templater._lookup_loaded["fixture_lookup"] = lambda terms, variables: calls.append(terms) or ["ordinary"]
+    monkeypatch.setattr(runtime, "run_module", lambda *a, **kw: {"ansible_facts": {}})
+    # Exercise the plain strings that the standalone artifact deserializes.
+    runtime.run_play(json.loads(json.dumps(plays[0])))
+    assert not calls
+    assert runtime.failed == active
+    if active:
+        assert "uncaptured controller lookup 'fixture_lookup'" in frames[0]["result"]["msg"]
+    else:
+        assert runtime.templater.render_string("{{ %s }}" % call, runtime.ctx()) == ["ordinary"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't use the legacy undefined setting")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("access", ["optional_owner", "opts.owner", "lookup('vars', 'optional_owner')"])
+def test_legacy_setup_keeps_nested_undefined_alias_sources(tmp_path, monkeypatch, native, access):
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    expression = "{{ 'used alias' if ACCESS is defined else missing_fallback | mandatory }}".replace("ACCESS", access)
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    optional_owner: '{{ missing_owner }}'
+    opts:
+      owner: '{{ missing_owner }}'
+  module_defaults:
+    COPY_ACTION:
+      owner: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("EXPRESSION", json.dumps(expression)))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_keeps_only_header_body_when_alias_is_undefined(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    flag: |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ missing_flag ]]
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag == "[[ missing_flag ]]" else missing | mandatory }}'
+  tasks: []
+""")
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy Core using qualified gather_facts defaults")
+@pytest.mark.parametrize(("expression", "expected_failure"), [
+    ('{{ lookup("file", "missing-setup-fixture.txt", errors="ignore") }}', None),
+    ('{{ lookup("file", "missing-setup-fixture.txt", errors="warn") }}', None),
+    ("{{ null_fixture }}\n", "0"),
+], ids=["ignored-file", "warned-file", "bare-null"])
+def test_legacy_gather_defaults_preserve_null_rendering(tmp_path, monkeypatch, expression, expected_failure):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    null_fixture: null
+  module_defaults:
+    ansible.builtin.gather_facts:
+      gather_timeout: EXPRESSION
+  tasks: []
+""".replace("EXPRESSION", json.dumps(expression)))
+    # Core versions differ on converting the empty lookup result to a timeout.
+    if expected_failure is not None:
+        assert recap[3] == expected_failure
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+@pytest.mark.parametrize(("expression", "expected_failure"), [
+    ("{{ 'Synthetic note' | comment('cblock') }}", "0"),
+    ("{{ 'a' | ansible.builtin.regex_replace('a', 'b') }}", "0"),
+    ("{{ 'a' | ansible.legacy.regex_replace('a', 'b') }}",
+     "0" if Version(__version__) >= Version("2.14") else "1"),
+    ("{{ 'Synthetic note' | ansible.legacy.comment }}",
+     "0" if Version(__version__) >= Version("2.14") else "1"),
+    ("{# unterminated", "1"),
+    ("{# {{ unused_comment_name | mandatory }} #}", "0"),
+    ("#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ missing_owner ]]",
+     "1" if Version(__version__) >= Version("2.15.2") else "0"),
+    ("#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ 'Synthetic note' | comment ]]", "0"),
+])
+def test_legacy_setup_renders_unrelated_default_template_syntax(tmp_path, expression, expected_failure):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("EXPRESSION", json.dumps(expression)))
+    assert recap[3] == expected_failure
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+def test_legacy_setup_renders_mapping_defaults_with_custom_delimiters(tmp_path):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    setup_args: {filter: FILTER}
+  module_defaults:
+    SETUP_ACTION: |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ setup_args ]]
+  tasks:
+    - debug:
+        msg: "{{ 'filtered' if ansible_facts.distribution is defined and ansible_facts.distribution_version is undefined else 'unfiltered' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FILTER", "ansible_distribution" if LEGACY_SETUP else "[ansible_distribution]"))
+    assert messages == ["filtered"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+@pytest.mark.parametrize(("value", "type_test"), [("'23' | string", "string"), ("'23'", "number")])
+def test_legacy_native_setup_preserves_explicit_strings_in_inline_headers(tmp_path, monkeypatch, value, type_test):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    flag: |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ VALUE ]]
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag is TYPE_TEST else missing | mandatory }}'
+  tasks: []
+""".replace("VALUE", value).replace("TYPE_TEST", type_test))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core with inline custom delimiters")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("header", [False, True])
+def test_legacy_setup_converts_aliases_and_json_literals(tmp_path, monkeypatch, native, header):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    value = "'23' | string" if native else "'[true, null]'"
+    template = "{{ alias }}"
+    if header:
+        template = "#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ alias ]]"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    alias: ALIAS
+    flag: FLAG
+  module_defaults:
+    ansible.builtin.copy:
+      content: '{{ "valid" if flag is TYPE_TEST else missing | mandatory }}'
+  tasks: []
+""".replace("ALIAS", json.dumps("{{ " + value + " }}"))
+       .replace("FLAG", json.dumps(template)).replace("TYPE_TEST", "string" if native else "sequence and flag is not string"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core eagerly templates unrelated defaults")
+def test_legacy_setup_keeps_backslash_in_lookup_filename(tmp_path):
+    _, recap = _assert_parity(tmp_path, r"""
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ lookup('file', 'probe\name.txt') }}
+  tasks: []
+""", {"probe\\name.txt": "fixture\n"})
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.15.2"),
+                    reason="legacy Core that detects inline custom delimiters")
+def test_legacy_setup_reports_invalid_inline_delimiters_at_gathering(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  module_defaults:
+    ansible.builtin.copy:
+      content: |-
+        #jinja2:variable_start_string:None
+        {{ 'synthetic' }}
+  tasks: []
+""")
+    _, recap = _ansiroll(path, tmp_path)
+    assert recap[3] == "1"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+@pytest.mark.parametrize("condition", ["literal", "header", "undefined-alias", "null-alias", "spaced-null-alias",
+                                      "non-native-boolean", "native-number"])
+def test_legacy_setup_limits_controller_lookup_values_to_setup(tmp_path, monkeypatch, condition):
+    from ansiroll.runtime import Runtime
+
+    via_header = condition == "header"
+    if via_header and Version(__version__) < Version("2.15.2"):
+        pytest.skip("Core doesn't detect inline custom delimiters")
+    monkeypatch.setenv("ANSIROLL_SETUP_FIXTURE", "synthetic")
+    monkeypatch.setenv("ANSIROLL_SETUP_UNUSED_FIXTURE", "unused")
+    check = "flag"
+    flag = "#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ false ]]" if via_header else False
+    if condition == "undefined-alias":
+        monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+        flag = "{{ missing_flag }}"
+        check = "not (flag | default(false))"
+    if condition in ("null-alias", "spaced-null-alias"):
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+        spaced = condition == "spaced-null-alias"
+        flag = " {{ none }} " if spaced else "{{ none }}"
+        check = "flag != '  '" if spaced else "flag != ''"
+    if condition == "non-native-boolean":
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+        flag = "{{ 'False' }}"
+    if condition == "native-number":
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+        flag, check = "{{ '0' }}", "flag != 0"
+    value = "lookup('env', 'ANSIROLL_SETUP_FIXTURE')"
+    expression = "'unused branch' if %s else ('captured' if %s == 'synthetic' else missing | mandatory)" % (check, value)
+    if via_header:
+        expression = "#jinja2:variable_start_string:'[[', variable_end_string:']]'\n[[ %s ]]" % expression
+    else:
+        expression = "{{ %s }}" % expression
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    flag: FLAG
+    literal: !unsafe |-
+      #jinja2:variable_start_string:'[[', variable_end_string:']]'
+      [[ lookup('env', 'ANSIROLL_SETUP_UNUSED_FIXTURE') ]]
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+      owner: '{{ literal }}'
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("FLAG", json.dumps(flag)).replace("EXPRESSION", json.dumps(expression)))
+    plays, _ = parse_playbook(str(path))
+    play = plays[0]
+    assert "ANSIROLL_SETUP_FIXTURE" not in play.get("controller_env", {})
+    assert play["gather_setup_scope"]["controller_lookups"]["env_values"] == {"ANSIROLL_SETUP_FIXTURE": "synthetic"}
+    monkeypatch.delenv("ANSIROLL_SETUP_FIXTURE")
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    monkeypatch.setattr(runtime, "run_module", lambda *a, **kw: {"ansible_facts": {}})
+    runtime.run_play(json.loads(json.dumps(play)))
+    assert not runtime.failed
+    assert runtime.templater.render_string("{{ lookup('env', key) }}",
+                                          runtime.ctx({"key": "ANSIROLL_SETUP_FIXTURE"})) == ""
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_setup_preserves_text_and_configured_null(tmp_path, monkeypatch, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    check = "alias is none"
+    if Version(__version__) >= Version("2.14"):
+        monkeypatch.setenv("ANSIBLE_NULL_REPRESENTATION", "configured-null")
+        check = "alias == 'configured-null'"
+    formatted_type = "NativeJinjaText" if native or Version(__version__) >= Version("2.13") else "str"
+    check += " and newline == expected_newline and (formatted | type_debug) == '%s'" % formatted_type
+    if not native:
+        check += " and padded == ' False ' and tuple_text == '(1, 2)'"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    input_null: null
+    alias: "{{ input_null }}"
+    newline: "{{ 'hello' }}\\n"
+    expected_newline: "hello\\n"
+    formatted: "{{ 23 | string }}"
+    padded: " {{ false }} "
+    tuple_text: "{{ (1, 2) }}"
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("EXPRESSION", json.dumps("{{ 'valid' if %s else missing | mandatory }}" % check)))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core can leave undefined templates unevaluated")
+def test_native_setup_stops_before_evaluating_later_template_segments(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: "{{ missing_first }} / {{ missing_second | mandatory }}"
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core setup lookup wrapping")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("plain", [False, True, None], ids=["wrapped", "explicit-plain", "controller-default"])
+def test_legacy_setup_retains_unsafe_lookup_text(tmp_path, monkeypatch, native, plain):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.setenv("ANSIROLL_SETUP_UNSAFE_FIXTURE", "synthetic")
+    if plain is None:
+        config = tmp_path / "ansible.cfg"
+        config.write_text("[defaults]\nallow_unsafe_lookups = True\n")
+        monkeypatch.setenv("ANSIBLE_CONFIG", str(config))
+        get_config_value = C.config.get_config_value
+        monkeypatch.setattr(C.config, "get_config_value", lambda name, *args, **kwargs:
+                            True if name == "DEFAULT_ALLOW_UNSAFE_LOOKUPS"
+                            else get_config_value(name, *args, **kwargs))
+    expected_plain = plain is not False
+    option = "" if plain is None else ", allow_unsafe=" + str(plain).lower()
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    alias: "{{ lookup('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE'OPTION)MEMBER }}"
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if alias | type_debug == 'EXPECTED'
+           and query('env', 'ANSIROLL_SETUP_UNSAFE_FIXTURE'OPTION)[0] | type_debug == 'EXPECTED'
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("OPTION", option).replace("MEMBER", "[0]" if expected_plain else "")
+       .replace("EXPECTED", "str" if expected_plain else "AnsibleUnsafeText"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated module defaults")
+def test_legacy_setup_config_lookup_skips_a_missing_setting(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if query('config', 'ANSIROLL_ABSENT_FIXTURE_SETTING', on_missing='skip') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.16"),
+                    reason="legacy setup with plugin config origins")
+def test_legacy_setup_replays_scoped_config_with_origin(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    ansible_remote_tmp: REMOTE_TMP
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if query('config', 'remote_tmp', plugin_type='shell', plugin_name='sh',
+                            show_origin=true)[0][0] == ansible_remote_tmp
+           and query('config', 'remote_tmp', plugin_type='shell', plugin_name='sh',
+                     show_origin=true)[0][1] == 'var: ansible_remote_tmp'
+           and query('config', 'remote_tmp', on_missing='skip') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("REMOTE_TMP", json.dumps(str(tmp_path / "remote-tmp"))))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.13"),
+                    reason="legacy setup with env lookup defaults")
+@pytest.mark.parametrize("fail_on_undefined", [True, False])
+def test_legacy_setup_env_undefined_default_raises_before_comparison(tmp_path, monkeypatch, fail_on_undefined):
+    monkeypatch.delenv("ANSIROLL_ABSENT_SETUP_ENV", raising=False)
+    monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", str(fail_on_undefined))
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ query('env', 'ANSIROLL_ABSENT_SETUP_ENV', default=undef(), errors='ignore') is none }}"
+  tasks: []
+""")
+    assert recap[3] == ("1" if fail_on_undefined else "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup eagerly renders unrelated defaults")
+@pytest.mark.parametrize("scope_alias", [False, True], ids=["literal", "variables"])
+def test_legacy_setup_captures_global_config_when_plugin_scope_is_inactive(tmp_path, scope_alias):
+    scope = ("plugin_type='shell', plugin_name='sh'" if LEGACY_SETUP
+             else "plugin_type=none, plugin_name=none")
+    if scope_alias:
+        scope = "plugin_type=scope_type, plugin_name=scope_name"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    scope_type: null
+    scope_name: null
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if query('config', 'DEFAULT_FORKS', SCOPE)[0] is number
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("SCOPE", scope))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with plugin-scoped config")
+@pytest.mark.parametrize("plugin_scope,failures", [
+    ("plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'", "0"),
+    ("plugin_type='ansiroll_invalid_fixture_type', plugin_name='sh'", "1"),
+    ("plugin_type='shell'", "1"),
+    ("plugin_type='shell', plugin_name=false", "0"),
+    ("plugin_type=false, plugin_name=false", "1"),
+])
+def test_legacy_setup_replays_scoped_config_error_policy(tmp_path, plugin_scope, failures):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if query('config', 'remote_tmp', SCOPE, errors='ignore') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("SCOPE", plugin_scope))
+    assert recap[3] == failures
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core handles scoped lookup option errors")
+@pytest.mark.parametrize("plugin_scope", [
+    "plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'",
+    "plugin_type='ansiroll_invalid_fixture_type', plugin_name='sh'",
+    "plugin_type='shell'",
+])
+def test_implicit_setup_honors_modern_scoped_config_error_modes(tmp_path, plugin_scope):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.setup:
+      filter: >-
+        {{ ['ansible_distribution'] if query('config', 'remote_tmp', SCOPE, errors='ignore') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("SCOPE", plugin_scope))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core defers scoped lookup errors")
+@pytest.mark.parametrize("consume", [False, True], ids=["discarded", "consumed"])
+def test_implicit_setup_defers_modern_scoped_config_failures(tmp_path, consume):
+    lookup = "query('config', 'remote_tmp', plugin_type='shell')"
+    if consume:
+        expression = "{{ ['ansible_distribution'] if " + lookup + " is none else [] }}"
+    else:
+        expression = "{% set unused = " + lookup + " %}{{ ['ansible_distribution'] }}"
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.setup:
+      filter: FILTER_EXPRESSION
+  tasks: []
+""".replace("FILTER_EXPRESSION", json.dumps(expression)))
+    assert recap[3] == ("1" if consume else "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
+def test_legacy_setup_preserves_local_lookup_results(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if lookup('list', 1, 2) == [1, 2] and lookup('list') == []
+           and query('dict', 'fixture', errors='ignore') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14"),
+                    reason="legacy defaults with qualified Ansible tests")
+@pytest.mark.parametrize("namespace", ["ansible.builtin", "ansible.legacy"])
+def test_legacy_setup_resolves_qualified_tests(tmp_path, namespace):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ 'valid' if 'foo' is NAMESPACE.match('f') else missing | mandatory }}"
+  tasks: []
+""".replace("NAMESPACE", namespace))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.14"),
+                    reason="legacy setup with qualified local plugins")
+def test_legacy_setup_resolves_custom_only_qualified_plugins(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if 'text' | ansible.legacy.fixture_setup_upper is ansible.legacy.fixture_setup_uppercase
+           else missing | mandatory }}
+  tasks: []
+""", files={
+        "filter_plugins/fixture_setup_upper.py": """
+class FilterModule:
+    def filters(self):
+        return {'fixture_setup_upper': lambda value: value.upper()}
+""",
+        "test_plugins/fixture_setup_uppercase.py": """
+class TestModule:
+    def tests(self):
+        return {'fixture_setup_uppercase': lambda value: value == 'TEXT'}
+""",
+    })
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or Version(__version__) < Version("2.13"),
+                    reason="Core 2.13 through 2.18 convert non-native macro output")
+def test_legacy_non_native_setup_converts_macro_results(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "False")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {% macro flag() %}{{ false }}{% endmacro %}
+        {{ 'valid' if flag() is boolean else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
 @pytest.mark.skipif(Version(__version__) >= Version("2.12"), reason="only older cores use legacy setup")
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 def test_implicit_setup_honors_legacy_module_default_names(tmp_path, use_strategy):
@@ -484,6 +1084,145 @@ def test_implicit_setup_default_uses_controller_file_lookup(tmp_path, use_strate
     assert messages == ["filtered"]
 
 
+@pytest.mark.parametrize("mode", ["ignore", "warn", "strict"])
+@pytest.mark.parametrize("invocation", ["lookup", "query", "wantlist"])
+def test_implicit_setup_replays_missing_controller_file(tmp_path, monkeypatch, mode, invocation):
+    if mode == "strict" and not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_ERROR_ON_UNDEFINED_VARS", "False")
+    call = "query" if invocation == "query" else "lookup"
+    options = ", wantlist=True" if invocation == "wantlist" else ""
+    found = "None" if invocation == "lookup" else "[]"
+    fallback = "'ansible_distribution'" if LEGACY_SETUP else "['ansible_distribution']"
+    expression = '{{ (%s("file", "present.txt", "missing.txt", errors="%s"%s) == %s) | ternary(%s, omit) }}' % (
+        call, mode, options, found, fallback)
+    path = _write(tmp_path, """
+- hosts: localhost
+  module_defaults:
+    SETUP_ACTION:
+      filter: FILTER_EXPRESSION
+  tasks:
+    - debug:
+        msg: "{{ 'filtered' if ansible_facts.distribution is defined and ansible_facts.hostname is undefined else 'unfiltered' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FILTER_EXPRESSION", json.dumps(expression)),
+        {"files/present.txt": "ansible_hostname\n"})
+
+    expected = _ansible(path, tmp_path)
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(path))[0])
+    # The runner must use the controller's result even if a target file exists.
+    (tmp_path / "files/missing.txt").write_text("ansible_hostname\n")
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                          env=_env(), capture_output=True, text=True, timeout=30)
+    assert _summary(proc.stdout, proc.stderr) == expected
+    if mode == "strict":
+        assert expected[1][3] == "1"
+        assert "missing.txt" in proc.stdout
+    else:
+        assert expected[0] == ["filtered"]
+        assert sum(line.startswith("[WARNING]:") and "missing.txt" in line for line in proc.stderr.splitlines()) == (
+            1 if mode == "warn" else 0)
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core doesn't eagerly template unrelated defaults")
+def test_legacy_setup_deduplicates_file_warnings_across_lookup_aliases(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ [lookup('file', 'missing-alias-fixture.txt', errors='warn'),
+            lookup('ansible.builtin.file', 'missing-alias-fixture.txt', errors='warn')] }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(path))[0])
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                          env=_env(), capture_output=True, text=True, timeout=30)
+    assert _summary(proc.stdout, proc.stderr)[1][3] == "0"
+    assert sum(line.startswith("[WARNING]:") and "missing-alias-fixture.txt" in line
+               for line in proc.stderr.splitlines()) == 1
+
+
+@pytest.mark.parametrize(("lookup", "term", "errors", "branch"), [
+    pytest.param("lookup", '"missing-fact-path.txt"', None, "true", id="default-strict"),
+    pytest.param("query", '"missing-fact-path.txt"', "strict", "true", id="explicit-strict"),
+    pytest.param("q", "path_name | lower", None, "true", id="uncaptured-strict-success"),
+    pytest.param("q", "path_name | lower", "ignore", "true", id="uncaptured-ignore"),
+    pytest.param("lookup", "path_name | lower", "warn", "true", id="uncaptured-warn"),
+    pytest.param("q", '"missing-fact-path.txt"', "ignore", "true", id="ignore"),
+    pytest.param("lookup", '"missing-fact-path.txt"', "warn", "true", id="warn"),
+    pytest.param("lookup", '"missing-fact-path.txt"', None, "false", id="unused-branch"),
+])
+def test_implicit_setup_discarded_file_lookup(tmp_path, lookup, term, errors, branch):
+    args = '"ansible.builtin.file", ' + term
+    if errors is not None:
+        args += ', errors=' + json.dumps(errors)
+    source = f"{{% if {branch} %}}{{% set unused = {lookup}({args}) %}}{{% endif %}}empty-fact-path"
+    computed_term = term == "path_name | lower"
+    filename = "available-fact-path.txt" if computed_term else "missing-fact-path.txt"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  gather_subset: ['!all', '!min', local]
+  vars:
+    path_name: FILENAME
+  module_defaults:
+    SETUP_ACTION:
+      fact_path: FACT_PATH_EXPRESSION
+  tasks:
+    - debug: {msg: gathered}
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup").replace(
+        "FACT_PATH_EXPRESSION", json.dumps(source)).replace("FILENAME", filename),
+        {"files/available-fact-path.txt": "unused fixture\n"})
+    failed = not MODERN_TEMPLATING and not computed_term and branch == "true" and errors in (None, "strict")
+    assert recap[3] == ("1" if failed else "0")
+    assert messages == ([] if failed else ["gathered"])
+
+
+@pytest.mark.parametrize("consume", [False, True], ids=["discarded-identity", "used-identity"])
+def test_implicit_setup_file_lookup_failure_follows_use_of_identity_result(tmp_path, consume):
+    lookup = "lookup('file', 'inert-missing-fixture.txt') is none"
+    if consume:
+        expression = "{% if " + lookup + " %}first-empty-fact-path{% else %}second-empty-fact-path{% endif %}"
+    else:
+        expression = "{% set unused = " + lookup + " %}empty-fact-path"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  gather_subset: ['!all', '!min', local]
+  module_defaults:
+    SETUP_ACTION:
+      fact_path: FACT_PATH_EXPRESSION
+  tasks:
+    - debug: {msg: gathered}
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FACT_PATH_EXPRESSION", json.dumps(expression)))
+    failed = consume or not MODERN_TEMPLATING
+    assert recap[3] == ("1" if failed else "0")
+    assert messages == ([] if failed else ["gathered"])
+
+
+def test_implicit_setup_cannot_suppress_uncaptured_controller_file(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    filter_file: target.txt
+  module_defaults:
+    SETUP_ACTION:
+      filter: '{{ query("file", filter_file | lower, errors="ignore") or ["ansible_distribution"] }}'
+  tasks: []
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup"))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(path))[0])
+    (tmp_path / "target.txt").write_text("ansible_hostname\n")
+    proc = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                          env=_env(), capture_output=True, text=True, timeout=30)
+    assert proc.returncode != 0
+    assert "setup requires an uncaptured controller file 'target.txt'" in proc.stdout
+
+
 def test_implicit_setup_file_lookup_with_null_rstrip(tmp_path):
     contents = "payload \t\n\n"
     lookup = 'lookup("file", "strip-null.txt", rstrip=none)'
@@ -502,6 +1241,365 @@ def test_implicit_setup_file_lookup_with_null_rstrip(tmp_path):
                   .replace("FILTER_EXPRESSION", expression),
         {"files/strip-null.txt": contents})
     assert messages == ["distribution" if Version(__version__) >= Version("2.14") else "hostname"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")
+def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    label: "{{ 'ready' }}"
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'ok' if query('vars', 'vars')[0].label == 'ready' and vars.label != 'ready'
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup eagerly templates unrelated defaults")
+@pytest.mark.parametrize(("mode", "nested"), [
+    ("strict", False), ("warn", False), ("ignore", False), ("warn", True), ("ignore", True),
+])
+def test_legacy_setup_magic_vars_lookup_handles_outer_error_mode(tmp_path, monkeypatch, mode, nested):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    failure = "{{ lookup('file', 'missing-fixture.txt') }}"
+    if nested:
+        variables = {"label": {"inner": [failure]}, "primary": "present"}
+        value = "(query('vars', 'vars', errors=mode) | first | default({}))"
+    else:
+        variables = {"label": failure, "primary": "present"}
+        value = "(lookup('vars', 'vars', errors=mode) or {})"
+    expression = ("{% set mode = " + json.dumps(mode) + " %}{% set mapping = " + value + " %}")
+    if nested:
+        expression += "{{ 'ready' if mapping.get('primary') is none else missing | mandatory }}"
+    else:
+        expression += "{{ 'ready' if mapping.items() | list | length == 0 else missing | mandatory }}"
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "vars": variables,
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {"content": expression}},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    path = _write(tmp_path, json.dumps([play]))
+    linear = _ansible(path, tmp_path, raw=True)
+    standalone = _ansiroll(path, tmp_path, raw=True)
+    expected = _summary(linear.stdout, linear.stderr)
+    assert expected[1][3] == ("1" if mode == "strict" else "0")
+    assert _summary(standalone.stdout, standalone.stderr) == expected
+    warning = " ".join(linear.stderr.split())
+    assert ("lookup plugin 'vars'" in warning or
+            "Lookup failed but the error is being ignored" in warning) == (mode == "warn")
+    assert ("lookup plugin 'vars' failed" in standalone.stderr) == (mode == "warn")
+    plays, _ = parse_playbook(str(path))
+    failures = plays[0]["gather_setup_scope"]["controller_lookups"]["file_errors"]["file"]
+    assert set(failures) == {"missing-fixture.txt"}
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+def test_legacy_setup_magic_vars_captures_computed_file_sibling(tmp_path):
+    play_dir = tmp_path / "play"
+    play_dir.mkdir()
+    (play_dir / "local-fixture").write_text("from sibling")
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "vars": {
+            "primary": "present",
+            "sibling": "{{ lookup('file', ' local-fixture ' | trim) }}",
+        },
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {
+            "content": "{% set mapping = lookup('vars', 'vars', errors='ignore') %}"
+                       "{{ 'ready' if mapping.get('primary') == 'present' else missing | mandatory }}",
+        }},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    _, recap = _assert_parity(play_dir, json.dumps([play]))
+    assert recap[3] == "0"
+
+    # Computed names must still resolve within the authored roots.
+    (tmp_path / "outside-fixture").write_text("outside")
+    play["vars"]["sibling"] = "{{ lookup('file', ' ../outside-fixture ' | trim) }}"
+    path = _write(play_dir, json.dumps([play]))
+    plays, _ = parse_playbook(str(path))
+    lookups = plays[0]["gather_setup_scope"]["controller_lookups"]
+    assert "../outside-fixture" not in lookups.get("file", {}).get("file", {})
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+def test_legacy_setup_captures_only_the_assigned_file_lookup_name(tmp_path):
+    expression = ("{% set filename = 'selected.txt' %}"
+                  "{{ 'ready' if lookup('file', filename | default('unused.txt')) == 'selected' "
+                  "else missing | mandatory }}")
+    play = {
+        "hosts": "localhost",
+        "gather_subset": ["!all", "!min", "distribution"],
+        "module_defaults": {"copy" if LEGACY_SETUP else "ansible.builtin.copy": {"content": expression}},
+        "tasks": [{"debug": {"msg": "gathered"}}],
+    }
+    files = {"files/selected.txt": "selected\n", "files/unused.txt": "unused\n"}
+    path = _write(tmp_path, json.dumps([play]), files)
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"selected.txt"}
+    assert _assert_parity(tmp_path, json.dumps([play]), files)[0] == ["gathered"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+@pytest.mark.parametrize(("method", "mode"), [
+    ("items", None), ("values", None), ("items", "warn"), ("values", "ignore"),
+])
+def test_legacy_setup_magic_vars_lookup_returns_mapping_views(tmp_path, method, mode):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'ready' if lookup('vars', 'vars' MODE).METHOD()[0] is undefined
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("METHOD", method).replace(" MODE", ", errors=" + repr(mode) if mode else ""))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves aliases in the magic vars lookup")
+@pytest.mark.parametrize(("assignment", "member", "captured"), [
+    ("", "query('vars', 'vars')[0].label", {"selected.txt"}),
+    ("", "q('vars', 'vars')[0][selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
+    ("", "lookup('vars', 'vars').label", {"selected.txt"}),
+    ("{% set vars_map = lookup('vars', 'vars') %}", "vars_map.label", {"selected.txt"}),
+    ("{% set vars_list = query('vars', 'vars') %}{% set vars_map = vars_list[0] %}",
+     "vars_map[selected_key].text", {"nested.txt", "other.txt", "selected.txt"}),
+    ("{% set rows = query('vars', 'vars') %}{% set i = 0 %}{% set index = i %}",
+     "rows[index].label", {"selected.txt"}),
+    ("{% if selected_key == 'nested' %}{% set rows = query('vars', 'vars') %}"
+     "{% else %}{% set rows = [] %}{% endif %}{% set i = 0 %}",
+     "rows[i].label", {"selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') if true else {} %}",
+     "mapping.copy().get('nested').text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') if selected_key == 'nested' else {} %}",
+     "mapping.get('nested').text", {"nested.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set chosen = mapping.get('nested') %}",
+     "chosen.text", {"nested.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set cloned = dict(mapping) %}",
+     "cloned.nested.text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}",
+     "mapping.copy().get('nested').text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}{% set copied = dict(mapping) %}{% set key = 'nested' %}",
+     "copied.copy()[key].text", {"nested.txt", "selected.txt"}),
+    ("{% set mapping = lookup('vars', 'vars') %}",
+     "dict(mapping, nested={'text': 13}).get('nested').text", {"selected.txt"}),
+])
+def test_legacy_setup_captures_file_lookups_reached_through_magic_vars(tmp_path, assignment, member, captured):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    selected_key: nested
+    label: "{{ lookup('file', 'selected.txt') | length }}"
+    nested:
+      text: "{{ lookup('file', 'nested.txt') | length }}"
+    alternate:
+      text: "{{ lookup('file', 'other.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    expression = assignment + "{{ 'kept' if " + member + " | int == 13 else missing | mandatory }}"
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("selected.txt", "nested.txt", "other.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == captured
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves the magic vars lookup")
+@pytest.mark.parametrize(("call", "captured"), [
+    pytest.param("mapping.values()", {"red.txt", "blue.txt"}, id="values"),
+    pytest.param("mapping.items()", {"red.txt", "blue.txt"}, id="items"),
+    pytest.param("rows[i].values()", {"red.txt", "blue.txt"}, id="query-values"),
+    pytest.param("mapping.copy()", {"red.txt", "blue.txt"}, id="copy"),
+    pytest.param("dict(mapping)", {"red.txt", "blue.txt"}, id="dict"),
+    pytest.param("mapping.get('red')", {"red.txt"}, id="get"),
+    pytest.param("mapping.get('nested').unseen", {"hidden.txt"}, id="get-member"),
+    pytest.param("mapping.keys()", set(), id="keys"),
+    pytest.param("mapping.values() if false else []", set(), id="unreachable-values"),
+])
+def test_legacy_setup_captures_file_lookups_from_magic_vars_iteration(tmp_path, call, captured):
+    assignment = ("{% set mapping = lookup('vars', 'vars') %}"
+                  "{% set rows = query('vars', 'vars') %}{% set i = 0 %}")
+    expression = assignment + "{% set unused = " + call + " %}ok"
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    red: "{{ lookup('file', 'red.txt') | length }}"
+    blue: "{{ lookup('file', 'blue.txt') | length }}"
+    nested:
+      unseen: "{{ lookup('file', 'hidden.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("red.txt", "blue.txt", "hidden.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == captured
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup resolves the magic vars lookup")
+@pytest.mark.parametrize("expression", [
+    "{% for key, value in lookup('vars', 'vars').items() %}"
+    "{% if key == 'nested' and value.text | int != 13 %}{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+    "{% set values = query('vars', 'vars')[0].values() %}{% for value in values %}"
+    "{% set member = value %}{% if member.text is defined and member.text | int != 13 %}"
+    "{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+    "{% for pair in lookup('vars', 'vars').copy().items() %}"
+    "{% if pair[0] == 'nested' and pair[-1].text | int != 13 %}{{ missing | mandatory }}{% endif %}{% endfor %}ok",
+])
+def test_legacy_setup_captures_projected_nested_file_lookups_from_magic_vars(tmp_path, expression):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    nested:
+      text: "{{ lookup('file', 'selected.txt') | length }}"
+      unused: "{{ lookup('file', 'unselected.txt') | length }}"
+  module_defaults:
+    COPY_ACTION:
+      content: CONTENT
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("CONTENT", json.dumps(expression)), {
+        "files/" + name: "inert fixture\n" for name in ("selected.txt", "unselected.txt")
+    })
+    plays, _ = parse_playbook(str(path))
+    files = plays[0]["gather_setup_scope"]["controller_lookups"]["file"].get("file", {})
+    assert set(files) == {"selected.txt"}
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated defaults")
+def test_legacy_setup_magic_vars_get_allows_unrelated_deferred_vars_files(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    label: fixture
+  vars_files:
+    - "settings-{{ 'gathered' if ansible_facts.get('distribution') else 'initial' }}.yml"
+  module_defaults:
+    COPY_ACTION:
+      content: "{{ 'ok' if lookup('vars', 'vars').get('label') == 'fixture' else missing | mandatory }}"
+  tasks:
+    - debug:
+        msg: "{{ other }}"
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
+        "settings-initial.yml": "other: inert",
+        "settings-gathered.yml": "other: inert",
+    })
+    assert messages == ["inert"]
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")
+@pytest.mark.parametrize(("expression", "failure"), [
+    ("{{ query('vars', 'absent', 'bad', errors='ignore') | length }}", "1"),
+    ("{{ query('vars', 'absent', 'bad', default=none, errors='ignore') | length }}", "1"),
+    ("{{ 'ok' if query('vars', 'payload', default='fallback') == ['fallback'] else other_missing }}", "0"),
+])
+def test_legacy_setup_vars_lookup_stops_at_the_first_undefined_value(tmp_path, expression, failure):
+    playbook = """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    bad: "{{ lookup('file', 'missing-fixture.txt') }}"
+    payload:
+      first: "{{ missing }}"
+      later: "{{ lookup('file', 'missing-fixture.txt') }}"
+  module_defaults:
+    COPY_ACTION:
+      content: EXPRESSION
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+    path = _write(tmp_path, playbook.replace("EXPRESSION", json.dumps(expression)))
+    _, native = _ansible(path, tmp_path)
+    _, standalone = _ansiroll(path, tmp_path)
+    assert native[3] == failure
+    assert standalone == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with validated config options")
+def test_legacy_setup_vars_lookup_cannot_suppress_invalid_config_options(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    bad_config: "{{ lookup('config', 'DEFAULT_JINJA2_NATIVE', on_missing='bogus') }}"
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ query('vars', 'bad_config', errors='ignore') | length }}"
+  tasks: []
+""")
+    assert recap[3] == "1"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core eagerly loads setup defaults")
+@pytest.mark.parametrize(("expression", "failed"), [
+    ('query("ansible.builtin.file", path_name)', False),
+    ('lookup("file", missing_name | lower, errors=missing_mode) | default("fallback")', True),
+    ('lookup("vars", "alias", errors="ignore")', False),
+    ('query("vars", "alias", errors="warn")', False),
+    ('query("vars", "mapping_alias", errors="ignore")', False),
+    ('query("vars", "list_alias", errors="warn")', False),
+    ('query("vars", "list_alias")', True),
+    ('''lookup('vars', '{{ lookup("file", "missing-fixture.txt") }}', errors='ignore')''', True),
+    ('query("example.custom.vars", "alias", errors="ignore")', True),
+    ("vars.alias", False),
+])
+def test_legacy_setup_respects_file_lookup_scope_and_errors(tmp_path, expression, failed):
+    source = "{% set unused = " + expression + " %}synthetic"
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    path_name: present-fixture.txt
+    missing_name: missing-fixture.txt
+    alias: '{{ lookup("file", "missing-fixture.txt") }}'
+    mapping_alias:
+      member: '{{ lookup("file", "missing-fixture.txt") }}'
+    list_alias:
+      - '{{ lookup("file", "missing-fixture.txt") }}'
+  module_defaults:
+    COPY_ACTION:
+      content: SETUP_EXPRESSION
+  tasks:
+    - debug: {msg: gathered}
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy")
+       .replace("SETUP_EXPRESSION", json.dumps(source)),
+       {"files/present-fixture.txt": "synthetic content\n"})
+    assert recap[3] == ("1" if failed else "0")
+    assert messages == ([] if failed else ["gathered"])
 
 
 @pytest.mark.parametrize("plugin", ["example.custom.file", "file"])
@@ -529,6 +1627,64 @@ class LookupModule(LookupBase):
     )
     assert result.returncode == 0, result.stderr
     assert "synthetic private contents" not in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["success", "ignore", "warn", "strict", "enclosing-ignore", "enclosing-warn"])
+def test_setup_replays_a_baked_file_lookup_override(tmp_path, mode):
+    enclosing = mode.startswith("enclosing-")
+    if enclosing and MODERN_TEMPLATING:
+        pytest.skip("legacy setup evaluates enclosing vars lookups eagerly")
+    if mode != "success" and not enclosing and not MODERN_TEMPLATING:
+        pytest.skip("modern setup lookup error modes")
+    expressions = {
+        "success": "query('file', 'fixture-lookup.txt') | first",
+        "ignore": "'ansible_distribution' if query('file', 'fixture-error.txt', errors='ignore') == [] else missing | mandatory",
+        "warn": "'ansible_distribution' if lookup('file', 'fixture-error.txt', errors='warn') is none else missing | mandatory",
+        "strict": "'ansible_distribution' if lookup('file', 'fixture-error.txt') is none else 'ansible_hostname'",
+    }
+    if enclosing:
+        expression = ("'ansible_distribution' if query('vars', 'file_alias', errors='%s') == [] "
+                      "else missing | mandatory" % mode.split("-", 1)[1])
+    else:
+        expression = expressions[mode]
+    if not LEGACY_SETUP:
+        expression = "[" + expression + "]"
+    files = {"lookup_plugins/file.py": """
+try:
+    from ansible.plugins.lookup import LookupBase
+except ImportError:
+    class LookupBase:
+        pass
+
+class LookupModule(LookupBase):
+    def run(self, terms, variables=None, **kwargs):
+        if terms == ['fixture-error.txt']:
+            raise ValueError('synthetic lookup error')
+        return ['ansible_distribution']
+"""}
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    file_alias: "{{ lookup('file', 'fixture-error.txt') }}"
+  module_defaults:
+    SETUP_ACTION:
+      filter: "{{ EXPRESSION }}"
+  tasks:
+    - debug: {msg: gathered}
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+        .replace("EXPRESSION", expression), files)
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == ("1" if mode == "strict" else "0")
+    script = tmp_path / "compiled.py"
+    build = subprocess.run([sys.executable, "-c", "from pathlib import Path; import sys; "
+                            "from ansiroll.compiler import compile_playbook; "
+                            "Path(sys.argv[2]).write_text(compile_playbook(sys.argv[1])[0])", str(path), str(script)],
+                           cwd=tmp_path, env=_env(), capture_output=True, text=True, timeout=30)
+    assert build.returncode == 0, build.stderr
+    run = subprocess.run([sys.executable, str(script)], cwd=tmp_path,
+                         env=_env(), capture_output=True, text=True, timeout=30)
+    assert _summary(run.stdout, run.stderr) == native
 
 
 @pytest.mark.parametrize(("options", "expected"), [
@@ -602,6 +1758,145 @@ DEFINITIONS  module_defaults:
                             env={**_env(), "ANSIROLL_EXTRA_VARS": '{"profile":"prod"}'},
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("member", ["settings.filename", "settings['nested'].filename"])
+def test_implicit_setup_captures_static_file_mapping_members(tmp_path, member):
+    lookup = 'lookup("file", ' + member + ')'
+    filter_value = lookup if LEGACY_SETUP else "[" + lookup + "]"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    settings:
+      filename: fact-filter.txt
+      nested: {filename: fact-filter.txt}
+      other: omitted.txt
+  module_defaults:
+    SETUP_ACTION:
+      fact_path: FACT_PATH_EXPRESSION
+      filter: FILTER_EXPRESSION
+  tasks:
+    - debug:
+        msg: "{{ 'filtered' if ansible_facts.distribution is defined and ansible_facts.hostname is undefined else 'unfiltered' }}"
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FACT_PATH_EXPRESSION", json.dumps("{% set unused = " + lookup + " %}empty-fact-path"))
+       .replace("FILTER_EXPRESSION", json.dumps("{{ " + filter_value + " }}")),
+        {"files/fact-filter.txt": "ansible_distribution\n", "files/omitted.txt": "unused fixture\n"})
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert captured == {"fact-filter.txt": "ansible_distribution\n"}
+    native = _ansible(path, tmp_path)
+    assert native[0] == ["filtered"]
+    assert _ansiroll(path, tmp_path) == native
+
+
+@pytest.mark.parametrize("member", ["settings.filename", "settings.items", "settings[dynamic_key]"])
+def test_implicit_setup_only_captures_available_static_file_mapping_members(tmp_path, member):
+    project = tmp_path / "project"
+    project.mkdir()
+    sibling = tmp_path / "outside.txt"
+    sibling.write_text("outside fixture\n")
+    (project / "linked.txt").symlink_to(sibling)
+    expression = "lookup('file', " + member + ", errors='ignore')"
+    if not LEGACY_SETUP:
+        expression = "[" + expression + "]"
+    path = _write(project, """
+- hosts: localhost
+  gather_facts: true
+  vars:
+    settings:
+      filename: linked.txt
+      items: local.txt
+    dynamic_key: items
+  module_defaults:
+    SETUP_ACTION:
+      filter: FILTER_EXPRESSION
+  tasks: []
+""".replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup")
+       .replace("FILTER_EXPRESSION", json.dumps("{{ " + expression + " }}")),
+        {"files/local.txt": "fixture not selected by a static member\n"})
+    plays, _ = parse_playbook(str(path))
+    lookups = plays[0]["gather_setup_scope"]["controller_lookups"]
+    assert not lookups["file"].get("file")
+    assert not lookups["file_errors"].get("file")
+    if member == "settings.filename":
+        result = _ansiroll(path, project, raw=True)
+        assert result.returncode != 0
+        assert "setup requires an uncaptured controller file 'linked.txt'" in result.stdout
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup evaluates unrelated action defaults")
+@pytest.mark.parametrize(("term", "filename_var"), [
+    ("path_name", "path_name: %s\n"),
+    ("settings.filename", "settings: {filename: %s}\n"),
+])
+def test_legacy_setup_captures_plain_alternate_filename(tmp_path, term, filename_var):
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  module_defaults:
+    COPY_ACTION:
+      content: '{% set unused = query("file", FILE_TERM) %}fixture'
+  tasks:
+    - debug: {msg: gathered}
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("FILE_TERM", term), {
+        "config-dev.yml": filename_var % "build.txt",
+        "config-prod.yml": filename_var % "launch.txt",
+        "files/build.txt": "build fixture\n",
+        "files/launch.txt": "launch fixture\n",
+    })
+    plays, _ = parse_playbook(str(path))
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"build.txt", "launch.txt"}
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(path))[0])
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                            env={**_env(), "ANSIROLL_EXTRA_VARS": '{"profile":"prod"}'},
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup captures file lookups from defaults")
+def test_legacy_setup_keeps_alternate_members_merged_with_extra_vars(tmp_path, monkeypatch):
+    monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge")
+    path = _write(tmp_path, """
+- hosts: localhost
+  vars:
+    profile: dev
+  vars_files: ['config-{{ profile }}.yml']
+  module_defaults:
+    COPY_ACTION:
+      content: '{{ settings.content }}'
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"), {
+        "config-dev.yml": "settings: {content: build}\n",
+        "config-prod.yml": """settings: {content: '{{ lookup("file", "launch.txt") }}'}\n""",
+        "files/launch.txt": "launch fixture\n",
+    })
+    plays, _ = parse_playbook(str(path), extra_vars={"settings": {"extra": True}})
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]["file"]
+    assert set(captured) == {"launch.txt"}
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup can resolve a bare file-lookup term")
+def test_legacy_setup_confines_compile_selected_filename_binding(tmp_path):
+    sibling = tmp_path / "controller-fixture.txt"
+    sibling.write_text("fixture outside lookup roots\n")
+    project = tmp_path / "playbook"
+    project.mkdir()
+    path = _write(project, """
+- hosts: localhost
+  module_defaults:
+    COPY_ACTION:
+      content: '{{ query("file", selected_name) }}'
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy"))
+    plays, _ = parse_playbook(str(path), extra_vars={"selected_name": str(sibling)})
+    captured = plays[0]["gather_setup_scope"]["controller_lookups"]["file"]
+    assert str(sibling) not in captured.get("file", {})
 
 
 @pytest.mark.parametrize("merge", [False, True], ids=["replace", "merge"])
