@@ -5749,12 +5749,13 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        raw_debug = not self.pretty and self.on_result is None and node.get("special") == "debug"
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None or raw_debug):
-            if _contains_typed_mapping_keys(emitted_result):
-                emitted_result = _public_loop_payload(emitted_result)
-            if _contains_typed_mapping_keys(item):
-                item = _public_loop_payload(item)
+        if not no_log and not include:
+            debug_omit = node.get("special") == "debug" and _contains_wire_types(emitted_result, (_KeywordOmit,))
+            if is_item or node.get("loop") is not None or native_text is not None or debug_omit:
+                if _contains_typed_mapping_keys(emitted_result):
+                    emitted_result = _public_loop_payload(emitted_result, json_keys=debug_omit)
+                if _contains_typed_mapping_keys(item):
+                    item = _public_loop_payload(item)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -7994,7 +7995,7 @@ class Runtime:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.
                 try:
-                    val = self.templater.evaluate(key, ctx)
+                    val = self.templater.evaluate(key, args_ctx)
                 except VarsFilesError:
                     raise
                 except jinja2.UndefinedError as ex:
@@ -10423,7 +10424,7 @@ def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactK
     return value
 
 
-def _public_loop_payload(value):
+def _public_loop_payload(value, *, json_keys=False):
     packed = _pack_include_value(value)
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
@@ -10435,11 +10436,12 @@ def _public_loop_payload(value):
         text_keys = {str(key) for key in decoded if isinstance(key, str)}
         display = {}
         for i, key in enumerate(decoded):
-            name = str(key)
+            key_text = json.dumps(key) if json_keys and (key is None or isinstance(key, (int, float))) else str(key)
+            name = key_text
             if not isinstance(key, str):
                 suffix = 1
                 while name in text_keys or name in display:
-                    name = "%s (%d)" % (key, suffix)
+                    name = "%s (%d)" % (key_text, suffix)
                     suffix += 1
             display[name] = container[str(i)]
         container.clear()

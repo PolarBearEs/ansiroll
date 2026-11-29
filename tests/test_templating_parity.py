@@ -5447,8 +5447,8 @@ def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
-@pytest.mark.parametrize("raw", [False, True], ids=["pretty", "framed"])
-def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, raw):
+@pytest.mark.parametrize("mode", ["pretty", "framed", "strategy"])
+def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mode):
     from ansiroll.runtime import RESULT_MARKER
 
     playbook = _write(tmp_path, """
@@ -5456,26 +5456,37 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, raw
   gather_facts: false
   tasks:
     - debug:
-        msg: '{{ {omit: "kept"} }}'
+        msg: '{{ {omit: "kept", true: "yes", none: "missing"} }}'
       register: saved
     - debug:
-        msg: 'member={{ saved.msg[omit] | default("missing") }}'
+        var: saved.msg[omit]
+      register: access
+    - assert:
+        that: access['saved.msg[omit]'] == 'kept'
+    - debug:
+        msg: '{{ {true: "yes", none: "missing"} }}'
 """)
+    if mode == "strategy":
+        compiled = _ansible(playbook, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+        assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "4"
+        return
+
     script = tmp_path / "compiled.py"
     script.write_text(compile_playbook(str(playbook))[0])
-    env = {**_env(), "ANSIROLL_RAW": "1" if raw else "0"}
+    env = {**_env(), "ANSIROLL_RAW": "1" if mode == "framed" else "0"}
     compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
                               capture_output=True, text=True, timeout=120)
     assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-    if raw:
+    if mode == "framed":
         results = [json.loads(line[len(RESULT_MARKER) + 1:])["result"]
                    for line in compiled.stdout.splitlines() if line.startswith(RESULT_MARKER)]
-        assert [result["msg"] for result in results if "msg" in result] == [
-            {"<<Omit>>": "kept"}, "member=kept",
-        ]
+        assert results[0]["msg"] == {"<<Omit>>": "kept", "true": "yes", "null": "missing"}
+        assert results[1]["saved.msg[omit]"] == "kept"
+        assert results[3]["msg"] == {"true": "yes", "null": "missing"}
     else:
         assert '"<<Omit>>": "kept"' in compiled.stdout
-        assert _summary(compiled.stdout, compiled.stderr)[0] == ["member=kept"]
+        assert '"saved.msg[omit]": "kept"' in compiled.stdout
 
 
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
