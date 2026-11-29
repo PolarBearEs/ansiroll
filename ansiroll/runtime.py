@@ -10732,7 +10732,13 @@ def _encode_delegated_key(key):
                 marker["fold"] = 1
             zone = getattr(key.tzinfo, "key", None)
             if isinstance(zone, str):
-                marker["zone"] = zone
+                try:
+                    from zoneinfo import ZoneInfo
+                except ImportError:
+                    pass
+                else:
+                    if isinstance(key.tzinfo, ZoneInfo):
+                        marker["zone"] = zone
         return marker
     if isinstance(key, date):
         return {"date": key.isoformat()}
@@ -10923,7 +10929,7 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
 
 def _decode_wire_datetime(marker, *, mapping_key):
     value = _decode_iso_datetime(marker["datetime"], mapping_key=mapping_key)
-    if not isinstance(value, _dt.datetime):
+    if isinstance(value, _LegacyDatetimeKey):
         return value
     if marker.get("fold") == 1 and hasattr(value, "fold"):
         value = value.replace(fold=1)
