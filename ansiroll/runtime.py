@@ -1355,6 +1355,9 @@ def _debug_var_value(value):
         except jinja2.UndefinedError:
             return "VARIABLE IS NOT DEFINED!"
 
+    if value is _KEYWORD_OMIT:
+        return str(value)
+
     error_count = 0
 
     def replace(v):
