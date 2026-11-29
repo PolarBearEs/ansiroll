@@ -1123,10 +1123,11 @@ _ACTION_RESULT_FIELDS = frozenset((
 
 
 class _ExecutorResult(dict):
-    def __init__(self, result, executor_fields=()):
+    def __init__(self, result, executor_fields=(), *, callback_diagnostics=None):
         super().__init__(result)
         self.executor_fields = set(executor_fields)
         self.module_fields = {}
+        self.callback_diagnostics = callback_diagnostics
 
     def set_executor_field(self, key, value):
         if key in self and key not in self.executor_fields and _core_at_least(2, 21):
@@ -1185,24 +1186,33 @@ class _LoopItem:
 
 
 class _LoopItemResult(dict):
-    def __init__(self, result, extended):
+    def __init__(self, result, extended, *, callback_diagnostics=None, diagnostic_bindings=()):
         super().__init__(result)
         self.extended = extended if self.get("ansible_loop") is extended else None
+        self.callback_diagnostics = callback_diagnostics
+        self.diagnostic_bindings = diagnostic_bindings
 
 
 def _loop_item_result(result, item):
     bindings = item.variables(for_result=True)
     executor_fields = getattr(result, "executor_fields", ())
+    module_fields = getattr(result, "module_fields", {})
     if not _core_at_least(2, 21):
         projected = {**result, **bindings}
         projected.update({key: result[key] for key in ("failed", "msg") if key in executor_fields})
         if "_ansible_item_label" in result:
             projected["_ansible_item_label"] = result["_ansible_item_label"]
     else:
-        projected = {**result, **{key: value for key, value in bindings.items()
-                                 if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}}
-        projected.update(getattr(result, "module_fields", {}))
-    return _LoopItemResult(projected, item.extended)
+        bindings = {key: value for key, value in bindings.items()
+                    if key not in result or key in _ACTION_RESULT_FIELDS or key in executor_fields}
+        projected = {**result, **bindings, **module_fields}
+    diagnostics = getattr(result, "callback_diagnostics", None)
+    diagnostic_bindings = ()
+    if diagnostics:
+        diagnostic_bindings = tuple(key for key in ("exception", "warnings", "deprecations")
+                                    if key in bindings and key not in module_fields)
+    return _LoopItemResult(projected, item.extended, callback_diagnostics=diagnostics,
+                           diagnostic_bindings=diagnostic_bindings)
 
 
 def _public_loop_result(result):
@@ -5795,6 +5805,19 @@ class Runtime:
             frame["item_label"] = (_public_loop_payload(loop_label) if _contains_typed_mapping_keys(loop_label)
                                    else loop_label)
         if self.on_result:
+            if not no_log:
+                diagnostics = getattr(result, "callback_diagnostics", None)
+                if diagnostics:
+                    frame["callback_diagnostics"] = diagnostics
+                entries = result.get("results") if not is_item and node.get("loop") is not None else None
+                if isinstance(entries, list):
+                    loop_diagnostics = {
+                        str(i): {"summaries": entry.callback_diagnostics, "bindings": entry.diagnostic_bindings}
+                        for i, entry in enumerate(entries)
+                        if isinstance(entry, _LoopItemResult) and entry.callback_diagnostics
+                    }
+                    if loop_diagnostics:
+                        frame["loop_diagnostics"] = loop_diagnostics
             if public_loop_item is not None and controller_transport:
                 frame["loop"] = {
                     "name": public_loop_item.name,
@@ -6112,6 +6135,12 @@ class Runtime:
             # A recursive invocation also loads the referenced role's handlers.
             tasks, handlers = targets.get(node["tasks_ref"], (tasks, handlers))
 
+        def include_result(filename):
+            if _core_at_least(2, 21):
+                # UnifiedTaskResult keeps the dispatch filename off its public result.
+                return {"changed": False, "failed": False}
+            return {"changed": False, "include": filename}
+
         def select_body(ctx):
             if "include_selector" not in node:
                 return node.get("file"), tasks, handlers
@@ -6191,7 +6220,7 @@ class Runtime:
         unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
-                result = {"changed": False, "include": filename}
+                result = include_result(filename)
                 selected.append((base_ctx, {}, result, item, include_no_log, body, body_handlers, apply_flags, apply_vars))
                 break
             try:
@@ -6210,7 +6239,7 @@ class Runtime:
             if blocked is None:
                 try:
                     filename, body, body_handlers = select_body(ctx)
-                    result = {"changed": False, "include": filename}
+                    result = include_result(filename)
                 except Exception as error:
                     result = {"changed": False, "failed": True, "msg": str(error)}
             else:
@@ -7126,6 +7155,11 @@ class Runtime:
                             message = "Failed to template loop_control label: %s" % ex
                             warnings = res.get("warnings")
                             res["warnings"] = (warnings if isinstance(warnings, list) else []) + [message]
+                            diagnostics = getattr(res, "callback_diagnostics", None)
+                            if diagnostics and diagnostics.get("warnings"):
+                                res.callback_diagnostics = dict(
+                                    diagnostics, warnings=[*diagnostics["warnings"], {"event": {"msg": message}}],
+                                )
                             agg.setdefault("warnings", []).append(message)
                             if not no_log:
                                 self.on_warning(message)
@@ -7159,7 +7193,11 @@ class Runtime:
                         res["failed"] = True
                         if not isinstance(res, _ExecutorResult):
                             res = _ExecutorResult(res)
-                        res.set_executor_field("break_when_result", str(ex))
+                        message = str(ex)
+                        res.set_executor_field("break_when_result", message)
+                        res.callback_diagnostics = dict(
+                            res.callback_diagnostics or {}, exception={"event": {"msg": message}},
+                        )
                         stop = True
                     else:
                         if _core_at_least(2, 21):
@@ -7375,8 +7413,22 @@ class Runtime:
             delay = 1
         args_cache = {}
         attempt_ctx = dict(ctx)
+        retry_diagnostics = {}
+        seen_diagnostics = set()
         for attempt in range(1, attempts + 1):
             res = self._exec_one(task, attempt_ctx, become, attempt=attempt, args_cache=args_cache)
+            diagnostics = getattr(res, "callback_diagnostics", None) or {}
+            for key in ("warnings", "deprecations"):
+                for summary in diagnostics.get(key) or ():
+                    # Controller summaries have already crossed the JSON wire.
+                    entry = key, json.dumps(summary, sort_keys=True)
+                    if entry not in seen_diagnostics:
+                        seen_diagnostics.add(entry)
+                        retry_diagnostics.setdefault(key, []).append(summary)
+            if retry_diagnostics:
+                if not isinstance(res, _ExecutorResult):
+                    res = _ExecutorResult(res)
+                res.callback_diagnostics = dict(diagnostics, **retry_diagnostics)
             if (res.pop("_ansiroll_action_skipped", False) or res.pop("_ansiroll_unknown_outcome", False)
                     or res.get("unreachable") or attempts <= 1):
                 return res
@@ -7726,7 +7778,8 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
-        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()))
+        res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
+                              callback_diagnostics=getattr(res, "callback_diagnostics", None))
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -7785,15 +7838,33 @@ class Runtime:
         return res
 
     @staticmethod
+    def _omitted_role_directory(path, linked=False):
+        marker = "\0hidden:" + hashlib.sha256(os.fsencode(path)).hexdigest()
+        return marker + ":link" if linked else marker
+
+    @staticmethod
     def _baked_role_path(parts, directories, aliases):
         prefix = []
-        for part in parts[:-1]:
+        omitted_depth = None
+        for index, part in enumerate(parts[:-1]):
             if part in ("", "."):
                 continue
             if part == "..":
                 if not prefix:
                     return None
-                prefix.pop()
+                if prefix[-1] == "..":
+                    prefix.append("..")
+                    if "/".join(prefix) not in directories:
+                        return None
+                else:
+                    if omitted_depth is not None:
+                        marker = Runtime._omitted_role_directory("/".join(prefix))
+                        if marker + ":parent" in directories:
+                            return Runtime._baked_role_physical_path(
+                                parts[index + 1:], aliases.get(marker + ":parent"), directories, aliases)
+                    prefix.pop()
+                    if omitted_depth is not None and len(prefix) < omitted_depth:
+                        omitted_depth = None
             else:
                 prefix.append(part)
                 directory = "/".join(prefix)
@@ -7801,8 +7872,83 @@ class Runtime:
                     target = aliases[directory]
                     prefix = [] if target == "." else target.split("/")
                 elif directory not in directories:
+                    if omitted_depth is not None or part.startswith("."):
+                        marker = Runtime._omitted_role_directory(directory)
+                        if (marker + ":link" in directories
+                                or Runtime._omitted_role_directory("", linked=True) in directories):
+                            return "\0live"
+                        if marker in directories:
+                            if omitted_depth is None:
+                                omitted_depth = len(prefix)
+                            continue
                     return None
-        return "/".join(prefix + [parts[-1]])
+        path = "/".join(prefix + [parts[-1]])
+        if omitted_depth is not None:
+            marker = Runtime._omitted_role_directory(path)
+            if marker + ":entry" in directories:
+                return "\0live"
+            return None
+        return path
+
+    @staticmethod
+    def _baked_role_physical_path(parts, current, directories, aliases):
+        """Walk inspected parent routes without needing their original names."""
+        for part in parts[:-1]:
+            if current not in directories:
+                return "\0live"
+            if part in ("", "."):
+                continue
+            if part == "..":
+                current = aliases.get(current + ":parent")
+            else:
+                entry = Runtime._omitted_role_directory(current + "/" + part)
+                if entry not in aliases:
+                    return None
+                current = aliases[entry]
+        if current not in directories:
+            return "\0live"
+        entry = Runtime._omitted_role_directory(current + "/" + parts[-1])
+        return "\0live" if entry + ":entry" in directories else None
+
+    @staticmethod
+    def _baked_role_traversal(task, src):
+        normalized = os.path.normpath(src)
+        parts = src.split("/")
+        action = (task.get("action") or "").rsplit(".", 1)[-1]
+        for base, directories, aliases, blocked, files, metadata, conditional in task["_baked_tree_traversal"]:
+            if conditional and parts[0] == task["_baked_tree"]:
+                continue
+            directories = set(directories)
+            traversed = Runtime._baked_role_path(parts, directories, aliases)
+            if traversed == "\0live":
+                return traversed, {}
+            if traversed not in blocked and traversed not in files:
+                continue
+            # Copy checks the raw pathname for recursive directory handling.
+            if action == "copy" and blocked.get(traversed):
+                return None, {}
+            selected = Runtime._baked_role_path(normalized.split("/"), directories, aliases)
+            if selected in blocked:
+                return None, {}
+            # The selected root may acquire its normalized file after
+            # compilation. Fetch it with the original role search order.
+            key = files.get(selected) or "\0live"
+            meta = (task.get("_baked_meta") or {}).get(key) or {}
+            if action == "template" and key is not None:
+                raw_meta = metadata.get(traversed) if traversed != selected else None
+                payload_group = meta.get("inode_group")
+                if raw_meta is not None and (payload_group is None or raw_meta.get("inode_group") != payload_group):
+                    meta = raw_meta
+                meta = dict(meta, fullpath=os.path.join(base, src))
+            return key, meta
+        return src, {}
+
+    @staticmethod
+    def _uses_baked_role_traversal(task, src):
+        if "_baked_tree_traversal" not in task or not isinstance(src, str) or src.startswith(("/", "~")):
+            return False
+        parts = src.split("/")
+        return ".." in parts and parts[-1] not in ("", ".", "..")
 
     @staticmethod
     def _baked_source_key(task, src):
@@ -7821,6 +7967,8 @@ class Runtime:
             return src
         normalized = os.path.normpath(src)
         if ".." in parts:
+            if Runtime._uses_baked_role_traversal(task, src):
+                return Runtime._baked_role_traversal(task, src)[0]
             # Relative Ansible source paths traverse the controller's actual
             # directories. A missing or unbaked component can't be canceled.
             shadowed = (task.get("_baked_tree_shadowed") or {}).get(normalized)
@@ -7852,11 +8000,14 @@ class Runtime:
         if direct_key is not None:
             return direct_key
         if normalized in (task.get("_baked_tree_shadowed") or {}):
-            for _, _, blocked, files in task["_baked_tree_roots"]:
+            roots = task.get("_baked_tree_traversal")
+            candidates = ((root[3], root[4]) for root in roots) if roots is not None else (
+                (root[2], root[3]) for root in task["_baked_tree_roots"])
+            for blocked, files in candidates:
                 if normalized in blocked:
                     break
                 if normalized in files:
-                    return direct.get(lookup, files[normalized] or src)
+                    return direct.get(lookup, files[normalized] or "\0live")
             return "\0blocked"
         return direct.get(lookup, normalized)
 
@@ -7908,12 +8059,16 @@ class Runtime:
         src = args.get("src")
         key = self._baked_source_key(task, src)
         marker = (task.get("_baked") or {}).get(key)
+        lookup_task_id = task.get("runtime_id") if self.controller_source_fn else None
+        live_role_source = lookup_task_id and key == "\0live"
+        live_archive_source = (lookup_task_id and task.get("_live_archive_source")
+                               and isinstance(src, str) and src and key != "\0blocked")
+        if (live_role_source or (marker is None and live_archive_source)) and self.native_only:
+            raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+        if live_role_source:
+            marker = self.controller_source_fn(src, lookup_task_id).get("data")
         if marker is None:
-            lookup_task_id = task.get("runtime_id")
-            if (self.controller_source_fn and task.get("_live_archive_source") and lookup_task_id
-                    and isinstance(src, str) and src and key != "\0blocked"):
-                if self.native_only:
-                    raise RuntimeError("ansiroll: native-only mode rejected live controller archive %r" % src)
+            if live_archive_source:
                 return self.controller_source_fn(src, lookup_task_id, archive_decrypt=bool(decrypt))["data"]
             raise RuntimeError("unarchive: src %r was not baked into the compiled file" % src)
         data = self._asset_bytes(marker)
@@ -7952,8 +8107,11 @@ class Runtime:
         cw = task.get("changed_when")
         fw = task.get("failed_when")
         module_failed = res.get("failed", False)
-        module_exception = res.get("exception") or res.get("msg")
+        action_exception = res.get("exception")
+        module_exception = action_exception or res.get("msg")
         changed_when_failed = False
+        rejected_condition = False
+        failed_when_diagnostic = None
         try:
             if cw is not None:
                 try:
@@ -8000,8 +8158,11 @@ class Runtime:
                             "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
+                    failed_when_diagnostic = "A 'failed_when' expression failed: %s" % ex
                 else:
                     res["failed"] = fw_result
+                    if fw_result:
+                        failed_when_diagnostic = "A 'failed_when' expression evaluated to 'True'."
                     res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
                         res.set_executor_field(
@@ -8010,8 +8171,16 @@ class Runtime:
                         if not fw_result:
                             res.pop("exception", None)
         except UntrustedConditional as ex:
+            rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
+        if failed_when_diagnostic is not None and _core_at_least(2, 21):
+            res.callback_diagnostics = dict(res.callback_diagnostics or {}, exception=failed_when_diagnostic)
+        elif res.callback_diagnostics and (
+                rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
+            res.callback_diagnostics = {
+                name: value for name, value in res.callback_diagnostics.items() if name != "exception"
+            }
         if res.get("failed") and "exception" not in res:
             res["exception"] = str(res.get("msg") or "Task failed")
 
@@ -8555,15 +8724,16 @@ class Runtime:
         else:
             if src is None:
                 return {"failed": True, "changed": False, "msg": "%s: src is required" % name}
-            key = self._baked_source_key(task, src)
+            if self._uses_baked_role_traversal(task, src):
+                key, meta = self._baked_role_traversal(task, src)
+            else:
+                key = self._baked_source_key(task, src)
+                meta = (task.get("_baked_meta") or {}).get(key) or {}
             raw = baked.get(key)
-            meta = (task.get("_baked_meta") or {}).get(key) or {}
-            lookup_task_id = None
-            direct_role_src = (task.get("_baked_tree") and isinstance(src, str)
-                               and not os.path.isabs(src) and ".." not in src.split("/"))
-            if direct_role_src:
-                lookup_task_id = task.get("runtime_id")
-            if raw is None and self.controller_source_fn and (key is not None or lookup_task_id):
+            relative_role_src = task.get("_baked_tree") and isinstance(src, str) and not os.path.isabs(src)
+            direct_role_src = relative_role_src and ".." not in src.split("/")
+            lookup_task_id = task.get("runtime_id") if relative_role_src else None
+            if raw is None and key is not None and self.controller_source_fn and (not relative_role_src or lookup_task_id):
                 try:
                     fetched = (self.controller_source_fn(src, lookup_task_id) if lookup_task_id
                                else self.controller_source_fn(src))
@@ -10899,7 +11069,9 @@ def agent_main():
                     "msg": "ansiroll: controller did not return a delegate result"}
         if missing_archive and reply.get("executed_args") is not None:
             rt._executed_task_args = _restore_agent_rescue_value(reply["executed_args"])
-        return reply.get("result", {})
+        result = reply.get("result", {})
+        diagnostics = reply.get("callback_diagnostics")
+        return _ExecutorResult(result, callback_diagnostics=diagnostics) if diagnostics else result
 
     rt.unarchive_fallback_fn = _delegate
     if not delegate_on_target:

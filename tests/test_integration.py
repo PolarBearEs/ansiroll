@@ -2372,6 +2372,223 @@ class ActionModule(ActionBase):
     assert "synthetic-fixture-password" not in result.stdout + result.stderr
 
 
+def test_controller_synchronize_replays_native_diagnostics(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 20):
+        pytest.skip("native controller diagnostics in this test require Core 2.20")
+    plugins = tmp_path / "action_plugins"
+    plugins.mkdir()
+    (plugins / "synchronize.py").write_text("""from ansible.errors import AnsibleError
+from ansible.plugins.action import ActionBase
+from ansible.utils.display import Display
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        if self._task.args.get("fail"):
+            try:
+                raise ValueError("controller diagnostic inner failure")
+            except ValueError as ex:
+                raise AnsibleError("controller diagnostic outer failure") from ex
+        display = Display()
+        display.warning("controller diagnostic warning", obj=self._task.get_ds(),
+                        help_text="controller diagnostic warning help")
+        display.deprecated("controller diagnostic deprecation", collection_name="sample.fixture",
+                           version="9.0", obj=self._task.get_ds())
+        return {"changed": False}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - synchronize: {}
+    - synchronize: {fail: true}
+"""
+    env = {"ANSIBLE_DEPRECATION_WARNINGS": "1", "ANSIBLE_DISPLAY_TRACEBACK": "never"}
+    linear = _run_strategy_play(tmp_path, playbook, environment={**env, "ANSIBLE_STRATEGY": "linear"}, timeout=90)
+    compiled = _run_strategy_play(tmp_path, playbook, environment=env, timeout=90)
+    assert linear.returncode == compiled.returncode == 2, compiled.stdout + compiled.stderr
+
+    def diagnostic(output, prefix):
+        match = re.search(r"(?m)^" + re.escape(prefix) + r".*\nOrigin: [^\n]+", output)
+        assert match, output
+        return match.group()
+
+    assert diagnostic(compiled.stderr, "[WARNING]: controller diagnostic warning") == diagnostic(
+        linear.stderr, "[WARNING]: controller diagnostic warning")
+    assert "controller diagnostic warning help\n" in compiled.stderr
+    assert diagnostic(compiled.stderr, "[DEPRECATION WARNING]: controller diagnostic deprecation") == diagnostic(
+        linear.stderr, "[DEPRECATION WARNING]: controller diagnostic deprecation")
+    prefix = "[ERROR]: Task failed: controller diagnostic outer failure: controller diagnostic inner failure"
+    assert diagnostic(compiled.stdout, prefix) == diagnostic(linear.stdout, prefix)
+
+
+def test_controller_conditional_and_loop_failures_report_native_primary_error(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 21):
+        pytest.skip("requires native unified task results")
+    plugins = tmp_path / "action_plugins"
+    plugins.mkdir()
+    (plugins / "synchronize.py").write_text("""from ansible.plugins.action import ActionBase
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        if self._task.args.get("success"):
+            return {"changed": False}
+        return {"failed": True, "msg": "fixture action error", "fixture": "value"}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - synchronize: {success: true}
+      failed_when: true
+      ignore_errors: true
+    - synchronize: {}
+      failed_when: true
+      ignore_errors: true
+      register: explicit
+    - synchronize: {}
+      failed_when: absent_fixture_condition
+      ignore_errors: true
+      register: invalid
+    - synchronize: {}
+      loop: [fixture-item]
+      ignore_errors: true
+    - assert:
+        that:
+          - explicit.msg == 'fixture action error'
+          - invalid.msg == 'fixture action error'
+"""
+    native_headlines = None
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIBLE_DISPLAY_TRACEBACK": "never",
+        }, timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        errors = re.findall(r"(?m)^\[ERROR\]: .*$", result.stdout)
+        assert len(errors) == 4, errors
+        if native_headlines is None:
+            native_headlines = errors[:2]
+        else:
+            assert errors[:2] == native_headlines
+        assert all("A 'failed_when' expression evaluated to 'True'." in error for error in errors[:2])
+        assert "A 'failed_when' expression failed" in errors[2]
+        assert "absent_fixture_condition" in errors[2]
+        assert "fixture action error" in errors[3]
+
+
+def test_controller_diagnostic_round_trip_preserves_linked_and_grouped_events():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    event = messages.Event(
+        msg="outer",
+        chain=messages.EventChain(msg_reason="cause", traceback_reason="previous", event=messages.Event(msg="inner")),
+        events=(messages.Event(msg="grouped"),),
+    )
+    deprecator = messages.PluginInfo(resolved_name="sample.fixture.action", type=messages.PluginType.ACTION)
+    result = {"failed": True, "exception": messages.ErrorSummary(event=event),
+              "warnings": [messages.WarningSummary(event=event)],
+              "deprecations": [messages.DeprecationSummary(event=event, deprecator=deprecator, version="9.0")]}
+    encoded = strategy._encode_controller_diagnostics(result)
+    wire = json.loads(json.dumps(encoded))
+
+    callback = strategy._restore_callback_diagnostics(SimpleNamespace(), {"failed": True}, wire)
+    assert callback == result
+    assert isinstance(result["exception"], messages.ErrorSummary)
+
+
+def test_controller_callback_restores_only_diagnostics_on_actual_loop_items():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    task = SimpleNamespace(loop=[0])
+    data = {"results": [{"warnings": 1}]}
+    assert strategy._restore_callback_diagnostics(task, data) == data
+
+    results = {"results": [{"results": [{"warnings": 1}]}]}
+    diagnostics = {"0": {"summaries": {"warnings": [{"event": {"msg": "fixture warning"}}]}}}
+    restored = strategy._restore_callback_diagnostics(task, results, loop_diagnostics=diagnostics)
+    assert restored["results"] == [{**data, "warnings": [
+        messages.WarningSummary(event=messages.Event(msg="fixture warning")),
+    ]}]
+    assert results == {"results": [data]}
+
+
+def test_controller_callback_restores_legacy_captured_error_event():
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    diagnostics = {"exception": {"event": {"msg": "fixture error"}, "error_type": "legacy controller class"}}
+
+    restored = strategy._restore_callback_diagnostics(SimpleNamespace(), {"failed": False}, diagnostics)
+    assert restored["exception"] == messages.ErrorSummary(event=messages.Event(msg="fixture error"))
+
+
+def test_controller_callback_preserves_loop_and_index_bindings():
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    task = SimpleNamespace(loop=[0])
+    diagnostics = {
+        "exception": {"event": {"msg": "fixture error"}},
+        "deprecations": [{"event": {"msg": "fixture deprecation"}}],
+        "warnings": [{"event": {"msg": "fixture warning"}}],
+    }
+    item = _loop_item_result(_ExecutorResult({}, callback_diagnostics=diagnostics),
+                             _LoopItem("exception", "original item", "deprecations", 0, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+    restored = strategy._restore_callback_diagnostics(
+        task, frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
+
+    assert restored["results"] == [{**item, "warnings": [messages.WarningSummary(event=messages.Event(
+        msg="fixture warning",
+    ))]}]
+
+
+def test_controller_callback_uses_executor_loop_names(monkeypatch):
+    from ansiroll.runtime import Runtime, _ExecutorResult, _LoopItem, _loop_item_result
+
+    messages = pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    raw_result = {"ansible_loop_var": "warnings", "warnings": ["fixture warning"]}
+    warnings = [{"event": {"msg": "fixture warning", "help_text": "fixture help"}}]
+    result = _ExecutorResult(raw_result, callback_diagnostics={"warnings": warnings})
+    item = _loop_item_result(result, _LoopItem("item", "original item", None, None, None))
+    frames = []
+    runtime = Runtime({}, "", {}, on_result=frames.append)
+    runtime.emit({"name": "fixture", "action": "fixture", "loop": [0]}, "ok", {"results": [item]})
+
+    restored = strategy._restore_callback_diagnostics(
+        SimpleNamespace(loop=[0]), frames[0]["result"], loop_diagnostics=frames[0]["loop_diagnostics"],
+    )
+    assert restored["results"][0]["warnings"] == [messages.WarningSummary(
+        event=messages.Event(msg="fixture warning", help_text="fixture help"),
+    )]
+    assert restored["results"][0]["ansible_loop_var"] == "warnings"
+
+
+def test_controller_diagnostic_replay_tolerates_malformed_module_deprecation_metadata():
+    pytest.importorskip("ansible.module_utils._internal._messages")
+    strategy = _load_strategy_module()
+    result = {"deprecations": [
+        {"msg": "legacy warning", "version": 2.3},
+        {"event": {"msg": "malformed metadata"}, "deprecator": "broken"},
+        {"event": {"msg": "missing plugin name"}, "deprecator": {"type": "ACTION"}},
+    ]}
+
+    restored = strategy._restore_callback_diagnostics(SimpleNamespace(), result)
+
+    assert [item.event.msg for item in restored["deprecations"]] == [
+        "legacy warning", "malformed metadata", "missing plugin name",
+    ]
+    assert restored["deprecations"][-1].deprecator is None
+
+
 def test_controller_synchronize_uses_check_mode_from_include_apply(tmp_path):
     plugins = tmp_path / "action_plugins"
     plugins.mkdir()
@@ -5858,6 +6075,104 @@ def test_strategy_reports_runtime_created_controller_source_close_error(tmp_path
     assert result == {"error": "could not read controller source %r: mocked close error" % str(source)}
 
 
+@pytest.mark.parametrize("action", ["copy", "unarchive"])
+def test_strategy_checks_raw_source_directory_only_for_copy(tmp_path, action):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    source = tmp_path / "app.zip"
+    source.write_bytes(b"fixture")
+    loader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(raw),
+        path_dwim=lambda path: str(source),
+    )
+    task = SimpleNamespace(_loader=loader, action=action, get_search_path=lambda: [str(tmp_path)])
+    result = _load_strategy_module().StrategyModule._read_controller_source(source.name, role_task=task)
+
+    if action == "copy":
+        assert result == {"error": "controller role source 'app.zip' is a directory"}
+    else:
+        assert base64.b64decode(result["data"]) == b"fixture"
+
+
+def test_strategy_requires_normalized_role_source_to_resolve(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+
+    (tmp_path / "sub/nested").mkdir(parents=True)
+    (tmp_path / "link").symlink_to("sub/nested", target_is_directory=True)
+    (tmp_path / "sub/app.zip").write_bytes(b"lookup fixture")
+    (tmp_path / "actual.zip").write_bytes(b"unselected fixture")
+    normalized = tmp_path / "app.zip"
+    normalized.symlink_to("missing/../actual.zip")
+
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    task = SimpleNamespace(_loader=loader, action="unarchive", get_search_path=lambda: [str(tmp_path)])
+    source = "link/../app.zip"
+    lookup = loader.path_dwim_relative_stack(task.get_search_path(), "files", source)
+    assert loader.path_dwim(lookup) == str(normalized)
+    assert not normalized.exists()
+
+    result = _load_strategy_module().StrategyModule._read_controller_source(source, role_task=task)
+    assert "No such file" in result["error"]
+
+
+def test_strategy_rejects_replaced_normalized_role_source_before_reading(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from ansiroll import loader
+
+    source = tmp_path / "app.zip"
+    source.write_bytes(b"first fixture")
+    replacement = tmp_path / "replacement.zip"
+    replacement.write_bytes(b"other fixture")
+    dataloader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(source),
+        path_dwim=lambda path: path,
+    )
+    task = SimpleNamespace(_loader=dataloader, action="unarchive", get_search_path=lambda: [str(tmp_path)])
+
+    @contextmanager
+    def checked_source(path, *, opener):
+        replacement.replace(source)
+        with open(path, "rb") as descriptor:
+            guarded = SimpleNamespace(read=lambda: pytest.fail("replaced source was read"))
+            yield guarded, os.fstat(descriptor.fileno())
+
+    monkeypatch.setattr(loader, "_checked_role_source", checked_source)
+    result = _load_strategy_module().StrategyModule._read_controller_source(source.name, role_task=task)
+    assert "normalized source changed during lookup" in result["error"]
+
+
+def test_strategy_uses_descriptor_metadata_for_hardlinked_template(tmp_path, monkeypatch):
+    resolved = tmp_path / "normalized.j2"
+    resolved.write_bytes(b"template fixture")
+    resolved.chmod(0o640)
+    raw = tmp_path / "lookup.j2"
+    os.link(resolved, raw)
+    dataloader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(raw),
+        path_dwim=lambda path: str(resolved),
+    )
+    task = SimpleNamespace(_loader=dataloader, action="template", get_search_path=lambda: [str(tmp_path)])
+    original_stat = os.stat
+
+    def raw_stat(path, *args, **kwargs):
+        info = original_stat(path, *args, **kwargs)
+        if path == str(raw):
+            resolved.chmod(0o644)
+        return info
+
+    monkeypatch.setattr(os, "stat", raw_stat)
+    result = _load_strategy_module().StrategyModule._read_controller_source(raw.name, role_task=task)
+
+    assert base64.b64decode(result["data"]) == b"template fixture"
+    assert result["meta"]["fullpath"] == str(raw)
+    assert result["meta"]["mode"] == 0o644
+
+
 def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
     from ansible.parsing.dataloader import DataLoader
     from ansible.parsing.vault import VaultLib, VaultSecret
@@ -5910,7 +6225,7 @@ def test_strategy_denies_archive_outside_exact_paths_before_lookup(monkeypatch, 
     if selector == "conditional":
         node["args"]["src"] = "{{ 'files/first.zip' if selected else 'files/second.zip' }}"
         node["loop"] = None
-    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
     loader._bake_sources(node, task, ".", controller_execution=True)
     patterns = node["_live_archive_source_patterns"]
     assert patterns == expected
@@ -5926,7 +6241,7 @@ def test_strategy_does_not_schedule_live_archive_for_unresolved_literal_loop_bin
     task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
     node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
             "loop": ["files/first.zip"], "loop_var": "{{ selected_loop_variable }}"}
-    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
 
     loader._bake_sources(node, task, ".", controller_execution=True)
 
