@@ -2054,6 +2054,17 @@ def test_delegated_fact_writes_share_implicit_localhost_aliases():
     assert rt.vars["hostvars"]["::1"] == {"inventory_hostname": "::1", "explicit": "kept"}
 
 
+def test_delegated_fact_host_keeps_requested_key_when_mapping_wraps_each_read():
+    class WrappedHostvars(dict):
+        def __getitem__(self, key):
+            return dict(super().__getitem__(key))
+
+    rt = Runtime({}, "", {})
+    rt.vars["hostvars"] = WrappedHostvars({"localhost": {}, "127.0.0.1": {}})
+
+    assert rt._delegated_fact_host("localhost") == "localhost"
+
+
 def test_set_fact_keeps_completed_local_writes_after_a_later_loop_error():
     rt, _ = run([
         _task("1", "assign", "set_fact", args={"marker": "{{ item }}"},
