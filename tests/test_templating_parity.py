@@ -2401,17 +2401,19 @@ def test_template_file_materializes_shared_lazy_container_once(tmp_path, delegat
         src: sample.j2
         dest: "{{ playbook_dir }}/rendered.txt"
 """ + ("      delegate_to: localhost\n" if delegated else ""),
-                  {"sample.j2": "{% set d = data %}{{ [d, d] }}"})
+                  {"sample.j2": "{% set d = data %}{% set x = [1, 2] | map('int') %}"
+                                "{{ [d, d] }} {{ [x] }} {{ [x] }}"})
     output = tmp_path / "rendered.txt"
     expected = _ansible(path, tmp_path)
     assert marker.read_text() == "x"
-    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+    expected_bytes = b"[{'stamp': 'ready'}, {'stamp': 'ready'}] [[1, 2]] [[1, 2]]"
+    assert output.read_bytes() == expected_bytes
     marker.unlink()
     output.unlink()
     actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") if delegated else _ansiroll(path, tmp_path)
     assert actual == expected
     assert marker.read_text() == "x"
-    assert output.read_bytes() == b"[{'stamp': 'ready'}, {'stamp': 'ready'}]"
+    assert output.read_bytes() == expected_bytes
 
 
 @pytest.mark.skipif(not MODERN_TEMPLATING, reason="native file container output")
@@ -5867,6 +5869,100 @@ def test_set_fact_finalizes_selected_args_and_omits_nested_values(tmp_path, use_
           - optional == 'ready'
           - literal == 'unset'
 """, use_strategy=use_strategy)
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="range is unsupported for storage starting with Core 2.19")
+@pytest.mark.parametrize(("assignment", "argument"), [
+    ('set_fact: {first: unwritten, value: "{{ range(3) }}"}', "value"),
+    ("set_fact:\n        value: |\n          {{ range(3) }}", "value"),
+    ('set_fact: {value: "{% set r = range(3) %}{{ r }}"}', "value"),
+    ('set_fact: {value: {nested: ["{{ range(3) }}"]}}', "value"),
+    ('set_fact: {value: "{{ [range(3), missing_value] }}"}', "value"),
+    ('set_fact: {value: "{{ {range(3): \'nested-key\'} }}"}', "value"),
+    ('set_fact: {value: "{{ {\'entry\': range(3)}.values() }}"}', "value"),
+    ('set_fact: {value: "{{ {\'nested\': [{\'n\': range(3)}] | map(attribute=\'n\')} }}"}', "value"),
+    ('set_fact: {}\n      args: "{{ {\'value\': range(3)} }}"', "value"),
+    ('set_fact: "{{ {\'value\': range(3)} }}"', "_raw_params"),
+    ('set_fact: "{{ {\'z\': range(3), \'a\': missing_value} }}"', "_raw_params"),
+    ('set_fact: {z: "{{ range(3) }}", a: "{{ range(4) }}"}', "a"),
+])
+@pytest.mark.parametrize("traceback_mode", ["never", "error"])
+def test_modern_set_fact_rejects_range_during_argument_finalization(
+        tmp_path, monkeypatch, assignment, argument, traceback_mode):
+    monkeypatch.setenv("ANSIBLE_DISPLAY_TRACEBACK", traceback_mode)
+    traceback_check = ("result.exception == '(traceback unavailable)'" if traceback_mode == "never"
+                       else "'Traceback (most recent call last)' in result.exception")
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ASSIGNMENT
+      register: result
+      ignore_errors: true
+      failed_when: false
+      changed_when: true
+      retries: 2
+      delay: 0
+    - assert:
+        quiet: true
+        that:
+          - result is failed
+          - result is not changed
+          - result.attempts is undefined
+          - result.ansible_facts is undefined
+          - TRACEBACK_CHECK
+          - first is undefined
+          - value is undefined
+    - debug:
+        msg: "{{ result.msg }}"
+""".replace("ASSIGNMENT", assignment).replace("TRACEBACK_CHECK", json.dumps(traceback_check)))
+    assert recap[-1] == "1"
+    assert messages == [
+        "Task failed: Finalization of task args for 'ansible.builtin.set_fact' failed: "
+        "Error while resolving value for %r: Error rendering template: "
+        "Type 'range' is unsupported for variable storage." % argument
+    ]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="uses modern mapping and omit semantics")
+def test_modern_set_fact_keeps_selected_storable_values(tmp_path):
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        samples: "{{ range(3) | list }}"
+        defaulted: "{{ range(3) | default([]) }}"
+        popped: "{{ [range(3)].pop() }}"
+        padded: " {{ range(3) }} "
+        padded_omit: " {{ {range(3): omit, 'kept': [omit, '__omit_place_holder__ansiroll']} }} "
+        blocked_list: |
+          {{ [1] }}
+        blocked_text: |
+          {{ 'kept' }}
+        nested: "{{ {range(3): omit, 7: [true, none, 'range(0, 3)']} }}"
+        selected_view: "{{ {'entry': 'kept'}.values() }}"
+        generated: "{{ {'nested': [{'n': 7}] | map(attribute='n')} }}"
+        reused: "{% set x = [1, 2] | map('int') %}{{ [x] }} {{ [x] }}"
+        concatenated: "{% set suffix = 'ready' %}{{ 'value=' ~ suffix }}"
+      args: "{{ {'samples': range(3)} }}"
+    - assert:
+        quiet: true
+        that:
+          - samples == [0, 1, 2]
+          - defaulted == [0, 1, 2]
+          - popped == [0, 1, 2]
+          - padded == ' range(0, 3) '
+          - >-
+            padded_omit == " {'kept': ['__omit_place_holder__ansiroll']} "
+          - blocked_list == [1]
+          - "blocked_text == 'kept\\n'"
+          - "nested == {7: [true, none, 'range(0, 3)']}"
+          - selected_view == ['kept']
+          - "generated == {'nested': [7]}"
+          - reused == '[[1, 2]] [[1, 2]]'
+          - concatenated == 'value=ready'
+""")
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core finalizes omit separately")

@@ -74,6 +74,7 @@ def _legacy_non_native(ctx):
 _DEFER_LOOKUP_NAMES = "__ansiroll_defer_lookup_names"
 _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
+_SET_FACT_TEMPLATE = "__ansiroll_set_fact_template"
 _LEGACY_NATIVE_KEYWORD = object()
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
@@ -103,7 +104,7 @@ def _vars_snapshot(ctx):
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LOOP_CONTROL_TEMPLATE}
+                _SET_FACT_TEMPLATE, _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -189,6 +190,10 @@ _OMIT = _Omit("__omit_place_holder__ansiroll")
 
 class _FactKeyTemplate(str):
     """An authored mapping key that set_fact may evaluate."""
+
+
+class _SetFactRangeError(ValueError):
+    """An unsupported range found before dispatching set_fact."""
 
 
 def _encode_bundle_mapping_keys(value):
@@ -4206,11 +4211,33 @@ class _ConditionalFileCodeGenerator(_ConditionalCodeGenerator, _FileCodeGenerato
     pass
 
 
-def _concat_file_output(nodes):
+def _materialize_set_fact_range(value):
+    return list(value) if isinstance(value, range) else value
+
+
+class _SetFactCodeGenerator(_FileCodeGenerator):
+    def visit_Concat(self, node, frame):
+        return _AnsirollCodeGenerator.visit_Concat(self, node, frame)
+
+    def visit_Filter(self, node, frame):
+        self.write("environment._ansiroll_materialize_set_fact_range(")
+        super().visit_Filter(node, frame)
+        self.write(")")
+
+
+class _ConditionalSetFactCodeGenerator(_ConditionalCodeGenerator, _SetFactCodeGenerator):
+    pass
+
+
+def _concat_file_output(nodes, *, set_fact=False):
     preserve_none = not _core_at_least(2, 19, 1)
     values = [value for value in nodes if preserve_none or value is not None]
     if len(values) < 2:
         return values[0] if values else None
+    if set_fact:
+        seen = {}
+        return "".join(str(_native_output_value(value, plain_strings=True, seen=seen))
+                       for value in values if not isinstance(value, _Omit))
     return "".join(map(str, _native_output_value(values)))
 
 
@@ -4305,6 +4332,17 @@ class _AnsirollContext(jinja2.runtime.Context):
 class _KeywordContext(_AnsirollContext):
     def call(__self, __obj, *args, **kwargs):
         return _keyword_omit_value(super().call(__obj, *args, **kwargs), __self.parent)
+
+
+class _SetFactContext(_AnsirollContext):
+    def call(__self, __obj, *args, **kwargs):
+        result = super().call(__obj, *args, **kwargs)
+        if isinstance(result, range):
+            from types import BuiltinMethodType, MethodType, ModuleType
+
+            if isinstance(__obj, (MethodType, BuiltinMethodType)) and not isinstance(__obj.__self__, ModuleType):
+                return list(result)
+        return result
 
 
 class _PluginDict(dict):
@@ -4422,6 +4460,7 @@ class _Templater:
         self._file_environments = {}
         self._resolving_delegated_file_value = False
         self._keyword_environments = {}
+        self._set_fact_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
@@ -4999,6 +5038,7 @@ class _Templater:
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
+        native_set_fact = file_newline is None and keyword_template is None and bool(ctx.get(_SET_FACT_TEMPLATE))
         tracking = self._untrusted_task_interpolation is not None
         lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
         if lazy_names:
@@ -5036,6 +5076,19 @@ class _Templater:
                     _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
                 self._keyword_environments[key] = keyword_env
             env = self._keyword_environments[key]
+        elif native_set_fact:
+            if env not in self._set_fact_environments:
+                fact_env = env.overlay()
+                fact_env.context_class = _SetFactContext
+                fact_env.keep_trailing_newline = False
+                fact_env.trim_blocks = True
+                fact_env.concat = partial(_concat_file_output, set_fact=True)
+                fact_env.finalize = _concretize
+                fact_env._ansiroll_materialize_set_fact_range = _materialize_set_fact_range
+                fact_env.code_generator_class = (
+                    _ConditionalSetFactCodeGenerator if lazy_names else _SetFactCodeGenerator)
+                self._set_fact_environments[env] = fact_env
+            env = self._set_fact_environments[env]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
             if key not in self._file_environments:
@@ -5059,11 +5112,11 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not legacy_header and (keyword_template is None or text == stripped)
+        if (not legacy_header and ((keyword_template is None and not native_set_fact) or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword,
-                            legacy_native_keyword)
+                            legacy_native_keyword, native_set_fact)
         template_key = (text, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
@@ -5118,10 +5171,10 @@ class _Templater:
                 if tmpl is None:
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
-                if native_file:
+                if native_file or native_set_fact:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
-                    result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
+                    result = env.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword or legacy_native_keyword:
                     result = env.concat(tmpl.generate(ctx))
                 else:
@@ -5174,14 +5227,15 @@ class _Templater:
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
-            if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
+            if (file_newline is not None or native_set_fact) and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
                     # Removing the header also consumed a trailing LF.
                     source_newlines += 1
                 result_newlines = len(result) - len(result.rstrip("\n"))
                 # Core 2.14–2.18 restore using the overlay's newline sequence.
-                restored_newline = env.newline_sequence if not native_file and _core_at_least(2, 14) else file_newline
+                restored_newline = env.newline_sequence if file_newline is None or (
+                    not native_file and _core_at_least(2, 14)) else file_newline
                 result += restored_newline * (source_newlines - result_newlines)
             if self._untrusted_task_interpolation and type(result) in (dict, list, tuple):
                 # Filter-produced containers can outlive this member's tracking
@@ -7390,7 +7444,12 @@ class Runtime:
             except Exception as ex:
                 return {"failed": True, "changed": False,
                         "msg": "Failed to resolve delegated fact host: %s" % ex, "_ansiroll_no_log": no_log}, None
-        res = self._exec_with_retries(concrete, ctx, become)
+        try:
+            res = self._exec_with_retries(concrete, ctx, become)
+        except _SetFactRangeError as ex:
+            # Core finalizes arguments before applying result conditions or retries.
+            res = {"failed": True, "changed": False, "msg": str(ex)}
+            self._project_task_exception(res, ctx, capture=True)
         res["_ansiroll_no_log"] = no_log
         if concrete is not task:
             self._task_provenance[id(task)] = self._task_provenance.pop(id(concrete), {"mode": "native-agent"})
@@ -7468,14 +7527,22 @@ class Runtime:
         if _core_at_least(2, 19) and (not modern_result or action_failed):
             # Core projects the captured task error as a traceback string.
             # From 2.21 exhaustion alone no longer creates a captured error.
-            config = ctx.get("__ansiroll_controller_config") or {}
-            modes = config.get("DISPLAY_TRACEBACK") or ()
-            if "always" in modes or ("error" in modes and "never" not in modes):
-                if "Traceback (most recent call last)" not in str(res.get("exception") or ""):
-                    res["exception"] = "(traceback missing)"
-            else:
-                res["exception"] = "(traceback unavailable)"
+            self._project_task_exception(res, ctx)
         return res
+
+    @staticmethod
+    def _project_task_exception(result, ctx, *, capture=False):
+        config = ctx.get("__ansiroll_controller_config") or {}
+        modes = config.get("DISPLAY_TRACEBACK") or ()
+        if "always" in modes or ("error" in modes and "never" not in modes):
+            if capture:
+                import traceback
+
+                result["exception"] = traceback.format_exc()
+            elif "Traceback (most recent call last)" not in str(result.get("exception") or ""):
+                result["exception"] = "(traceback missing)"
+        else:
+            result["exception"] = "(traceback unavailable)"
 
     def _render_action_args(self, raw_args, ctx, args_cache, *, source_task=None):
         if args_cache is None:
@@ -7766,6 +7833,8 @@ class Runtime:
                             }
                     if res is None:
                         res = self.run_module(task["action"], args, become=become)
+        except _SetFactRangeError:
+            raise
         except Exception as ex:
             res = {"failed": True, "changed": False,
                    "msg": "ansiroll: task raised %s: %s" % (type(ex).__name__, ex)}
@@ -8305,19 +8374,37 @@ class Runtime:
     def _set_fact_args(self, task, ctx):
         raw = dict(task.get("args") or {})
         modern = _core_at_least(2, 19)
+        if modern:
+            ctx = {**ctx, _SET_FACT_TEMPLATE: True}
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
             return isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
+        def reject_range(value):
+            if type(value) is range:
+                raise _SetFactRangeError
+            if isinstance(value, tuple):
+                for member in value:
+                    reject_range(member)
+
         def finalize(value):
             if omitted(value):
                 return _OMIT
             if isinstance(value, dict):
-                fields = ((key, finalize(member)) for key, member in value.items())
-                return {_mark_unsafe_key(key): member for key, member in fields if member is not _OMIT}
-            if isinstance(value, (list, tuple)):
+                result = {}
+                for key, member in value.items():
+                    if modern:
+                        if omitted(member):
+                            continue
+                        reject_range(key)
+                    member = finalize(member)
+                    if member is not _OMIT:
+                        result[_mark_unsafe_key(key)] = member
+                return result
+            if isinstance(value, (list, tuple)) or (
+                    modern and isinstance(value, (_LazyMappingEntries, ItemsView, KeysView, ValuesView, Generator, map, filter))):
                 if modern:
                     members = [member for member in map(finalize, value) if member is not _OMIT]
                 else:
@@ -8325,7 +8412,19 @@ class Runtime:
                     members = [finalize(member) if isinstance(member, dict) else _fail_on_undef(member)
                                for member in value]
                 return tuple(members) if isinstance(value, tuple) else members
+            if modern:
+                reject_range(value)
             return _fail_on_undef(value)
+
+        def finalize_argument(key, value):
+            try:
+                return finalize(value)
+            except _SetFactRangeError:
+                raise _SetFactRangeError(
+                    "Task failed: Finalization of task args for 'ansible.builtin.set_fact' failed: "
+                    "Error while resolving value for %r: Error rendering template: "
+                    "Type 'range' is unsupported for variable storage." % (key,)
+                ) from None
 
         source = raw.pop("_variable_params", None)
         free_form = (source is None and set(raw) == {"_raw_params"}
@@ -8335,6 +8434,9 @@ class Runtime:
         params = {}
         if source is not None:
             params = self.templater.render_string(source, ctx)
+            if modern and free_form:
+                # Core finalizes the free-form mapping as a single argument before expansion.
+                params = finalize_argument("_raw_params", params)
             if _is_undef(params):
                 _fail_on_undef(params)
             if not isinstance(params, dict) or set(params) == {"__ansiroll_unsafe__"}:
@@ -8349,17 +8451,23 @@ class Runtime:
             elif free_form:
                 raw.pop("_raw_params")
         explicit_templates = set(task.get("set_fact_key_templates", ()))
-        if modern:
-            # Core sorts the combined keys before evaluating any values, including omit.
-            sorted(set(params) | raw.keys())
-        # Modern Core checks only the surviving value for a key. Keeping a
-        # lazy mapping here avoids evaluating shadowed aliases and lookups.
         args = {}
-        for key in params:
-            if key not in raw or not modern:
-                value = finalize(params[key])
+        if modern:
+            # Core evaluates only the winning definition, in sorted argument order.
+            for key in sorted(set(params) | raw.keys()):
+                explicit = key in raw
+                value = raw[key] if explicit else params[key]
+                if not free_form:
+                    if explicit:
+                        value = self.template(value, ctx)
+                    value = finalize_argument(key, value)
                 if value is not _OMIT:
-                    args[key] = value
+                    args[_FactKeyTemplate(key) if explicit and key in explicit_templates else key] = value
+            return _mark_unsafe(args)
+        for key in params:
+            value = finalize(params[key])
+            if value is not _OMIT:
+                args[key] = value
         for key, value in raw.items():
             normalized = finalize(value if free_form else self.template(value, ctx))
             args.pop(key, None)
