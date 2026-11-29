@@ -649,6 +649,11 @@ class StrategyModule(StrategyBase):
             t = frame.get("t")
             if t == "result":
                 result_frame = frame.get("frame", {})
+                debug_datetimes = result_frame.pop("debug_datetimes", ())
+                if debug_datetimes and not result_frame.get("no_log"):
+                    from ansiroll.runtime import _restore_wire_scalars
+
+                    _restore_wire_scalars(result_frame, debug_datetimes)
                 result_data = result_frame.get("result") or {}
                 target_profile = result_data.pop("_ansiroll_profile", None)
                 detail = ""
