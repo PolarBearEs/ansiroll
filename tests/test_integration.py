@@ -8895,6 +8895,132 @@ def test_expanded_include_loop_matches_undefined_label_behavior(tmp_path, runner
         assert re.search(r"Failed to template loop_control[. ]label", proc.stdout + proc.stderr)
 
 
+@pytest.mark.parametrize("case", ["invocation", "previous-label", "current-binding", "legacy-error", "default", "null"])
+def test_expanded_include_loop_label_and_register_context(tmp_path, case):
+    from ansiroll.loader import _core_version
+
+    version = _core_version()
+    if (case == "invocation" and version != (2, 17)
+            or case == "previous-label" and version not in ((2, 19), (2, 20))
+            or case in ("current-binding", "null") and version < (2, 21)
+            or case == "legacy-error" and version >= (2, 21)):
+        pytest.skip("checks version-specific loop behavior")
+    child = tmp_path / "child.yml"
+    if case == "invocation":
+        child.write_text('- debug: {msg: "invocation={{ member }} item={{ item }}"}\n')
+        tasks = """- include_tasks: child.yml
+  loop: [1, 2]
+  register: item
+  vars: {invocation: {member: '{{ item }}'}, member: '{{ invocation.member }}'}
+"""
+        expected = ["invocation=1 item=1", "invocation=2 item=2"]
+    elif case in ("default", "null"):
+        child.write_text('- debug: {msg: "selected={{ entry }} label={{ _ansible_item_label | default(\'missing\') }}"}\n')
+        (tmp_path / "outer.yml").write_text("""- include_tasks: child.yml
+  loop: [inner]
+  loop_control:
+    loop_var: entry
+""" + ("    label: '{{ none }}'\n" if case == "null" else ""))
+        tasks = """- include_tasks: outer.yml
+  loop: [outer]
+  loop_control: {label: outer-label}
+"""
+        expected = ["selected=inner label=" + ("outer-label" if case == "null" else "inner")]
+    else:
+        child.write_text('- debug: {msg: "processed={{ item }} label={{ _ansible_item_label }}"}\n')
+        if case == "previous-label":
+            tasks = """- include_tasks: child.yml
+  loop: [1, 2]
+  register: out
+  loop_control: {label: "{{ out.item | default('first') }}"}
+"""
+            expected = ["processed=1 label=first", "processed=2 label=1"]
+        elif case == "current-binding":
+            tasks = """- include_tasks: child.yml
+  loop: [1, 2, 3]
+  register: item
+  loop_control:
+    label: "{{ 'scalar' if item is number else 'projection' }}"
+    break_when: item is number
+- assert: {that: item.results | length == 2}
+"""
+            expected = ["processed=1 label=projection", "processed=2 label=scalar"]
+        else:
+            tasks = """- include_tasks: child.yml
+  loop: [1, 2, 3]
+  register: out
+  loop_control: {label: '{{ 1 / (item - 2) }}'}
+  ignore_errors: true
+- assert: {that: [out is failed, out.results is undefined]}
+"""
+            expected = []
+
+    playbook = "- hosts: localhost\n  connection: local\n  gather_facts: false\n  tasks:\n" + textwrap.indent(tasks, "    ")
+    for runner in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": runner}, timeout=30,
+                                  command=ansible_playbook_command())
+        assert proc.returncode == 0, (runner, proc.stdout, proc.stderr)
+        assert all(message in proc.stdout for message in expected), (runner, proc.stdout)
+        if case == "legacy-error":
+            assert "processed=" not in proc.stdout
+
+
+def test_expanded_include_loop_exposes_false_condition_through_live_register(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version(include_patch=True) < (2, 17, 4):
+        pytest.skip("requires per-item register updates")
+    (tmp_path / "child.yml").write_text('- debug: {msg: "included={{ item }}"}\n')
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - include_tasks: child.yml
+      loop: [1, 2, 3]
+      register: out
+      when: item == 1 or (item == 3 and out.false_condition is defined)
+"""
+    for runner in ("linear", "ansiroll.core.ansiroll"):
+        proc = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": runner}, timeout=30,
+                                  command=ansible_playbook_command())
+        assert proc.returncode == 0, (runner, proc.stdout, proc.stderr)
+        assert "included=1" in proc.stdout and "included=3" in proc.stdout, (runner, proc.stdout)
+        assert "included=2" not in proc.stdout
+
+
+def test_expanded_include_loop_shares_live_register_allitems(tmp_path, monkeypatch):
+    from ansiroll.loader import _core_version
+
+    if _core_version(include_patch=True) < (2, 17, 4):
+        pytest.skip("requires per-item register updates")
+    (tmp_path / "child.yml").write_text('- debug: {msg: "included={{ item }}"}\n')
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks: child.yml
+      loop: [first, second, third, fourth]
+      register: out
+      loop_control: {extended: true}
+""")
+    plans, _ = parse_playbook(str(playbook))
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"})
+    gate = runtime._task_gate
+    observed = []
+
+    def observe_register(node, ctx, **kwargs):
+        if node.get("register") == "out" and "out" in ctx:
+            observed.append(ctx["out"]["ansible_loop"]["allitems"])
+        return gate(node, ctx, **kwargs)
+
+    monkeypatch.setattr(runtime, "_task_gate", observe_register)
+    runtime.run_play(plans[0])
+    assert not runtime.failed
+    assert len(observed) == 3
+    assert observed[0] == ["first", "second", "third", "fourth"]
+    assert all(items is observed[0] for items in observed[1:])
+
+
 @pytest.mark.parametrize("index_source", ['"{{ [\'idx\'] }}"', '!unsafe "{{ \'idx\' }}"'])
 def test_expanded_include_loop_rejects_invalid_templated_index_name(tmp_path, index_source):
     from ansiroll.loader import _core_version
