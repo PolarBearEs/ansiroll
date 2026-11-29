@@ -3531,6 +3531,18 @@ def _legacy_unsafe_preserves_type():
             or (_core_at_least(2, 14, 12) and not _core_at_least(2, 15)))
 
 
+def _comment_template_result(result, source, ctx):
+    if not _legacy_templating():
+        return result or None
+    if not _legacy_non_native(ctx):
+        return _finalize_legacy_native_text(result, source) if result else None
+    result = _legacy_inline_text_as_data(result)
+    if not isinstance(result, str):
+        return result
+    missing = len(source) - len(source.rstrip("\n")) - (len(result) - len(result.rstrip("\n")))
+    return result + "\n" * max(0, missing)
+
+
 def _finalize_legacy_native_text(value, source):
     import ast
 
@@ -4401,6 +4413,8 @@ class _Templater:
         self._legacy_native_expression_environments = {}
         self._condition_list_cache = {}
         self._template_cache = {}
+        self._inline_comment_environments = {}
+        self._inline_comment_templates = {}
         self._file_environments = {}
         self._inline_block_environments = {}
         self._resolving_delegated_file_value = False
@@ -4640,7 +4654,7 @@ class _Templater:
             return value.resolve()
         self._observe_untrusted(value)
         if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and _looks_templated(
-                value, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None):
+                value, comments=True):
             cache = None
             if isinstance(ctx, _PlayVarScope) and isinstance(value, _TaskVarTemplate):
                 cache = ctx.resolved_task
@@ -4708,13 +4722,12 @@ class _Templater:
             return _PlayVarScope(ctx, self, strict)
         return ctx
 
-    def render_string(self, text, ctx, _depth=0, strict=False, *, comment_only=False,
+    def render_string(self, text, ctx, _depth=0, strict=False, *,
                       file_newline=None, file_options=(), file_header=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
         if file_newline is None:
-            templated = _looks_templated(
-                text, comments=comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None)
+            templated = _looks_templated(text, comments=True)
         else:
             settings = dict(file_options)
             starts = [
@@ -5038,9 +5051,27 @@ class _Templater:
         if (not legacy_header and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        inline_block = (expr is None and file_newline is None and check_mode_template is None and not loop_control
-                        and not ctx.get(_TEMPLATE_FILE_TEXT) and _core_at_least(2, 10) and "{%" in text)
-        if inline_block:
+        ordinary_inline = (expr is None and file_newline is None and check_mode_template is None
+                           and not loop_control and not ctx.get(_TEMPLATE_FILE_TEXT))
+        comments_only = False
+        if ordinary_inline and "{#" in text:
+            if text not in self._inline_comment_templates:
+                try:
+                    # Delimiters inside a comment have no meaning of their own.
+                    self._inline_comment_templates[text] = all(
+                        kind in ("data", "comment_begin", "comment", "comment_end", "whitespace")
+                        for _, kind, _ in env.lex(text))
+                except jinja2.TemplateSyntaxError as e:
+                    return _captured_jinja_error(e, syntax=True)
+            comments_only = self._inline_comment_templates[text]
+        inline_block = ordinary_inline and not comments_only and _core_at_least(2, 10) and "{%" in text
+        if comments_only:
+            if env not in self._inline_comment_environments:
+                overlay = env.overlay(trim_blocks=True)
+                overlay.keep_trailing_newline = False
+                self._inline_comment_environments[env] = overlay
+            env = self._inline_comment_environments[env]
+        elif inline_block:
             env = self._inline_block_environment(env, ctx, lazy_names)
         template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
         template_key = (text, env)
@@ -5117,7 +5148,9 @@ class _Templater:
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
-            if inline_block and isinstance(result, str) and not isinstance(result, _Omit):
+            if comments_only:
+                result = _comment_template_result(result, text, ctx)
+            elif inline_block and isinstance(result, str) and not isinstance(result, _Omit):
                 missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
                 if missing > 0:
                     result = type(result)(result + "\n" * missing)
@@ -5446,7 +5479,7 @@ class Runtime:
             # set_fact: they outrank play/role/block/task vars.
             self._set_fact_overrides[name] = self.vars[name]
 
-    def template(self, value, ctx, _seen=None, strict=False, *, comment_only=False):
+    def template(self, value, ctx, _seen=None, strict=False):
         if isinstance(value, (dict, list, tuple)):
             if _seen is None:
                 _seen = set()
@@ -5468,7 +5501,7 @@ class Runtime:
         if isinstance(value, tuple):
             return tuple(self.template(v, ctx, _seen, strict) for v in value)
         if isinstance(value, str):
-            out = self.templater.render_string(value, ctx, strict=strict, comment_only=comment_only)
+            out = self.templater.render_string(value, ctx, strict=strict)
             if isinstance(out, (dict, list, tuple, _RawSnapshotMapping, _RawSnapshotList)) and out is not value:
                 # A bare expression returned a container that may hold lazy
                 # variable views -- resolve them now that it is used.  The
@@ -5492,9 +5525,9 @@ class Runtime:
         out = {}
         legacy = _legacy_non_native(base)
         for k, v in d.items():
-            if isinstance(v, str) and dynamic and ("{{" in v or "{%" in v):
+            if dynamic and not isinstance(v, _NO_TEMPLATE + (_LegacyNativeText,)) and _looks_templated(v, comments=True):
                 out[k] = _PlayVarTemplate(v)
-            elif defer and type(v) is str and _looks_templated(v):
+            elif defer and type(v) is str and _looks_templated(v, comments=True):
                 out[k] = _BlockVarTemplate(v) if block_vars else _TaskVarTemplate(v)
             elif isinstance(v, str) and not (legacy or defer):
                 out[k] = self.templater.render_string(v, base)
@@ -7086,7 +7119,7 @@ class Runtime:
                         label_ctx[task["register"]] = _loop_item_result(res, loop_item)
                     try:
                         loop_label = _fail_on_undef(self.template(
-                            label_source, label_ctx, strict=modern_labels, comment_only=True
+                            label_source, label_ctx, strict=modern_labels
                         ))
                         if modern_labels and (isinstance(loop_label, _Omit) or loop_label is _KEYWORD_OMIT):
                             raise ValueError("A template was resolved to an Omit scalar.")

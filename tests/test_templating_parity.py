@@ -282,6 +282,58 @@ def test_to_datetime_filter_uses_controller_timezone(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("legacy_native", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Jinja native mode")),
+], ids=["default", "legacy-native"])
+def test_inline_comments_match_linear(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    lines = """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    empty: '{# includes {{ missing }} and {% a block %} #}'
+    empty_line: "{# hidden #}\\n"
+    alias: 'left{# hidden #}right'
+    trimmed: "left {#- hidden #}\\nright"
+    kept: "left{# hidden +#}\\nright"
+    literal: !unsafe 'left{# literal #}right'
+    rendered_literal: "{{ 'left{# literal #}right' }}"
+    digits: '42{# hidden #}'
+    sequence: '[true, null]{# hidden #}'
+    after_block: "left{% if true %}\\nright{% endif %}{# hidden #}"
+    after_plus: "left{% if true +%}\\nright{% endif %}{# hidden #}"
+    after_raw: "{% raw %}left{# literal #}{% endraw +%}\\nright{# hidden #}"
+  tasks:
+    - debug:
+        msg: 'direct{# hidden #}value'
+    - debug:
+        msg: '{# hidden #}'
+    - debug:
+        msg: >-
+          {{ [empty, empty_line, alias, trimmed, kept, literal, rendered_literal,
+          digits, sequence, after_block, after_plus, after_raw] | to_json }}
+    - debug:
+        msg: "{{ item }}:{{ per_item }}"
+      vars:
+        per_item: 'loop{# hidden #}value'
+      loop: [one]
+"""
+    messages, _ = _assert_parity(tmp_path, lines, use_strategy=use_strategy)
+    values = json.loads(next(message for message in messages if message.startswith("[")))
+    native = MODERN_TEMPLATING or legacy_native
+    assert values == [
+        None if native else "", None if native else "\n", "leftright", "leftright", "left\nright",
+        "left{# literal #}right", "left{# literal #}right", 42 if legacy_native else "42",
+        "[true, null]" if native else [True, None],
+        "leftright", "left\nright", "left{# literal #}\nright",
+    ]
+    assert "directvalue" in messages
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("custom_path", [True, False], ids=["custom", "omit"])
 def test_implicit_setup_respects_gather_subset_and_fact_path(tmp_path, monkeypatch, use_strategy, custom_path):
     monkeypatch.setenv("ANSIROLL_FAST_FACTS", "1")
