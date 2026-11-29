@@ -4918,6 +4918,32 @@ def test_controller_error_diagnostics_follow_task_conditions(monkeypatch, keywor
     assert "exception" in diagnostics
 
 
+def test_loop_label_warning_joins_controller_diagnostics(monkeypatch):
+    from ansiroll.runtime import _ExecutorResult
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
+    frames = []
+    rt = Runtime({}, "", {}, on_result=frames.append)
+    rt._controller_result_transport = True
+    controller_warning = {"event": {"msg": "controller warning", "help_text": "controller help"}}
+    diagnostics = {"warnings": [controller_warning]}
+    rt.delegate_fn = lambda *args: _ExecutorResult(
+        {"changed": False, "warnings": ["controller warning"]}, callback_diagnostics=diagnostics,
+    )
+    task = _task("sync", "Synchronize", None, action="synchronize", fallback=True,
+                 loop=["one"], loop_label="{{ undefined_label }}")
+    rt.run_play({"tasks": [task], "gather_facts": False})
+
+    item, aggregate = by_name(frames, "Synchronize")
+    assert item["status"] == aggregate["status"] == "ok"
+    label_warning = item["result"]["warnings"][-1]
+    assert "undefined_label" in label_warning
+    expected = [controller_warning, {"event": {"msg": label_warning}}]
+    assert item["callback_diagnostics"]["warnings"] == expected
+    assert aggregate["loop_diagnostics"]["0"]["summaries"]["warnings"] == expected
+    assert diagnostics == {"warnings": [controller_warning]}
+
+
 def test_break_when_error_replaces_controller_exception_in_callbacks(monkeypatch):
     from ansiroll.runtime import _ExecutorResult
 
