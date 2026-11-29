@@ -1281,7 +1281,7 @@ def _normalized_facts(facts, preserve_local=False):
 
 def _strip_omit(args):
     if isinstance(args, dict):
-        return {k: v for k, v in args.items() if v != _OMIT}
+        return {k: v for k, v in args.items() if v != _OMIT and v is not _KEYWORD_OMIT}
     return args
 
 
@@ -6238,6 +6238,8 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
+        if task.get("special") == "template" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _KEYWORD_OMIT)
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -6546,7 +6548,9 @@ class Runtime:
 
     def _loop_control_bool(self, task, key, default, ctx):
         value = _fail_on_undef(self.template(task.get(key, default), ctx or {}))
-        return default if value is None or isinstance(value, _Omit) else _boolean(value, strict=True)
+        if value is None or isinstance(value, _Omit) or value is _KEYWORD_OMIT:
+            return default
+        return _boolean(value, strict=True)
 
     def _loop_metadata_flags(self, task, ctx):
         return (self._loop_control_bool(task, "loop_extended", False, ctx),
@@ -6982,7 +6986,8 @@ class Runtime:
                     source = self.templater.render_string(raw_args.pop(layer), ctx)
                     if not isinstance(source, dict):
                         _fail_on_undef(source)
-                        if source == _OMIT or layer == "_variable_params" and _legacy_templating():
+                        if (source == _OMIT or source is _KEYWORD_OMIT
+                                or layer == "_variable_params" and _legacy_templating()):
                             continue
                         raise ValueError("file source arguments must resolve to a dictionary")
                     sources.append(source)
@@ -7417,7 +7422,7 @@ class Runtime:
         for entry in entries:
             if isinstance(entry, str):
                 entry = self.template(entry, ctx)
-            if _is_undef(entry) or entry is None or entry == _OMIT:
+            if _is_undef(entry) or entry is None or entry == _OMIT or entry is _KEYWORD_OMIT:
                 continue
             if not isinstance(entry, dict):
                 raise RuntimeError(
@@ -7430,7 +7435,7 @@ class Runtime:
                     # gathering: Ansible skips that entry.
                     continue
                 # Test Undefined first: comparing it to the omit sentinel can raise.
-                if _is_undef(v) or v == _OMIT:
+                if _is_undef(v) or v == _OMIT or v is _KEYWORD_OMIT:
                     continue
                 env[str(k)] = _as_text(v)
         return env or None
@@ -9683,6 +9688,8 @@ class _LegacyDatetimeKey:
 def _encode_delegated_key(key):
     from datetime import date, datetime
 
+    if key is _KEYWORD_OMIT:
+        return {"omit": True}
     if isinstance(key, (datetime, _LegacyDatetimeKey)):
         return {"datetime": key.isoformat()}
     if isinstance(key, date):
@@ -9698,7 +9705,7 @@ def _encode_delegated_key(key):
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
-_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis))
+_WIRE_SCALAR_TYPES = (_dt.date, bytes, range, complex, type(Ellipsis), _KeywordOmit)
 
 
 def _wire_mapping_key(key, native_text_type, *, encode=False):
@@ -9706,6 +9713,8 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
         return [_wire_mapping_key(part, native_text_type, encode=encode) for part in key]
     if isinstance(key, _FactKeyTemplate):
         return {"fact_template": str(key)}
+    if key is _KEYWORD_OMIT:
+        return _encode_delegated_key(key)
     if native_text_type is not None and isinstance(key, native_text_type):
         unsafe = isinstance(key, _LegacyNativeUnsafeText) or getattr(key, "__UNSAFE__", False)
         return {"native_text": [str.__str__(key), unsafe]}
@@ -9714,13 +9723,13 @@ def _wire_mapping_key(key, native_text_type, *, encode=False):
     return key
 
 
-def _pack_delegated_value(value, *, preserve_scalars=False, preserve_unsafe=False, native_text_type=None,
-                          on_bad_key=None):
+def _pack_delegated_value(value, *, preserve_scalars=False, preserve_omit=False, preserve_unsafe=False,
+                          native_text_type=None, on_bad_key=None):
     undefined, errors, mapping_keys = [], [], []
-    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ()
+    scalar_types = _WIRE_SCALAR_TYPES if preserve_scalars else ((_KeywordOmit,) if preserve_omit else ())
     scalars = []
     unsafe_paths = [] if preserve_unsafe else None
-    scalar_pack = (scalars, scalar_types, native_text_type) if preserve_scalars or native_text_type else None
+    scalar_pack = (scalars, scalar_types, native_text_type) if scalar_types or native_text_type else None
     value = _delegate_fallback_value(value, undefined, errors, mapping_keys,
                                      scalars=scalar_pack, unsafe_paths=unsafe_paths, on_bad_key=on_bad_key)
     result = {"value": json.loads(json.dumps(value, default=str)), "undefined": undefined}
@@ -9832,6 +9841,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
     if isinstance(key, list):
         return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
     if isinstance(key, dict):
+        if "omit" in key:
+            return _KEYWORD_OMIT
         if "fact_template" in key:
             return fact_template(key["fact_template"])
         if "bytes" in key:
@@ -9991,7 +10002,7 @@ def _public_loop_payload(value):
 
 
 def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
-                                preserve_scalars=False, native_text_type=None):
+                                preserve_scalars=False, preserve_omit=False, native_text_type=None):
     """Materialize an agent-only alias after the controller asks for it."""
     try:
         if member is not None:
@@ -10014,7 +10025,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
         else:
             slots = None
         result = _pack_delegated_value(rendered if slots is None else slots,
-                                       preserve_scalars=preserve_scalars, native_text_type=native_text_type)
+                                       preserve_scalars=preserve_scalars, preserve_omit=preserve_omit,
+                                       native_text_type=native_text_type)
         if slots is not None:
             result["lazy_members"] = True
             if isinstance(rendered, _HostVarView):
@@ -10030,7 +10042,8 @@ def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=
 
 
 def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
-                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None):
+                   lazy_play=None, controller_vars=None, metadata=None, template_metadata=None,
+                   template_native_text=False):
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
@@ -10078,9 +10091,12 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    _contains_typed_mapping_keys(value) or _contains_wire_types(
-                        value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)):
-                packed = _pack_delegated_value(value, preserve_scalars=True, native_text_type=_LegacyNativeText)
+                    _contains_wire_types(value, (_KeywordOmit,))
+                    or template_native_text and (_contains_typed_mapping_keys(value) or _contains_wire_types(
+                        value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES))):
+                packed = _pack_delegated_value(
+                    value, preserve_scalars=template_native_text, preserve_omit=True,
+                    native_text_type=_LegacyNativeText if template_native_text else None)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
@@ -10198,6 +10214,7 @@ def agent_main():
         # Only the agent has the play's bundled filters and lookup plugins.
         # Synchronize also reads connection and executable vars directly.
         action = (task.get("action") or "").rsplit(".", 1)[-1]
+        template_native_omit = action == "template" and _core_at_least(2, 19)
         template_native_text = (action == "template" and _legacy_templating()
                                 and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
         missing_archive = bool(task.get("_missing_literal_unarchive_source"))
@@ -10206,6 +10223,8 @@ def agent_main():
         native_action = action == "synchronize" or missing_archive
         if action == "template":
             ctx = {**ctx, _TEMPLATE_FILE_TEXT: True}
+            if template_native_omit and isinstance(ctx.get("omit"), _Omit):
+                ctx["omit"] = _KEYWORD_OMIT
         templater = rt.templater if action == "template" or native_action else None
         resolve_keys = None
         if native_action:
@@ -10219,14 +10238,15 @@ def agent_main():
         lazy_play = set() if native_action else None
         scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
         var_metadata = {} if missing_archive else None
-        template_metadata = {} if template_native_text else None
+        template_metadata = {} if template_native_text or template_native_omit else None
         frame = {
             "t": "delegate", "uuid": task.get("uuid"),
             "runtime_id": task.get("runtime_id"),
             "action": task.get("action"), "args": args,
             "vars": _delegate_vars(scope, templater, resolve_keys, deferred,
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
-                                   metadata=var_metadata, template_metadata=template_metadata),
+                                   metadata=var_metadata, template_metadata=template_metadata,
+                                   template_native_text=template_native_text),
             "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
@@ -10236,9 +10256,6 @@ def agent_main():
             "search_dirs": task.get("search_dirs"),
             "name": task.get("name"),
         }
-        if action == "template" and _core_at_least(2, 19) and isinstance(dict.get(scope, "omit"), _Omit):
-            frame["vars"].pop("omit", None)
-            frame["template_builtin_omit"] = True
         if missing_archive:
             frame["var_metadata"] = var_metadata
             host_metadata = {}
@@ -10285,10 +10302,12 @@ def agent_main():
                     scope = templater._play_var_scope({**ctx, **template_vars}, strict=False)
                 fallback = _resolve_delegated_play_var(name, scope, templater, members=members,
                                                        preserve_scalars=missing_archive or template_native_text,
+                                                       preserve_omit=template_native_omit,
                                                        native_text_type=native_text_type)
             elif members is not None and type(member) is int and 0 <= member < len(members):
                 fallback = _resolve_delegated_play_var(None, scope, templater, members=members, member=member,
                                                        preserve_scalars=template_native_text,
+                                                       preserve_omit=template_native_omit,
                                                        native_text_type=native_text_type)
             _chan_send(resp_fd, {"t": "delegate_play_var_result", "fallback": fallback})
             reply = _chan_recv()

@@ -1304,10 +1304,6 @@ class StrategyModule(StrategyBase):
                 }},
             }
             job_vars = dict(frame.get("vars") or {})
-            if frame.get("template_builtin_omit"):
-                from ansiroll.runtime import _OMIT
-
-                job_vars["omit"] = _OMIT
             template_vars = {}
             names = frame.get("lazy_template_vars") or ()
             metadata = frame.get("template_metadata") or {}
