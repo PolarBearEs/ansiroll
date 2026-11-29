@@ -2422,6 +2422,52 @@ class ActionModule(ActionBase):
     assert diagnostic(compiled.stdout, prefix) == diagnostic(linear.stdout, prefix)
 
 
+def test_controller_conditional_and_loop_failures_report_native_primary_error(tmp_path):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 21):
+        pytest.skip("requires native unified task results")
+    plugins = tmp_path / "action_plugins"
+    plugins.mkdir()
+    (plugins / "synchronize.py").write_text("""from ansible.plugins.action import ActionBase
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        return {"failed": True, "msg": "fixture action error", "fixture": "value"}
+""")
+    playbook = """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - synchronize: {}
+      failed_when: true
+      ignore_errors: true
+      register: explicit
+    - synchronize: {}
+      failed_when: absent_fixture_condition
+      ignore_errors: true
+      register: invalid
+    - synchronize: {}
+      loop: [fixture-item]
+      ignore_errors: true
+    - assert:
+        that:
+          - explicit.msg == 'fixture action error'
+          - invalid.msg == 'fixture action error'
+"""
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIBLE_DISPLAY_TRACEBACK": "never",
+        }, timeout=90)
+        assert result.returncode == 0, result.stdout + result.stderr
+        errors = re.findall(r"(?m)^\[ERROR\]: .*$", result.stdout)
+        assert len(errors) == 3, errors
+        assert "A 'failed_when' expression evaluated to 'True'." in errors[0]
+        assert "A 'failed_when' expression failed" in errors[1]
+        assert "absent_fixture_condition" in errors[1]
+        assert "fixture action error" in errors[2]
+
+
 def test_controller_diagnostic_round_trip_preserves_linked_and_grouped_events():
     messages = pytest.importorskip("ansible.module_utils._internal._messages")
     strategy = _load_strategy_module()

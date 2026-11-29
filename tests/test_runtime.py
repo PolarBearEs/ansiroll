@@ -4885,7 +4885,7 @@ def test_retry_exhaustion_preserves_controller_error_summary(monkeypatch, versio
     ("changed_when", "untrusted_condition"),
 ])
 def test_controller_error_diagnostics_follow_task_conditions(monkeypatch, keyword, condition):
-    from ansiroll.runtime import UntrustedConditional, _ExecutorResult
+    from ansiroll.runtime import UntrustedConditional, _ExecutorResult, _core_at_least
 
     frames = []
     rt = Runtime({}, "", {}, on_result=frames.append)
@@ -4909,7 +4909,12 @@ def test_controller_error_diagnostics_follow_task_conditions(monkeypatch, keywor
     if condition == "untrusted_condition":
         assert result["msg"] == "fixture condition rejected"
         assert result["exception"] == "original exception"
-    assert frames[0]["callback_diagnostics"] == {"warnings": diagnostics["warnings"]}
+    callback = frames[0]["callback_diagnostics"]
+    assert callback["warnings"] == diagnostics["warnings"]
+    if condition == "missing_condition" and _core_at_least(2, 21):
+        assert callback["exception"].startswith("A 'failed_when' expression failed")
+    else:
+        assert "exception" not in callback
     assert "exception" in diagnostics
 
 

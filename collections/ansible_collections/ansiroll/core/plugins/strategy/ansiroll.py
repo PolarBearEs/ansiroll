@@ -2104,9 +2104,16 @@ class StrategyModule(StrategyBase):
 
     def _make_result(self, host, task, result_data, *, loop=None, item=None, item_label=None, executor_fields=None,
                      callback_diagnostics=None, loop_diagnostics=None):
-        result_data = _restore_callback_diagnostics(task, result_data, callback_diagnostics, loop_diagnostics)
+        loop_aggregate = (_UnifiedTaskResult is not None and loop is None and getattr(task, "loop", None) is not None
+                          and isinstance(result_data.get("results"), list))
+        result_data = _restore_callback_diagnostics(task, result_data, callback_diagnostics, loop_diagnostics,
+                                                    loop_aggregate=loop_aggregate)
         if _UnifiedTaskResult is not None:
             unified = _UnifiedTaskResult.from_action_result_dict(dict(result_data))
+            if loop_aggregate and "exception" not in result_data:
+                # The action-result constructor synthesizes an exception from
+                # failed and msg. Core reports ordinary loop failures per item.
+                unified.exception = None
             if loop is not None:
                 for field, value in (executor_fields or {}).items():
                     setattr(unified, field, value)
@@ -2278,7 +2285,7 @@ def _diagnostic_message(value):
     return str(value)
 
 
-def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnostics=None):
+def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnostics=None, *, loop_aggregate=False):
     result = dict(result)
     if loop_diagnostics and isinstance(result.get("results"), list):
         items = []
@@ -2345,8 +2352,10 @@ def _restore_callback_diagnostics(task, result, diagnostics=None, loop_diagnosti
             return None
 
     summary = decode(exception, ErrorSummary)
-    if summary is None and result.get("failed"):
-        summary = _failure_summary(task, result.get("msg"))
+    if summary is None and result.get("failed") and (not loop_aggregate or exception is not None):
+        # Loop aggregates rely on their item callbacks for ordinary failures.
+        condition_error = (diagnostics or {}).get("exception")
+        summary = _failure_summary(task, condition_error if isinstance(condition_error, str) else result.get("msg"))
     if summary is not None:
         result["exception"] = summary
     if raw_warnings:

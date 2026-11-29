@@ -7864,6 +7864,7 @@ class Runtime:
         module_exception = action_exception or res.get("msg")
         changed_when_failed = False
         rejected_condition = False
+        failed_when_diagnostic = None
         try:
             if cw is not None:
                 try:
@@ -7910,8 +7911,11 @@ class Runtime:
                             "failed_when_suppressed_exception", module_exception or "module failed before failed_when",
                         )
                     res["exception"] = str(ex)
+                    failed_when_diagnostic = "A 'failed_when' expression failed: %s" % ex
                 else:
                     res["failed"] = fw_result
+                    if fw_result:
+                        failed_when_diagnostic = "A 'failed_when' expression evaluated to 'True'."
                     res.set_executor_field("failed_when_result", fw_result)
                     if module_failed and (not fw_result or _core_at_least(2, 21)):
                         res.set_executor_field(
@@ -7923,7 +7927,9 @@ class Runtime:
             rejected_condition = True
             res["failed"] = True
             res["msg"] = str(ex)
-        if res.callback_diagnostics and (
+        if failed_when_diagnostic is not None and _core_at_least(2, 21):
+            res.callback_diagnostics = dict(res.callback_diagnostics or {}, exception=failed_when_diagnostic)
+        elif res.callback_diagnostics and (
                 rejected_condition or not res.get("failed") or res.get("exception") is not action_exception):
             res.callback_diagnostics = {
                 name: value for name, value in res.callback_diagnostics.items() if name != "exception"
