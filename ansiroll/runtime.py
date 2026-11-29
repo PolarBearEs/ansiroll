@@ -7257,8 +7257,9 @@ class Runtime:
         def absorb(allow_delegation, rescue, *, staging=False):
             for fact_host, result, no_log, fact_host_present in pending_facts:
                 if fact_host is None or allow_delegation:
-                    # An earlier write can establish implicit localhost aliases.
-                    if self._standalone_delegated_facts is not None:
+                    # Preserve the first validated target. Later items can
+                    # resolve aliases against writes already staged.
+                    if self._standalone_delegated_facts:
                         fact_host = self._delegated_fact_host(fact_host)
                     self._absorb_facts(task, dict(result) if staging else result, fact_host,
                                        rescue_overrides=rescue, no_log=no_log, fact_host_present=fact_host_present)
@@ -7450,8 +7451,7 @@ class Runtime:
                 hostvars = self.vars.get("hostvars")
                 first_hosts = None
                 if (self._standalone_delegated_facts is not None and not self._standalone_delegated_facts
-                        and delegate_facts and target is not None
-                        and (target != self.host or target in _LOCALHOST_NAMES)
+                        and delegate_facts and target is not None and target != self.host
                         and _looks_templated(hostvars) and not isinstance(hostvars, _NO_TEMPLATE)):
                     # The first write has no replay view yet. Validate the
                     # authored mapping while task errors can still be handled.
@@ -8918,7 +8918,7 @@ class Runtime:
                 and key not in self._set_fact_overrides and key not in self.extra_vars}
 
     def _delegated_fact_host(self, target, *, hostvars=None):
-        if target not in _LOCALHOST_NAMES:
+        if target not in _LOCALHOST_NAMES or (target == self.host and self._standalone_delegated_facts is not None):
             return target
         if hostvars is None:
             hostvars = self.vars.get("hostvars") or {}

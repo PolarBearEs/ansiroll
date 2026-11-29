@@ -787,6 +787,62 @@ LOOP    - assert:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+
+@pytest.mark.parametrize("looped", [False, True], ids=["single", "loop"])
+def test_standalone_first_self_delegated_fact_does_not_resolve_hostvars(tmp_path, looped):
+    from ansiroll import compile_playbook
+
+    loop = "      loop: [first]\n" if looped else ""
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: "before {{ 1 / 0 }}"
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: localhost
+      delegate_facts: true
+LOOP    - assert:
+        that: saved == 'fixture'
+""".replace("LOOP", loop))
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)], env=dict(os.environ, ANSIROLL_HOST="localhost"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_first_loop_fact_keeps_validated_separate_loopback_host(tmp_path):
+    from ansiroll import compile_playbook
+
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    hostvars: "{{ authored_hosts }}"
+    authored_hosts:
+      localhost: {kept: local}
+      127.0.0.1: {kept: remote}
+  tasks:
+    - set_fact: {saved: fixture}
+      delegate_to: 127.0.0.1
+      delegate_facts: true
+      loop: [first]
+    - assert:
+        that:
+          - saved is undefined
+          - hostvars.localhost.kept == 'local'
+          - hostvars.localhost.saved is undefined
+          - hostvars['127.0.0.1'].kept == 'remote'
+          - hostvars['127.0.0.1'].saved == 'fixture'
+""")
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(script)], env=dict(os.environ, ANSIROLL_HOST="localhost"),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_standalone_mixed_delegated_loop_preserves_explicit_cached_namespace(tmp_path):
     from ansiroll import compile_playbook
 
