@@ -5456,12 +5456,14 @@ class Runtime:
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
         if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
+            action = (node.get("action") or "").rsplit(".", 1)[-1]
+            json_default = self._debug_json_default() if action == "debug" else str
+            preserve_scalars = controller_transport and json_default is _date_json_default
             if _contains_typed_mapping_keys(emitted_result):
-                action = (node.get("action") or "").rsplit(".", 1)[-1]
-                json_default = self._debug_json_default() if action == "debug" else str
-                emitted_result = _public_loop_payload(emitted_result, json_default=json_default)
+                emitted_result = _public_loop_payload(
+                    emitted_result, json_default=json_default, preserve_scalars=preserve_scalars)
             if _contains_typed_mapping_keys(item):
-                item = _public_loop_payload(item)
+                item = _public_loop_payload(item, preserve_scalars=preserve_scalars)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -10132,12 +10134,13 @@ def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactK
     return value
 
 
-def _public_loop_payload(value, *, json_default=str):
-    packed = _pack_include_value(value, json_default=json_default)
+def _public_loop_payload(value, *, json_default=str, preserve_scalars=False):
+    packed = _pack_include_value(value, json_default=json_default, preserve_scalars=preserve_scalars)
+    result = _restore_wire_scalars(packed["value"], packed.get("scalars", ()))
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
     for path, keys in reversed(packed.get("mapping_keys", ())):
-        container = packed["value"]
+        container = result
         for key in path:
             container = container[key]
         decoded = [_decode_delegated_key(key) for key in keys]
@@ -10153,7 +10156,7 @@ def _public_loop_payload(value, *, json_default=str):
             display[name] = container[str(i)]
         container.clear()
         container.update(display)
-    return packed["value"]
+    return result
 
 
 def _resolve_delegated_play_var(name, scope, templater, *, members=None, member=None,
@@ -10372,7 +10375,7 @@ def agent_main():
     def send_result(frame):
         frame, json_default = rt._result_for_json(frame)
         if json_default is _date_json_default and not frame.get("no_log"):
-            scalars = _debug_datetime_scalars(frame["result"])
+            scalars = _debug_datetime_scalars({"result": frame["result"], "item": frame.get("item")})
             if scalars:
                 frame = dict(frame, debug_datetimes=scalars)
         _chan_send(resp_fd, {"t": "result", "frame": frame}, json_default=json_default)

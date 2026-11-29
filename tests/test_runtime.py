@@ -431,6 +431,20 @@ def test_debug_datetimes_follow_result_wire_keys():
     assert restored == {"values": [{"1": "last", "2": stamp}], "text": stamp.isoformat()}
 
 
+def test_debug_datetimes_survive_normalized_loop_result_and_item_keys():
+    from ansiroll import runtime
+
+    stamp = datetime.datetime(2024, 2, 29, 1, 2, 3, tzinfo=datetime.timezone.utc)
+    value = {1: {"stamp": stamp}, "1": "text key"}
+    payload = runtime._public_loop_payload(value, preserve_scalars=True)
+    frame = {"result": {"msg": payload}, "item": payload}
+    wire = json.loads(json.dumps(frame, default=runtime._date_json_default))
+    restored = runtime._restore_wire_scalars(wire, runtime._debug_datetime_scalars(frame))
+    expected = {"1 (1)": {"stamp": stamp}, "1": "text key"}
+
+    assert restored == {"result": {"msg": expected}, "item": expected}
+
+
 def test_legacy_inline_native_date_keys_can_be_sent_as_module_args(monkeypatch):
     from ansiroll import runtime
 

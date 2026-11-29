@@ -164,6 +164,8 @@ def test_strategy_debug_datetime_preserves_yaml_timestamp(tmp_path, monkeypatch)
     if not MODERN_TEMPLATING:
         monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
     monkeypatch.setenv("ANSIBLE_CALLBACK_RESULT_FORMAT", "yaml")
+    monkeypatch.setenv("ANSIBLE_CALLBACK_PLUGINS", str(tmp_path / "callback_plugins"))
+    monkeypatch.setenv("ANSIBLE_STDOUT_CALLBACK", "debug_item_type")
     path = _write(tmp_path, """
 - hosts: localhost
   gather_facts: false
@@ -176,14 +178,32 @@ def test_strategy_debug_datetime_preserves_yaml_timestamp(tmp_path, monkeypatch)
         msg:
           - {nested: "{{ stamp }}", text: "time={{ stamp }}"}
     - debug:
+        msg: "{{ item }}"
+      loop: ["{{ stamp.replace(day=28) }}"]
+    - debug:
         msg: "{{ stamp.replace(year=2099, day=28) }}"
       no_log: true
-""")
+""", {"callback_plugins/debug_item_type.py": """
+from ansible.plugins.callback.default import CallbackModule as DefaultCallback, DOCUMENTATION
+from datetime import datetime
+
+class CallbackModule(DefaultCallback):
+    CALLBACK_VERSION = 2.0
+    CALLBACK_TYPE = 'stdout'
+    CALLBACK_NAME = 'debug_item_type'
+
+    def v2_runner_item_on_ok(self, result):
+        self._display.display('DEBUG_LOOP_ITEM_NATIVE=' + str(isinstance(result._result.get('item'), datetime)))
+        return super().v2_runner_item_on_ok(result)
+"""})
     for mode in ("linear", "strategy"):
         output = _debug_datetime_run(path, mode)
         assert re.search(r"^\s*msg: 2024-02-29 01:02:03$", output, re.M)
         assert re.search(r"^[ \t]*(?:-[ \t]+)?nested: 2024-02-29 01:02:03$", output, re.M)
         assert "time=2024-02-29 01:02:03" in output
+        assert "item=2024-02-28 01:02:03" in output
+        assert "DEBUG_LOOP_ITEM_NATIVE=True" in output, (mode, output)
+        assert re.search(r"^\s*msg: 2024-02-28 01:02:03$", output, re.M)
         assert "2099-02-28" not in output
 
 
