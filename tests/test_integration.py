@@ -10433,8 +10433,13 @@ DELEGATION
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-@pytest.mark.parametrize("final_action", ["set_fact", "debug"])
-def test_strategy_keeps_always_delegated_loop_facts(tmp_path, final_action):
+@pytest.mark.parametrize(("final_action", "index_var"), [
+    ("set_fact", None),
+    ("debug", None),
+    ("debug", "_ansible_delegated_vars"),
+    ("debug", "_ansible_facts_cacheable"),
+])
+def test_strategy_keeps_always_delegated_loop_facts(tmp_path, final_action, index_var):
     from ansiroll.loader import _core_version
 
     if not (2, 19) <= _core_version() < (2, 21):
@@ -10449,17 +10454,19 @@ def test_strategy_keeps_always_delegated_loop_facts(tmp_path, final_action):
   tasks:
     - action: "{{ operation.action }}"
       args: "{{ operation.args }}"
-      loop_control: {loop_var: operation}
+      loop_control: {loop_var: operation INDEX_CONTROL}
       loop:
         - {action: set_fact, args: {discovered_interpreter_fixture: inert, ordinary_marker: local}}
+        - {action: set_fact, args: {second_marker: local}}
         - FINAL_ITEM
-      delegate_to: recipient
+      delegate_to: "{{ operation.host | default('recipient') }}"
     - assert:
         that:
           - ordinary_marker == 'local'
+          - second_marker == 'local'
           - hostvars.recipient.ordinary_marker is undefined
           - discovered_interpreter_fixture is undefined
-""".replace("FINAL_ITEM", final_item)
+""".replace("FINAL_ITEM", final_item).replace(" INDEX_CONTROL", ", index_var: " + index_var if index_var else "")
     strategies = ("linear", "ansiroll.core.ansiroll") if final_action == "set_fact" else ("ansiroll.core.ansiroll",)
     for strategy in strategies:
         cache = tmp_path / strategy
