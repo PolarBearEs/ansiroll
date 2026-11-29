@@ -4752,6 +4752,7 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
     # in earlier roots. Read those payloads only after the layout is known.
     directory_names = [{os.path.basename(path) for path in dirs | aliases.keys()}
                        for dirs, aliases, _, _ in source_roots] if literal_directories else []
+    pruned_duplicates = []
     for rel, candidates in deferred_duplicates.items():
         for root_index, full, follows_skipped_source in candidates:
             directories_here, aliases_here, blocks_here, files_here = source_roots[root_index]
@@ -4772,6 +4773,11 @@ def _bake_search_tree(node, task, basedir, subdir, src, *, source_walk_cache=Non
             )
             if not earlier_covers_route or (rel in shadowed and not follows_skipped_source):
                 bake_source(full, rel, root_index, alternate=True)
+            elif files_here.get(rel) is None:
+                pruned_duplicates.append((files_here, rel))
+    # An unreachable duplicate must not be treated as a live controller source.
+    for files, rel in pruned_duplicates:
+        files.pop(rel, None)
     baked.update(assets)
     meta.update(metadata)
     if not baked and not direct and not shadowed:

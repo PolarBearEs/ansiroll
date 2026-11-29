@@ -5857,6 +5857,26 @@ def test_strategy_reports_runtime_created_controller_source_close_error(tmp_path
     assert result == {"error": "could not read controller source %r: mocked close error" % str(source)}
 
 
+@pytest.mark.parametrize("action", ["copy", "unarchive"])
+def test_strategy_checks_raw_source_directory_only_for_copy(tmp_path, action):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    source = tmp_path / "app.zip"
+    source.write_bytes(b"fixture")
+    loader = SimpleNamespace(
+        get_basedir=lambda: str(tmp_path),
+        path_dwim_relative_stack=lambda *args: str(raw),
+        path_dwim=lambda path: str(source),
+    )
+    task = SimpleNamespace(_loader=loader, action=action, get_search_path=lambda: [str(tmp_path)])
+    result = _load_strategy_module().StrategyModule._read_controller_source(source.name, role_task=task)
+
+    if action == "copy":
+        assert result == {"error": "controller role source 'app.zip' is a directory"}
+    else:
+        assert base64.b64decode(result["data"]) == b"fixture"
+
+
 def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
     from ansible.parsing.dataloader import DataLoader
     from ansible.parsing.vault import VaultLib, VaultSecret

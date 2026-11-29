@@ -841,7 +841,8 @@ class StrategyModule(StrategyBase):
                 from ansiroll.loader import _role_source_path_allowed, _role_source_roots, _visible_below
 
                 loader = role_task._loader
-                is_template = role_task.action.rsplit(".", 1)[-1] == "template"
+                action = role_task.action.rsplit(".", 1)[-1]
+                is_template = action == "template"
                 subdir = "templates" if is_template else "files"
                 fullpath = loader.path_dwim_relative_stack(role_task.get_search_path(), subdir, path)
                 traversed = os.path.realpath(fullpath)
@@ -860,7 +861,7 @@ class StrategyModule(StrategyBase):
                 if not all(_role_source_path_allowed(absolute, target, roots) for target in {traversed, realpath}):
                     return {"error": "controller role source %r is excluded" % path}
                 raw_info = os.stat(traversed) if traversed != realpath else None
-                if raw_info is not None and not is_template and stat.S_ISDIR(raw_info.st_mode):
+                if raw_info is not None and action == "copy" and stat.S_ISDIR(raw_info.st_mode):
                     return {"error": "controller role source %r is a directory" % path}
                 with _checked_role_source(realpath, opener=_open_linked_role_source) as (fh, st):
                     data = fh.read()
