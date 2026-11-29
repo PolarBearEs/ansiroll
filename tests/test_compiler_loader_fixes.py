@@ -3977,6 +3977,55 @@ def test_strategy_delegated_legacy_copy_uses_the_controller_search_path(tmp_path
         controller.unlink()
 
 
+def test_strategy_delegated_legacy_copy_resolves_controller_lookups_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIROLL_NATIVE_ONLY", "0")
+    plugins = tmp_path / "controller-plugins"
+    monkeypatch.setenv("ANSIBLE_LOOKUP_PLUGINS", str(plugins))
+    source = "controller source\n"
+    _write(tmp_path, {
+        "files/source.txt": source,
+        "files/present-route.txt": "localhost\n",
+        "controller-plugins/fixture_controller_file.py": """
+from pathlib import Path
+
+from ansible.plugins.lookup.file import LookupModule as FileLookup
+
+
+class LookupModule(FileLookup):
+    def run(self, terms, variables=None, **kwargs):
+        with (Path(variables["playbook_dir"]) / "route-lookups").open("a") as log:
+            log.write(terms[0] + "\\n")
+        return super().run(terms, variables=variables, **kwargs)
+""",
+        "play.yml": """- hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - ansible.legacy.copy:
+        src: source.txt
+        dest: "{{ playbook_dir }}/{{ route.name }}.txt"
+      delegate_to: "{{ lookup('fixture_controller_file', route_file, errors='ignore') | default(route.fallback, true) }}"
+      ignore_errors: true
+      vars:
+        route_file: "{{ route.input }}"
+      loop_control:
+        loop_var: route
+      loop:
+        - {name: present, input: present-route.txt, fallback: localhost}
+        - {name: absent, input: absent-route.txt, fallback: localhost}
+        - {name: refused, input: refused-route.txt, fallback: fixture-nonlocal}
+""",
+    })
+    _, recap = _ansible(tmp_path / "play.yml", strategy="ansiroll.core.ansiroll", returncode=0)
+    assert recap == (1, 1, 0, 0, 0, 0, 1)
+    assert (tmp_path / "present.txt").read_text() == source
+    assert (tmp_path / "absent.txt").read_text() == source
+    assert not (tmp_path / "refused.txt").exists()
+    assert (tmp_path / "route-lookups").read_text().splitlines() == [
+        "present-route.txt", "absent-route.txt", "refused-route.txt",
+    ]
+
+
 @pytest.mark.parametrize("case", ["explicit", "templated", "local-module", "missing-module"])
 def test_legacy_remote_copy_dispatches_original_module_arguments(tmp_path, monkeypatch, case):
     from ansiroll import loader

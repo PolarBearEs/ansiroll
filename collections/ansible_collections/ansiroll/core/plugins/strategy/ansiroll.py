@@ -955,17 +955,15 @@ class StrategyModule(StrategyBase):
                 frame, host, hv, task_map or {}, play_context, resolve_play_var,
                 use_original_args=missing_archive,
                 ignore_delegation=missing_archive and self._delegate_on_target, reply=reply)
-        to = frame.get("to")
-        legacy_copy = frame.get("action") == "ansible.legacy.copy"
-        if isinstance(to, str) and not legacy_copy:
-            to = self._t(templar, to)
-        local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
-        if legacy_copy and local:
-            # A module copy interprets relative src on the target. Core's
-            # action must resolve it through the task's controller search path.
+        if frame.get("action") == "ansible.legacy.copy" and frame.get("to"):
+            # Core's action uses the controller search path to resolve both
+            # the delegate expression and a relative copy source.
             return self._run_native_controller_task(
                 frame, host, hv, task_map or {}, play_context, resolve_play_var,
-                use_original_args=True, local_delegate=to, reply=reply)
+                use_original_args=True, local_delegate_only=True, reply=reply)
+        to = frame.get("to")
+        to = self._t(templar, to) if isinstance(to, str) else to
+        local = to and str(to).lower() in ("localhost", "127.0.0.1", "::1")
         task_key = frame.get("runtime_id") or frame.get("uuid")
         source_task = (task_map or {}).get(task_key)
         if local and frame.get("become_omitted"):
@@ -1015,7 +1013,7 @@ class StrategyModule(StrategyBase):
             rt.become_user = previous_become_user
 
     def _run_native_controller_task(self, frame, host, hv, task_map, play_context, resolve_play_var=None,
-                                    *, use_original_args=False, ignore_delegation=False, local_delegate=None,
+                                    *, use_original_args=False, ignore_delegation=False, local_delegate_only=False,
                                     reply=None):
         """Run an action-plugin task with Ansible's official TaskExecutor."""
         task = task_map.get(frame.get("runtime_id"))
@@ -1035,8 +1033,6 @@ class StrategyModule(StrategyBase):
             wrap_data = _wrap_legacy_task_value if use_original_args and _core_version() < (2, 19) else wrap_var
             concrete = task.copy()
             original_args = concrete.args if use_original_args else None
-            if local_delegate is not None:
-                concrete.delegate_to = local_delegate
             if ignore_delegation:
                 concrete.delegate_to = None
                 target_vars = self._archive_target_vars
@@ -1073,6 +1069,7 @@ class StrategyModule(StrategyBase):
             job_vars.update(wrap_data(agent_vars) if use_original_args else agent_vars)
             if use_original_args and "hostvars" in job_vars and frame.get("host_updates"):
                 job_vars["hostvars"] = self._native_archive_hostvars(frame, host, job_vars["hostvars"], wrap_data)
+            legacy_aliases = {}
             if deferred := frame.get("deferred_vars"):
                 from ansiroll.loader import _role_params, _role_vars, _tag_untrusted
 
@@ -1106,7 +1103,6 @@ class StrategyModule(StrategyBase):
                     from ansible.template import trust_as_template
                 except ImportError:
                     trust_as_template = None
-                legacy_aliases = {}
 
                 for name, scope in deferred.items():
                     if name not in job_vars:
@@ -1180,9 +1176,20 @@ class StrategyModule(StrategyBase):
             from ansible.plugins import loader as plugin_loader
             queue = _QuietQueue()
             parameters = inspect.signature(TaskExecutor).parameters
+            if local_delegate_only:
+                search_path = concrete.get_search_path()
+                basedir = concrete._loader.get_basedir()
+                if basedir not in search_path:
+                    search_path.append(basedir)
+                job_vars["ansible_search_path"] = search_path
             if use_original_args:
                 job_vars["vars"] = _vars_snapshot(job_vars)
             if "task" in parameters:
+                if local_delegate_only:
+                    from ansible.template import Templar
+
+                    self._resolve_local_task_delegate(
+                        concrete, Templar(loader=concrete._loader, variables=job_vars), legacy_aliases)
                 delegate_vars = getattr(self._variable_manager, "_get_delegated_vars", None)
                 if getattr(concrete, "delegate_to", None) and delegate_vars is not None:
                     job_vars["ansible_delegated_vars"], _ = delegate_vars(self._cur_play, concrete, job_vars)
@@ -1199,8 +1206,10 @@ class StrategyModule(StrategyBase):
                 from ansible._internal._task import TaskContext
 
                 # Match the worker's ambient task context on newer ansible-core.
-                with TaskContext.create(task=concrete, task_vars=job_vars, host_name=host.name):
+                with TaskContext.create(task=concrete, task_vars=job_vars, host_name=host.name) as task_ctx:
                     concrete.squash()
+                    if local_delegate_only:
+                        self._resolve_local_task_delegate(concrete, task_ctx.task_templar)
                     executor = TaskExecutor(host, play_context, self._loader, plugin_loader,
                                             queue, self._variable_manager)
                     result = executor.run().as_result_dict(for_round_trip=True)
@@ -1224,6 +1233,22 @@ class StrategyModule(StrategyBase):
                 "msg": "ansiroll: controller action %s failed: %s"
                        % (frame.get("action"), ex),
             }
+
+    @staticmethod
+    def _resolve_local_task_delegate(task, templar, legacy_aliases=None):
+        def resolve(_attribute, value, active_templar):
+            return active_templar.template(value)
+
+        if legacy_aliases:
+            resolve = _legacy_environment_validator(resolve, legacy_aliases)
+        target = resolve("delegate_to", task.delegate_to, templar)
+        if not isinstance(target, str) or not target:
+            raise AnsibleError("delegate_to must resolve to a nonempty host name")
+        if target.lower() not in ("localhost", "127.0.0.1", "::1"):
+            raise AnsibleError("delegate_to: %s (non-local delegation) is not supported yet" % target)
+        # TaskExecutor will inspect the route again after validating the task.
+        # A pinned name keeps the original expression from running twice.
+        task.delegate_to = target
 
     def _native_archive_hostvars(self, frame, host, hostvars, wrap_data):
         # The controller already mirrors module facts and include_vars into

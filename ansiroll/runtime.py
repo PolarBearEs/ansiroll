@@ -10985,11 +10985,6 @@ def agent_main():
         original_args = task.get("_missing_literal_unarchive_source") or legacy_copy
         if original_args:
             rt._executed_task_args = None
-        to = task.get("delegate_to")
-        if legacy_copy:
-            to = _fail_on_undef(rt.template(to, ctx))
-            if not isinstance(to, str) or not to:
-                raise ValueError("delegate_to must resolve to a nonempty host name")
         native_action = action == "synchronize" or original_args
         modern_template = action == "template" and _core_at_least(2, 19)
         if action == "template":
@@ -11018,7 +11013,7 @@ def agent_main():
                                    controller_vars=g.get("_INJECTED_VARS"), lazy_play=lazy_play,
                                    inline_literals=modern_template, metadata=var_metadata,
                                    template_metadata=template_metadata, template_native_text=template_native_text),
-            "become": become, "to": to,
+            "become": become, "to": task.get("delegate_to"),
             "become_user": rt.become_user,
             "check_mode": bool(rt.check_mode),
             "diff_mode": bool(rt.diff_mode),
