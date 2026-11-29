@@ -6188,6 +6188,9 @@ class Runtime:
                         del aggregate["failed"]
                 status = "skipped" if skipped and not failed else _status_of(aggregate)
                 ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
+                # Core 2.11 through 2.20 includes the flag even when it is false.
+                if not skipped and _core_at_least(2, 11) and not _core_at_least(2, 21):
+                    aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
                     item_status = _status_of(outcome)
                     if item_status != "ok":
