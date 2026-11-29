@@ -328,7 +328,62 @@ def test_standalone_delegated_facts_are_visible_at_next_play_start(monkeypatch):
     assert seen == [(False, None), (True, "test-value")]
 
 
-def test_standalone_delegated_facts_keep_other_hostvars_members_lazy(tmp_path):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_standalone_keeps_delegated_localhost_alias_writes_ordered(monkeypatch, explicit):
+    from ansiroll.runtime import Runtime, main
+
+    seen = []
+
+    def run_nodes(runtime, tasks, overlay, become):
+        if tasks:
+            for name, value in (("localhost", 1), ("127.0.0.1", 2), ("localhost", 3)):
+                host = runtime._delegated_fact_host(name)
+                runtime._absorb_facts({"action": "set_fact"}, {"ansible_facts": {"saved": value}}, fact_host=host)
+        ctx = runtime.ctx()
+        seen.append(tuple(runtime.template("{{ hostvars[%r].saved }}" % name, ctx)
+                          for name in ("localhost", "127.0.0.1")))
+
+    monkeypatch.setattr(Runtime, "run_nodes", run_nodes)
+    host_vars = {"inventory_hostname": "worker"}
+    if explicit:
+        host_vars["hostvars"] = {"localhost": {}, "127.0.0.1": {}}
+    assert main([{"tasks": ["seed"]}, {}], {}, "", host_vars=host_vars, pretty=True) == 0
+    expected = (3, 2) if explicit else (3, 3)
+    assert seen == [expected, expected]
+
+
+def test_standalone_implicit_setup_replays_delegated_facts(monkeypatch):
+    from ansiroll.runtime import Runtime, main
+
+    setup = []
+
+    def run_nodes(runtime, tasks, overlay, become):
+        if tasks:
+            runtime._absorb_facts({"action": "set_fact"},
+                                  {"ansible_facts": {"setup_ready": True, "setup_value": "persisted"}},
+                                  fact_host="localhost")
+
+    def run_module(runtime, name, args, **kwargs):
+        assert name == "ansible.builtin.setup"
+        setup.append((args.get("fact_path"), runtime._module_env))
+        return {"ansible_facts": {}}
+
+    monkeypatch.setattr(Runtime, "run_nodes", run_nodes)
+    monkeypatch.setattr(Runtime, "run_module", run_module)
+    monkeypatch.setenv("ANSIROLL_FAST_FACTS", "0")
+    plays = [{"tasks": ["seed"]}, {
+        "gather_facts": True,
+        "gather_when": ["hostvars.localhost.setup_ready | default(false)"],
+        "environment": [{"ANSIROLL_SETUP_PROBE": "{{ hostvars.localhost.setup_value }}"}],
+        "gather_setup_options": {"fact_path": "{{ hostvars.localhost.setup_value }}"},
+        "gather_setup_scope": {"defaults": {}, "role_exports": [], "magic": {}},
+    }]
+    assert main(plays, {}, "", host_vars={"inventory_hostname": "worker"}, pretty=True) == 0
+    assert setup == [("persisted", {"ANSIROLL_SETUP_PROBE": "persisted"})]
+
+
+@pytest.mark.parametrize("host_entry", ["{alias: '{{ changing }}'}", "'{{ inventory_entry }}'"])
+def test_standalone_delegated_facts_keep_other_hostvars_members_lazy(tmp_path, host_entry):
     from ansiroll import compile_playbook
 
     playbook = tmp_path / "play.yml"
@@ -342,14 +397,16 @@ def test_standalone_delegated_facts_keep_other_hostvars_members_lazy(tmp_path):
   gather_facts: false
   vars:
     changing: first
+    inventory_entry: {alias: first}
     hostvars:
-      localhost:
-        alias: '{{ changing }}'
+      localhost: HOST_ENTRY
   tasks:
     - assert: {that: "hostvars.localhost.saved == 'persisted' and hostvars.localhost.alias == 'first'"}
-    - set_fact: {changing: second}
+    - set_fact:
+        changing: second
+        inventory_entry: {alias: second}
     - assert: {that: "hostvars.localhost.saved == 'persisted' and hostvars.localhost.alias == 'second'"}
-""")
+""".replace("HOST_ENTRY", host_entry))
     compiled = tmp_path / "compiled.py"
     compiled.write_text(compile_playbook(str(playbook))[0])
     result = subprocess.run([sys.executable, str(compiled)], env=dict(os.environ, ANSIROLL_HOST="worker"),

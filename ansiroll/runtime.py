@@ -2159,6 +2159,8 @@ def _lazy_container(value, rt, ctx, dynamic=False, origin=None, task_vars=False,
 def _lazy_wrap(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, cache_block_members=False):
     if isinstance(value, _DelegatedTemplateValue):
         return value.resolve()
+    if isinstance(value, _StandaloneHostFactBinding):
+        return _LazyTplDict(value.resolve(rt, ctx), rt, ctx, dynamic, origin, task_vars)
     if isinstance(value, _TaskHostVars) and isinstance(ctx, _PlayVarScope):
         return _TaskHostVarView(value, ctx)
     if isinstance(value, (_LazyTplDict, _LazyTplList)) and value._lookup_member:
@@ -2636,6 +2638,25 @@ class _DelegatedTemplateValue:
             self._value = self._load()
             self._load = None
         return self._value
+
+
+class _StandaloneHostFactBinding:
+    """Overlay delegated writes on a host's binding in the consuming scope."""
+
+    def __init__(self, host, source, writes, merge_cached):
+        self.host = host
+        self.source = source
+        self.writes = writes
+        self.merge_cached = merge_cached
+
+    def resolve(self, runtime, ctx):
+        resolved = runtime.templater.render_string(self.source, ctx) if isinstance(self.source, str) else self.source
+        target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
+        cached = target.get("ansible_facts")
+        target.update(self.writes)
+        if self.merge_cached and isinstance(cached, dict) and isinstance(self.writes.get("ansible_facts"), dict):
+            target["ansible_facts"] = {**dict(dict.items(cached)), **self.writes["ansible_facts"]}
+        return target
 
 
 class _LoopVarsSnapshot(dict):
@@ -5853,6 +5874,9 @@ class Runtime:
                     ordered=ordered_files is not None, deferred_entries=deferred_files)
             setup_ctx = self._layered_ctx(self.ctx(play_vars if timeout_template or timeout_vars is None else {},
                                                    timeout_vars))
+            if self._standalone_delegated_facts:
+                setup_ctx["hostvars"] = self._standalone_delegated_hostvars(setup_ctx, dynamic=False)
+                setup_ctx["vars"] = _vars_snapshot(setup_ctx)
             option_contexts = {}
             if option_scope:
                 layers = (*option_scope["role_exports"], self.extra_vars, option_scope["magic"])
@@ -5902,6 +5926,8 @@ class Runtime:
                 hostviews = dict(host_vars.get("hostvars") or {})
                 hostviews[self.host] = host_view
                 task_scope["hostvars"] = hostviews
+                if self._standalone_delegated_facts:
+                    task_scope["hostvars"] = self._standalone_delegated_hostvars(task_scope, dynamic=False)
                 task_scope["__ansiroll_setup_controller_lookups"] = option_scope.get("controller_lookups")
                 task_scope.pop("vars", None)
                 task_scope["vars"] = _vars_snapshot(task_scope)
@@ -8697,8 +8723,18 @@ class Runtime:
             return target
         hostvars = self.vars.get("hostvars") or {}
         if target in hostvars:
-            entry = hostvars[target]
-            return next((name for name in hostvars if name in _LOCALHOST_NAMES and hostvars[name] is entry), target)
+            if self._standalone_delegated_facts is None:
+                entry = hostvars[target]
+                return next((name for name in hostvars if name in _LOCALHOST_NAMES
+                             and hostvars[name] is entry), target)
+            if isinstance(hostvars, dict):
+                entry = dict.__getitem__(hostvars, target)
+                if isinstance(entry, _StandaloneHostFactBinding):
+                    return entry.host
+                if isinstance(entry, dict):
+                    return next((name for name in hostvars if name in _LOCALHOST_NAMES
+                                 and dict.get(hostvars, name) is entry), target)
+            return target
         if self.host in _LOCALHOST_NAMES:
             return self.host
         return next((name for name in hostvars if name in _LOCALHOST_NAMES), target)
@@ -8737,13 +8773,9 @@ class Runtime:
         hostvars = dict(dict.items(source)) if isinstance(source, dict) else {}
         for fact_host, writes in self._standalone_delegated_facts.items():
             previous = hostvars.get(fact_host)
-            resolved = self.templater.render_string(previous, ctx) if isinstance(previous, str) else previous
-            target = dict(dict.items(resolved)) if isinstance(resolved, dict) else {}
-            cached = target.get("ansible_facts")
-            target.update(writes)
-            if (fact_host not in self._delegated_ansible_facts_overrides and isinstance(cached, dict)
-                    and isinstance(writes.get("ansible_facts"), dict)):
-                target["ansible_facts"] = {**dict(dict.items(cached)), **writes["ansible_facts"]}
+            entry = previous.source if isinstance(previous, _StandaloneHostFactBinding) else previous
+            target = _StandaloneHostFactBinding(fact_host, entry, writes,
+                                                fact_host not in self._delegated_ansible_facts_overrides)
             self._store_delegated_host(hostvars, fact_host, previous, target)
         return _LazyTplDict(hostvars, self, ctx, dynamic=dynamic)
 
