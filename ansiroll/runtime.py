@@ -3382,8 +3382,8 @@ class _LazyTplList(list):
             return method(self, *args, **kwargs)
         lists = self._rt.templater._datetime_filter_lists
         if method in (list.extend, list.__iadd__) and len(args) == 1 and args[0] is self:
-            # Let list's self-extension copy its slots without iterating the growing view.
-            args = (view,)
+            # Copy raw slots since older Python versions can iterate a list subclass here.
+            args = (list.copy(view),)
         try:
             result = method(view, *args, **kwargs)
         finally:
