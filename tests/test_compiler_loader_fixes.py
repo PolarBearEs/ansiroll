@@ -2667,7 +2667,8 @@ def test_unarchive_source_options_are_mutually_exclusive_before_lookup(tmp_path,
 
 @pytest.mark.parametrize("kind", [
     "default", "inline", "absolute", "nested", "vars-file", "explicit", "remote", "remote-override", "remote-omit",
-    "role-params", "include-params", "vars-file-replaces-dynamic", "public-role-default", "public-role-vars", "stem",
+    "role-params", "include-params", "vars-file-replaces-dynamic", "vars-file-literal-prefix",
+    "public-role-default", "public-role-vars", "stem",
 ])
 def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeypatch, kind):
     role = tmp_path / "roles" / "extract"
@@ -2699,11 +2700,14 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
         "nested": "{{ settings.archive }}",
     }.get(kind, "{{ archive_options }}")
     vars_file = ""
-    if kind in ("vars-file", "vars-file-replaces-dynamic"):
+    if kind in ("vars-file", "vars-file-replaces-dynamic", "vars-file-literal-prefix"):
         vars_file = "  vars_files: [archive-vars.yml]\n"
         if kind == "vars-file-replaces-dynamic":
             vars_file = '  vars_files: ["{{ cloned_vars_file }}", archive-vars.yml]\n'
             (tmp_path / "first-vars.yml").write_text("archive_options: {src: wrong.zip}\n")
+        if kind == "vars-file-literal-prefix":
+            vars_file = '  vars_files: [[missing-vars.yml, archive-vars.yml, "{{ inventory_hostname }}.yml"]]\n'
+            (tmp_path / "localhost.yml").write_text("archive_options: {src: wrong.zip}\n")
         (tmp_path / "archive-vars.yml").write_text(f"archive_options: {options}\n")
         options = "{}"
     action = f"- ansible.builtin.unarchive: {{dest: {destination}{task_options}}}\n"
@@ -2762,6 +2766,56 @@ def test_unarchive_resolves_src_from_templated_module_defaults(tmp_path, monkeyp
     result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert installed.read_text() == expected
+
+
+@pytest.mark.parametrize("dynamic_flags,literal_flags,bakes_source", [
+    ("", "", True),
+    (", remote_src: true", "", False),
+    (", remote_src: true", ", remote_src: false", True),
+    (", copy: false", "", False),
+    (", copy: false", ", copy: true", True),
+], ids=["src-replaced", "remote-origin", "remote-replaced", "copy-origin", "copy-replaced"])
+def test_unarchive_inferred_source_preserves_hash_merged_vars_file_provenance(
+        tmp_path, monkeypatch, dynamic_flags, literal_flags, bakes_source):
+    from ansible import constants as C
+
+    monkeypatch.setattr(C, "DEFAULT_HASH_BEHAVIOUR", "merge")
+    monkeypatch.setenv("ANSIBLE_HASH_BEHAVIOUR", "merge")
+    archive_path = tmp_path / "selected.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("payload.txt", "synthetic archive")
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+    _write(tmp_path, {
+        "play.yml": """- hosts: localhost
+  gather_facts: false
+  vars: {first_vars: dynamic.yml}
+  vars_files: ["{{ first_vars }}", literal.yml]
+  module_defaults:
+    ansible.builtin.unarchive: "{{ archive_options }}"
+  tasks:
+    - ansible.builtin.unarchive:
+        dest: "{{ playbook_dir }}/extracted"
+""",
+        "dynamic.yml": f"archive_options: {{src: wrong.zip, creates: missing{dynamic_flags}}}\n",
+        "literal.yml": f"archive_options: {{src: {json.dumps(str(archive_path))}{literal_flags}}}\n",
+    })
+    playbook = tmp_path / "play.yml"
+    _ansible(playbook, returncode=0)
+    installed = destination / "payload.txt"
+    assert installed.read_text() == "synthetic archive"
+    installed.unlink()
+    source, _ = compile_playbook(str(playbook))
+    task, = (node for node in _task_nodes(_bundle_json(source)[0]["tasks"])
+             if node["action"] == "ansible.builtin.unarchive")
+    assert set(task.get("_baked", {})) == ({str(archive_path)} if bakes_source else set())
+    if bakes_source:
+        archive_path.unlink()
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(source)
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert installed.read_text() == "synthetic archive"
 
 
 def test_unarchive_inferred_vault_source_does_not_block_runtime_remote_archive(tmp_path, monkeypatch):

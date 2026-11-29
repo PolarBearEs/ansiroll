@@ -832,13 +832,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
     if controller_vars_files:
         # Authored literal files may supply archive candidates, but their
         # variables still enter the strategy through Core's per-host replay.
-        source_scope = scope.copy()
-        source_scope.vars_files = [
-            entry for entry in _as_list(play.vars_files)
-            if not any(_is_templated(filename) for filename in _as_list(entry))
-        ]
-        if source_scope.vars_files:
-            _resolved_play_vars(source_scope, {}, basedir, authored_source_vars=authored_source_vars)
+        _resolved_play_vars(play, {}, basedir, authored_source_vars=authored_source_vars,
+                            literal_source_prefixes=True)
     deferred = _deferred_vars_files(play, basedir, unresolved_vars_files)
     for index, (selected, checked_paths, controller_candidates) in order_deferred.items():
         deferred[index]["files"].update(selected)
@@ -1213,8 +1208,24 @@ def _fact_schema():
     return "2.10"
 
 
+_UNAUTHORED_ARCHIVE_SOURCE_VALUE = object()
+
+
+def _mask_dynamic_source_members(value, memo):
+    """Keep mergeable mapping shape without treating dynamic file values as authored."""
+    if not isinstance(value, dict):
+        return _UNAUTHORED_ARCHIVE_SOURCE_VALUE
+    identity = id(value)
+    if identity in memo:
+        return memo[identity]
+    masked = memo[identity] = {}
+    for key, member in value.items():
+        masked[key] = _mask_dynamic_source_members(member, memo)
+    return masked
+
+
 def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, order_deferred=None, hash_scope=None,
-                        *, authored_source_vars=None):
+                        *, authored_source_vars=None, literal_source_prefixes=False):
     """Merge static vars_files at their play-var precedence.
 
     Templated names are rendered like Ansible does, with play vars and extra vars. Names that stay unknown are
@@ -1225,7 +1236,7 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
     from ansible.utils.vars import combine_vars
 
     out = dict(play.vars or {})
-    dynamic_source_keys = set()
+    source_vars = dict(out) if authored_source_vars is not None else None
     use_search_stack = _core_version() >= (2, 12)
     compile_extra_vars = {}
     selector_magic = {}
@@ -1252,6 +1263,9 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
             raw = filename
             filename = _PLAYBOOK_DIR_RE.sub(lambda _m: basedir, filename)
             authored_filename = not _is_templated(filename)
+            if literal_source_prefixes and not authored_filename:
+                # An earlier dynamic candidate may win on the controller.
+                break
             candidate_source = filename
             controller_inputs = None
             if _is_templated(filename):
@@ -1328,13 +1342,9 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                 continue
             mappings = [item for item in _as_list(loaded) if isinstance(item, dict)]
             for item in mappings:
-                if authored_source_vars is not None:
-                    if not authored_filename:
-                        dynamic_source_keys.update(item)
-                    else:
-                        dynamic_source_keys.difference_update(
-                            key for key in item if C.DEFAULT_HASH_BEHAVIOUR != "merge"
-                            or not (isinstance(out.get(key), dict) and isinstance(item[key], dict)))
+                if source_vars is not None:
+                    source_layer = item if authored_filename else _mask_dynamic_source_members(item, {})
+                    source_vars = combine_vars(source_vars, source_layer)
                 out = combine_vars(out, item)
                 if hash_scope is not None:
                     hash_scope.update(combine_vars(hash_scope, item))
@@ -1353,7 +1363,7 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
     # Candidate paths can come from authored vars and literal vars files.
     # Capture those values before inventory and extra vars can overlay them.
     if authored_source_vars is not None:
-        authored_source_vars.update({key: value for key, value in out.items() if key not in dynamic_source_keys})
+        authored_source_vars.update(source_vars)
     # The variable manager has already applied extra vars and any parser-level
     # transformations. Restrict it to actual play/vars-file keys so magic vars
     # and unrelated inventory state are not baked into every play.
@@ -4092,6 +4102,8 @@ def _unarchive_default_source_args(task, node, explicit, source_vars, basedir, *
             reads.add(value.name)
             seen = seen | {value.name}
             value = variables[value.name]
+        if value is _UNAUTHORED_ARCHIVE_SOURCE_VALUE:
+            return unresolved
         if isinstance(value, nodes.Const):
             return unresolved if _is_templated(value.value) else value.value
         if mapping and isinstance(value, nodes.Dict) and all(isinstance(pair.key, nodes.Const) for pair in value.items):
