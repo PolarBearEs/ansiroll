@@ -15,6 +15,7 @@ Python standard library. Importing this module directly uses the controller's
 installed Jinja2.
 """
 
+import ast
 import datetime as _dt
 import base64
 from decimal import Decimal
@@ -76,6 +77,7 @@ _TEMPLATE_FILE_TEXT = "__ansiroll_template_file_text"
 _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
+_LEGACY_SETUP_TEMPLATE = "__ansiroll_legacy_setup_template"
 
 
 class _OmittedApplyBecome:
@@ -94,6 +96,22 @@ def _rendered_number(value, source, ctx):
     return value
 
 
+def _legacy_setup_literal_input(source, ctx):
+    bare = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source)
+    return dict.get(ctx, bare.group(1), _MISSING_VARS_FILE_INPUT) if bare else _MISSING_VARS_FILE_INPUT
+
+
+def _legacy_setup_null_value(source, ctx):
+    if _legacy_setup_literal_input(source, ctx) is None:
+        return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
+    # The expression contributes no text, but Jinja still emits its surrounding data.
+    env = jinja2.Environment(keep_trailing_newline=True)
+    text = "".join(value for _, kind, value in env.lex(source) if kind == "data")
+    trailing = len(source) - len(source.rstrip("\n"))
+    rendered_trailing = len(text) - len(text.rstrip("\n"))
+    return text + "\n" * (trailing - rendered_trailing)
+
+
 def _vars_snapshot(ctx):
     # Ansible exposes a shallow copy of the task context under the magic
     # variable. From 2.20 onward it also exposes one nested copy under 'vars'.
@@ -101,7 +119,7 @@ def _vars_snapshot(ctx):
                 "__ansiroll_search_dirs", "__ansiroll_lazy_selector_members", "__ansiroll_vars_file_selector",
                 "__ansiroll_setup_controller_lookups",
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
-                _LOOP_CONTROL_TEMPLATE}
+                _LEGACY_SETUP_TEMPLATE, _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
@@ -323,6 +341,10 @@ def _legacy_native_text(value, unsafe=False):
     return (_LegacyNativeUnsafeText if _core_at_least(2, 11) else _UntrustedConditionValue)(value)
 
 
+class _LegacyPlainLookupText(_UntrustedConditionValue):
+    """Plain legacy lookup text for type tests, with untrusted provenance."""
+
+
 class _UnsafeText(str):
     """Text that must never be templated again.
 
@@ -362,26 +384,78 @@ def _looks_templated(value, *, comments=False):
     return isinstance(value, str) and ("{{" in value or "{%" in value or comments and "{#" in value)
 
 
+def _looks_setup_template(value):
+    return isinstance(value, str) and (
+        _looks_templated(value) or "{#" in value or value.startswith("#jinja2:") and _core_at_least(2, 15, 2))
+
+
+def _legacy_setup_template_parts(source, env, warn=lambda _message: None):
+    env = env.overlay()
+    env.keep_trailing_newline = False
+    env.trim_blocks = True
+    if source.startswith("#jinja2:"):
+        source, options, _ = _template_file_options(source, {}, warn)
+        for name, value in options:
+            setattr(env, name, value)
+    if "\\" in source and _has_template_delimiter(source, env) and env.variable_start_string in source:
+        parts = []
+        in_variable = False
+        for _, kind, token in env.lex(env.preprocess(source)):
+            if kind in ("variable_begin", "variable_end"):
+                in_variable = kind == "variable_begin"
+            parts.append(token.replace("\\", "\\\\") if in_variable and kind == "string" else token)
+        source = "".join(parts)
+    return source, env
+
+
+def _has_template_delimiter(source, env):
+    delimiters = (env.variable_start_string, env.block_start_string, env.comment_start_string)
+    if any(not isinstance(delimiter, str) or not delimiter for delimiter in delimiters):
+        raise ValueError("template opening delimiters must be non-empty strings")
+    return any(delimiter in source for delimiter in delimiters)
+
+
 def _selector_local_values(names, bindings, variables=None):
-    """Follow assignment-time names to constants, leaving other locals opaque."""
-    values = dict.fromkeys(names, _UNRESOLVED_SELECTOR_KEY)
-    for name, sources in names.items():
-        visited = set()
-        while len(sources) == 1:
-            source, = sources
-            if isinstance(source, jinja2.nodes.Const):
-                literal = source.value
-                values[name] = _UnsafeText(literal) if isinstance(literal, str) else literal
-                break
-            if not isinstance(source, jinja2.nodes.Name) or id(source) in visited:
-                break
-            visited.add(id(source))
-            sources = bindings.get(id(source), {}).get(source.name, ())
-            if not sources and variables is not None:
-                value = _selector_vars_key(source, variables, ())
-                if isinstance(value, (str, int, float, bool, type(None))):
-                    values[name] = value
-    return values
+    """Resolve scalar assignments using the bindings visible at their definition."""
+    unknown = _UNRESOLVED_SELECTOR_KEY
+    nodes = jinja2.nodes
+    cache = {}
+
+    def resolve(sources, depth):
+        if len(sources) != 1 or depth >= 64:
+            return unknown
+        source, = sources
+        if isinstance(source, nodes.Const):
+            return _selector_literal(source.value)
+        if not isinstance(source, (nodes.Name, nodes.Call)):
+            return unknown
+        key = id(source)
+        if key not in cache:
+            scope = bindings.get(key, {})
+
+            def resolve_name(node):
+                if node.name in scope:
+                    return resolve(scope[node.name], depth + 1)
+                if variables is not None:
+                    return _selector_vars_key(node, variables, ())
+                return unknown
+
+            value = _selector_vars_key(source, variables or {}, resolve_name=resolve_name)
+            cache[key] = (_selector_literal(value)
+                          if isinstance(value, (str, int, float, bool, type(None))) else unknown)
+        return cache[key]
+
+    return {name: resolve(sources, 0) for name, sources in names.items()}
+
+
+def _selector_literal(value):
+    return _UnsafeText(value) if isinstance(value, str) else value
+
+
+def _is_selector_string_call(node):
+    nodes = jinja2.nodes
+    return (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr)
+            and node.node.attr in _GATHER_STRING_METHODS and node.dyn_args is None and node.dyn_kwargs is None)
 
 
 def _selector_scope(expression, variables, *, retain_mutable=False):
@@ -518,8 +592,9 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
             local = names.copy()
         for child in node.iter_child_nodes():
             visit(child, local, top if local is names else context)
-        if isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name) and isinstance(
-                node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const)):
+        if (isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name)
+                and (isinstance(node.node, (nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))
+                     or _is_selector_string_call(node.node))):
             names[node.target.name] = frozenset({node.node})
         elif isinstance(node, (nodes.Assign, nodes.AssignBlock)):
             names.update(dict.fromkeys(target_names(node.target), unknown_local))
@@ -715,13 +790,14 @@ def _selector_default_uses_fallback(value, boolean):
     return not truth if boolean is True and truth is not None else None
 
 
-def _selector_vars_key(node, variables, aliases=None, *, template_variables=None):
+def _selector_vars_key(node, variables, aliases=None, *, template_variables=None, resolve_name=None):
     """Resolve known values without running template plugins."""
     if template_variables is None:
         template_variables = variables
 
     def resolve(child):
-        return _selector_vars_key(child, variables, aliases, template_variables=template_variables)
+        return _selector_vars_key(child, variables, aliases, template_variables=template_variables,
+                                  resolve_name=resolve_name)
 
     unknown = _UNRESOLVED_SELECTOR_KEY
     missing = _MISSING_VARS_FILE_INPUT
@@ -744,24 +820,47 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
         if truth is not None:
             return not truth
     if isinstance(node, jinja2.nodes.Name):
+        if resolve_name is not None:
+            return resolve_name(node)
         value = variables.get(node.name, missing)
         if value is None or value is missing:
             return value
         if isinstance(value, dict) and value.keys() == {"__ansiroll_unsafe__"}:
-            return value["__ansiroll_unsafe__"]
-        if isinstance(value, str) and (not _looks_templated(value) or isinstance(value, _NO_TEMPLATE)):
+            return _selector_literal(value["__ansiroll_unsafe__"])
+        legacy_setup = _LEGACY_SETUP_TEMPLATE in template_variables
+        looks_templated = _looks_setup_template if legacy_setup else _looks_templated
+        if isinstance(value, str) and (not looks_templated(value) or isinstance(value, _NO_TEMPLATE)):
             return value
         if isinstance(value, (int, float, dict, list, tuple)):
             return value
         if aliases is not None and len(aliases) < 64 and node.name not in aliases and isinstance(value, str):
-            source = _bare_template_expression(value)
-            if source is not None:
-                try:
-                    body = jinja2.Environment().parse("{{ " + source + " }}").body
-                except jinja2.TemplateSyntaxError:
-                    return unknown
+            env = jinja2.Environment()
+            try:
+                if legacy_setup:
+                    source, env = _legacy_setup_template_parts(value, env)
+                else:
+                    inner = _bare_template_expression(value)
+                    source = "{{ " + inner + " }}" if inner is not None else None
+                body = env.parse(source).body if source is not None else ()
+            except (jinja2.TemplateSyntaxError, ValueError, SyntaxError, TypeError):
+                return unknown
+            if body:
                 if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
                     rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
+                    if rendered is missing and legacy_setup:
+                        config = template_variables.get("__ansiroll_controller_config", {})
+                        if config.get("DEFAULT_UNDEFINED_VAR_BEHAVIOR") is False:
+                            return _selector_literal(value)
+                    if legacy_setup:
+                        if rendered is None and (_legacy_non_native(template_variables)
+                                                 or _legacy_setup_literal_input(value, template_variables) is None):
+                            return _legacy_setup_null_value(value, template_variables)
+                        if value != value.strip():
+                            return unknown
+                        if isinstance(rendered, str):
+                            if _legacy_non_native(template_variables):
+                                return _convert_legacy_setup_text(rendered)
+                            return _finalize_legacy_native_text(rendered, value)
                     return _rendered_number(rendered, value, template_variables)
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
@@ -781,18 +880,16 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
                 return unknown
             left = right
         return True
-    if isinstance(node, jinja2.nodes.Call) and isinstance(node.node, jinja2.nodes.Getattr):
-        method = node.node.attr
-        if method in _GATHER_STRING_METHODS and node.dyn_args is None and node.dyn_kwargs is None:
-            value = resolve(node.node.node)
-            args = [resolve(arg) for arg in node.args]
-            kwargs = {kw.key: resolve(kw.value) for kw in node.kwargs}
-            if isinstance(value, str) and all(arg is not unknown and arg is not missing
-                                              for arg in (*args, *kwargs.values())):
-                try:
-                    return getattr(str, method)(value, *args, **kwargs)
-                except (TypeError, ValueError, OverflowError):
-                    return unknown
+    if _is_selector_string_call(node):
+        value = resolve(node.node.node)
+        args = [resolve(arg) for arg in node.args]
+        kwargs = {kw.key: resolve(kw.value) for kw in node.kwargs}
+        if isinstance(value, str) and all(arg is not unknown and arg is not missing
+                                          for arg in (*args, *kwargs.values())):
+            try:
+                return getattr(str, node.node.attr)(value, *args, **kwargs)
+            except (TypeError, ValueError, OverflowError):
+                return unknown
     if isinstance(node, jinja2.nodes.Getitem):
         value = resolve(node.node)
         index = resolve(node.arg)
@@ -935,10 +1032,11 @@ def _selector_projection_cycle(origin, path, ancestors):
     return False
 
 
-def _selector_template_sources(value, path=(), *, include_members=True):
+def _selector_template_sources(value, path=(), *, include_members=True, legacy_setup=False):
     """Yield each required template with its remaining path and its location in the input."""
+    looks_templated = _looks_setup_template if legacy_setup else _looks_templated
     for index, key in enumerate(path):
-        if _looks_templated(value) and not isinstance(value, _NO_TEMPLATE):
+        if looks_templated(value) and not isinstance(value, _NO_TEMPLATE):
             yield value, path[index:], path[:index]
             return
         if key is None:
@@ -967,7 +1065,7 @@ def _selector_template_sources(value, path=(), *, include_members=True):
                 pending.extend((item, (*location, key)) for key, item in value.items())
             else:
                 pending.extend((item, (*location, index)) for index, item in enumerate(value))
-        elif _looks_templated(value) and not isinstance(value, _NO_TEMPLATE):
+        elif looks_templated(value) and not isinstance(value, _NO_TEMPLATE):
             yield value, (), location
 
 
@@ -1002,10 +1100,12 @@ def _mark_unsafe(value, _seen=None, preserve_included_vars=False, condition_text
         raise ValueError("The variable contains an undecryptable variable")
     if isinstance(value, _LegacyNativeText):
         return _legacy_native_text(value, unsafe=True) if condition_text and not preserve_native_text else value
-    if isinstance(value, _AuthoredNativeFactText):
+    if isinstance(value, (_AuthoredNativeFactText, _Omit)):
         return value
     if isinstance(value, str):
         if condition_text and not isinstance(value, _TrustedAsTemplateValue):
+            if condition_text is _LegacyPlainLookupText and type(value) in (str, _LegacyPlainLookupText):
+                return _LegacyPlainLookupText(value)
             return _UntrustedConditionValue(value)
         if _looks_templated(value, comments=True) and not isinstance(value, _NO_TEMPLATE):
             return _UnsafeText(value)
@@ -1796,6 +1896,34 @@ def _f_quote(v):
         return _to_text_str(v)
 
 
+def _f_comment(text, style="plain", **kwargs):
+    beginning, decoration, end = {
+        "plain": ("", "# ", ""),
+        "erlang": ("", "% ", ""),
+        "c": ("", "// ", ""),
+        "cblock": ("/*", " * ", " */"),
+        "xml": ("<!--", " - ", "-->"),
+    }[style]
+    decoration = kwargs.get("decoration", decoration)
+    border = decoration.rstrip()
+    newline = kwargs.get("newline", "\n")
+    beginning = kwargs.get("beginning", beginning)
+    end = kwargs.get("end", end)
+    prefix = kwargs.get("prefix", border)
+    postfix = kwargs.get("postfix", border)
+    content = (decoration + text.replace(newline, newline + decoration)).replace(
+        decoration + newline, border + newline)
+    if prefix:
+        line = newline if prefix == newline else prefix + newline
+        content = line * int(kwargs.get("prefix_count", 1)) + content
+    content += newline.join([""] + [postfix] * kwargs.get("postfix_count", 1))
+    if beginning:
+        content = beginning + newline + content
+    if end:
+        content += newline + end
+    return content
+
+
 def _f_to_json(v, **kwargs):
     return json.dumps(_mark_unsafe(v, reject_vault=True), **kwargs)
 
@@ -1908,6 +2036,8 @@ _ANSIBLE_FILTERS = {
     "symmetric_difference": _f_symmetric_difference,
     "flatten": _f_flatten,
     "quote": _f_quote,
+    "comment": _f_comment,
+    "ansible.builtin.comment": _f_comment,
     "type_debug": lambda v: _type_debug(v),
     "basename": lambda v: os.path.basename(str(v)),
     "dirname": lambda v: os.path.dirname(str(v)),
@@ -1995,15 +2125,87 @@ def _setup_builtin_lookup(name):
     return None
 
 
+class _SetupLookupError(ValueError):
+    pass
+
+
+class _SetupLookupUndefined(_SetupLookupError, jinja2.UndefinedError):
+    """An eager lookup failure handled by the enclosing setup template."""
+
+
+def _legacy_setup_supports_lookup(name):
+    namespace, _, short = name.rpartition(".")
+    local = short in ("vars", "list", "items", "flattened", "together", "dict", "nested", "indexed_items")
+    return _setup_builtin_lookup(name) is not None or (namespace in ("", "ansible.builtin", "ansible.legacy") and local)
+
+
+def _warn_setup_template(ctx, message, *, key=None):
+    warnings = ctx.get(_LEGACY_SETUP_TEMPLATE)
+    if warnings is not None:
+        key = message if key is None else key
+        if key in warnings:
+            return
+        warnings.add(key)
+    sys.stderr.write("[WARNING]: %s\n" % message)
+
+
+def _recover_legacy_lookup_error(ctx, name, kwargs, error):
+    if _LEGACY_SETUP_TEMPLATE not in ctx:
+        return False
+    if isinstance(error, (jinja2.UndefinedError, _SetupLookupError)):
+        return False
+    mode = kwargs.get("errors")
+    message = "lookup plugin %r failed: %s" % (name, error)
+    if mode == "warn":
+        _warn_setup_template(ctx, message)
+    elif mode != "ignore":
+        raise _SetupLookupError(message) from error
+    return True
+
+
+def _setup_lookup_error(ctx, name, kwargs, message, *, option_error=False):
+    if _core_at_least(2, 19):
+        mode = kwargs.get("errors")
+        if mode == "warn":
+            _warn_setup_template(ctx, "lookup plugin %r failed: %s" % (name, message))
+            return None
+        if mode == "ignore":
+            return None
+    elif not option_error and _recover_legacy_lookup_error(ctx, name, kwargs, ValueError(message)):
+        return None
+    raise _SetupLookupError(message)
+
+
+def _setup_config_scope_option(value):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, (bool, int, float, complex)):
+        return str(value)
+    raise ValueError("Invalid type provided for config scope: %r" % (value,))
+
+
 def _lookup_values(name, args, kwargs, ctx=None):
+    ctx = ctx or {}
     qualified_name = str(name)
     name = qualified_name.rsplit(".", 1)[-1]
-    if name in ("file", "pipe") and (ctx or {}).get("__ansiroll_vars_file_selector"):
+    if name in ("file", "pipe") and ctx.get("__ansiroll_vars_file_selector"):
         raise ValueError("lookup %r in a vars_files selector requires recompilation on the controller" % name)
-    setup_lookups = (ctx or {}).get("__ansiroll_setup_controller_lookups")
+    setup_lookups = ctx.get("__ansiroll_setup_controller_lookups")
+    if _LEGACY_SETUP_TEMPLATE in ctx:
+        if not _legacy_setup_supports_lookup(qualified_name):
+            raise _SetupLookupError("setup requires an uncaptured controller lookup %r" % qualified_name)
+        setup_lookups = setup_lookups or {}
     if setup_lookups is not None and name in ("env", "config", "file") and not _setup_builtin_lookup(qualified_name):
         raise _UnsupportedLookup(qualified_name)
-    if setup_lookups is not None and name in ("env", "config") and "default" not in kwargs:
+    plugin_config = False
+    if setup_lookups is not None and name == "config" and _core_at_least(2, 12):
+        try:
+            plugin_type, plugin_name = (_setup_config_scope_option(kwargs.get(key))
+                                        for key in ("plugin_type", "plugin_name"))
+        except ValueError as error:
+            return _setup_lookup_error(ctx, qualified_name, kwargs, str(error), option_error=True)
+        plugin_config = bool(plugin_type or plugin_name)
+    if setup_lookups is not None and name in ("env", "config") and "default" not in kwargs and not plugin_config:
         known = setup_lookups.get(name, ())
         if any(str(term) not in known for term in args):
             raise ValueError("setup requires an uncaptured controller %s value; pass the option's input through "
@@ -2021,18 +2223,69 @@ def _lookup_values(name, args, kwargs, ctx=None):
             if "default" in kwargs:
                 vals.append(kwargs["default"])
             else:
-                raise jinja2.UndefinedError("lookup vars: no variable named %r" % key)
+                message = "lookup vars: no variable named %r" % key
+                if _LEGACY_SETUP_TEMPLATE in ctx:
+                    raise _SetupLookupUndefined(message)
+                raise jinja2.UndefinedError(message)
         return vals
     if name == "env":
         default = kwargs.get("default", "")
-        controller_env = (ctx or {}).get("__ansiroll_controller_env")
+        controller_env = ctx.get("__ansiroll_controller_env")
+        if setup_lookups is not None:
+            controller_env = {**(controller_env or {}), **setup_lookups.get("env_values", {})}
+        if (_LEGACY_SETUP_TEMPLATE in ctx and _core_at_least(2, 13) and _is_undef(default)
+                and any(str(term) not in controller_env for term in args)):
+            raise _SetupLookupUndefined(default._undefined_message)
         if isinstance(controller_env, dict):
             return [controller_env.get(str(a), default) for a in args]
         return [os.environ.get(str(a), default) for a in args]
     if name == "config":
-        controller_config = (ctx or {}).get(
+        controller_config = ctx.get(
             "__ansiroll_controller_config"
         )
+        if setup_lookups is not None:
+            controller_config = {**(controller_config or {}), **setup_lookups.get("config_values", {})}
+        if plugin_config and setup_lookups is not None:
+            if not (isinstance(plugin_type, str) and plugin_type and isinstance(plugin_name, str) and plugin_name):
+                return _setup_lookup_error(ctx, qualified_name, kwargs,
+                                           "Both plugin_type and plugin_name are required, cannot use one without the other",
+                                           option_error=True)
+            plugin_options = setup_lookups.get("plugin_config", {}).get(plugin_type, {}).get(plugin_name, {})
+            if any(str(term) not in plugin_options for term in args):
+                raise _SetupLookupError("setup requires an uncaptured controller config option for %s plugin %r"
+                                        % (plugin_type, plugin_name))
+            controller_config = {term: pair for term, pair in plugin_options.items() if pair is not None}
+        if _LEGACY_SETUP_TEMPLATE in ctx or (plugin_config and setup_lookups is not None):
+            mode = kwargs.get("on_missing", "error")
+            raw_mode = not _core_at_least(2, 12)
+            if raw_mode and isinstance(mode, str):
+                mode = mode.lower()
+            elif not raw_mode and mode is None:
+                mode = "error"
+            if not isinstance(mode, str) or mode not in ("error", "warn", "skip"):
+                return _setup_lookup_error(ctx, qualified_name, kwargs,
+                                           '"on_missing" must be one of "error", "warn" or "skip"',
+                                           option_error=not raw_mode)
+            show_origin = _core_at_least(2, 16) and _ansible_boolean(kwargs.get("show_origin", False))
+            values = []
+            for term in map(str, args):
+                if term in controller_config:
+                    entry = controller_config[term]
+                    if plugin_config and isinstance(entry, dict):
+                        option_error = "options_error" in entry
+                        return _setup_lookup_error(ctx, qualified_name, kwargs,
+                                                   entry["options_error" if option_error else "error"],
+                                                   option_error=option_error)
+                    if plugin_config:
+                        value = list(entry) if _core_at_least(2, 19) else tuple(entry)
+                    else:
+                        value = (entry, None)
+                    values.append(value if show_origin else value[0])
+                elif mode == "warn":
+                    _warn_setup_template(ctx, "Skipping, did not find setting %s" % term)
+                elif mode == "error":
+                    return _setup_lookup_error(ctx, qualified_name, kwargs, "Unable to find setting %s" % term)
+            return values
         if isinstance(controller_config, dict):
             return [controller_config.get(str(a)) for a in args]
         return [None for _a in args]
@@ -2042,15 +2295,25 @@ def _lookup_values(name, args, kwargs, ctx=None):
         rstrip = kwargs.get("rstrip", True)
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
+            failures = setup_lookups.get("file_errors", {}).get(qualified_name, {})
+            mode = kwargs.get("errors", "strict")
             for term in map(str, args):
+                if term in failures:
+                    message = "lookup plugin %r failed for controller file %r: %s" % (
+                        qualified_name, term, failures[term])
+                    if mode == "warn":
+                        _warn_setup_template(ctx, message, key=(term, failures[term]))
+                    elif mode != "ignore":
+                        raise _SetupLookupError(message)
+                    return None
                 if term not in files:
-                    raise ValueError("setup requires an uncaptured controller file %r" % term)
+                    raise _SetupLookupError("setup requires an uncaptured controller file %r" % term)
                 value = files[term]
                 if lstrip:
                     value = value.lstrip()
                 vals.append(value.rstrip() if rstrip else value)
             return vals
-        dirs = (ctx or {}).get("__ansiroll_search_dirs") or []
+        dirs = ctx.get("__ansiroll_search_dirs") or []
         for a in args:
             path = os.path.expanduser(str(a))
             if not os.path.isabs(path):
@@ -2077,7 +2340,14 @@ def _lookup_values(name, args, kwargs, ctx=None):
                                    "rc=%d: %s" % (a, proc.returncode, proc.stderr.strip()))
             vals.append(proc.stdout.rstrip("\n"))
         return vals
-    return _loop_lookup(name, list(args))
+    try:
+        return _loop_lookup(name, list(args))
+    except _UnsupportedLookup:
+        raise
+    except Exception as error:
+        if _recover_legacy_lookup_error(ctx, qualified_name, kwargs, error):
+            return None
+        raise
 
 
 def _flatten_deep(terms):
@@ -2129,23 +2399,38 @@ def _jinja_now(utc=False, fmt=None):
     return dt.strftime(fmt) if fmt else dt
 
 
+def _legacy_setup_plain_lookup(ctx, kwargs):
+    if ctx is None or _LEGACY_SETUP_TEMPLATE not in ctx:
+        return False
+    config = ctx.get("__ansiroll_controller_config") or {}
+    return kwargs.get("allow_unsafe", config.get("DEFAULT_ALLOW_UNSAFE_LOOKUPS")) is True
+
+
+def _lookup_result(vals, ctx, kwargs, wantlist=False):
+    if vals is None:
+        return [] if wantlist else None
+    if wantlist or _legacy_setup_plain_lookup(ctx, kwargs):
+        return vals
+    if len(vals) == 1:
+        return vals[0]
+    if ctx is not None and _LEGACY_SETUP_TEMPLATE in ctx:
+        return ",".join(vals) if vals and all(isinstance(value, str) for value in vals) else vals
+    return ",".join(str(value) for value in vals)
+
+
 def _lookup(name, *args, **kwargs):
     # Ansible's lookup(): single value as-is, several joined with commas
     # (unless wantlist=True).
     ctx = kwargs.pop("_ansiroll_ctx", None)
     wantlist = kwargs.pop("wantlist", False)
-    vals = _lookup_values(name, args, kwargs, ctx)
-    if wantlist:
-        return vals
-    if len(vals) == 1:
-        return vals[0]
-    return ",".join(str(v) for v in vals)
+    return _lookup_result(_lookup_values(name, args, kwargs, ctx), ctx, kwargs, wantlist)
 
 
 def _query(name, *args, **kwargs):
     ctx = kwargs.pop("_ansiroll_ctx", None)
     kwargs.pop("wantlist", None)
-    return _lookup_values(name, args, kwargs, ctx)
+    vals = _lookup_values(name, args, kwargs, ctx)
+    return [] if vals is None else vals
 
 
 def _lazy_container(value, rt, ctx, dynamic=False, origin=None, task_vars=False, *, delegated=False):
@@ -3506,6 +3791,8 @@ def _type_name(value):
 
 
 def _type_debug(value):
+    if isinstance(value, _LegacyPlainLookupText):
+        return "str"
     if (not isinstance(value, _LegacyNativeUnsafeText)
             and isinstance(value, (_UnsafeTemplate, _UntrustedConditionValue))
             and _legacy_templating()):
@@ -4026,6 +4313,8 @@ def _wrap_filter(fn):
     def wrapped(*a, **k):
         try:
             return fn(*a, **k)
+        except _SetupLookupError:
+            raise
         except Exception as e:
             return _captured_jinja_error(e)
     return wrapped
@@ -4153,6 +4442,64 @@ def _concat_file_output(nodes):
     if len(values) < 2:
         return values[0] if values else None
     return "".join(map(str, _native_output_value(values)))
+
+
+def _concat_legacy_setup_native(nodes):
+    values = [_fail_on_undef(value) for value in nodes]
+    if not values:
+        return None
+    result = values[0] if len(values) == 1 else _join_legacy_setup_text(values)
+    return _finalize_legacy_native_text(result, "")
+
+
+class _SetupJsonLiterals(ast.NodeTransformer):
+    values = {"true": "True", "false": "False", "null": "None"}
+
+    def visit_Name(self, node):
+        literal = self.values.get(node.id)
+        return ast.parse(literal, mode="eval").body if literal is not None else node
+
+
+def _convert_legacy_setup_text(text):
+    if isinstance(text, str) and (text.startswith(("{", "[")) or text in ("True", "False")):
+        try:
+            return ast.literal_eval(_SetupJsonLiterals().visit(ast.parse(text, mode="eval")))
+        except (TypeError, SyntaxError, ValueError, RecursionError, MemoryError):
+            pass
+    return text
+
+
+def _concat_legacy_setup_text(nodes):
+    values = [_fail_on_undef(value) for value in nodes]
+    if len(values) == 1 and isinstance(values[0], _LegacyNativeText):
+        return values[0]
+    text = _join_legacy_setup_text(values)
+    return _convert_legacy_setup_result(text) if _core_at_least(2, 13) else text
+
+
+def _convert_legacy_setup_result(text):
+    converted = _convert_legacy_setup_text(text)
+    if converted is text:
+        return text
+    if isinstance(text, _UntrustedConditionValue):
+        marker = _LegacyPlainLookupText if isinstance(text, _LegacyPlainLookupText) else True
+        return _mark_unsafe(converted, condition_text=marker)
+    return converted
+
+
+def _join_legacy_setup_text(values):
+    text = "".join(map(str, values))
+    if any(isinstance(value, _UntrustedConditionValue) and not isinstance(value, _LegacyPlainLookupText)
+           for value in values):
+        return _UntrustedConditionValue(text)
+    if any(isinstance(value, _LegacyPlainLookupText) for value in values):
+        return _LegacyPlainLookupText(text)
+    return text
+
+
+def _concat_legacy_setup_expression(eval_ctx, values):
+    join = jinja2.runtime.markup_join if eval_ctx.autoescape else jinja2.runtime.str_join
+    return join(values)
 
 
 def _native_file_text(value):
@@ -4367,8 +4714,10 @@ class _Templater:
         self._current_ctx = {}
         self._untrusted_task_interpolation = None
         self._native_inline_unsafe = None
+        self._legacy_setup_lookup_text = None
         self._custom_plugin_args = None
         self._plugin_errors = {"filter": {}, "test": {}}
+        self._baked_plugin_names = {"filter": set(), "test": set()}
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
@@ -4404,6 +4753,8 @@ class _Templater:
         # A few commonly-used Ansible filters/tests, best-effort.
         for fname, func in _ANSIBLE_FILTERS.items():
             self.env.filters.setdefault(fname, _wrap_filter(func))
+        if _core_at_least(2, 14):
+            self.env.filters["ansible.legacy.comment"] = self.env.filters["ansible.builtin.comment"]
         for tname, tfunc in _ANSIBLE_TESTS.items():
             self.env.tests.setdefault(tname, tfunc)
         self.env.filters["ansible._protomatter.dump_object"] = _dump_object
@@ -4460,6 +4811,14 @@ class _Templater:
     def _lookup_ctx(self, name, terms):
         """The vars lookup templates trusted values like a variable reference."""
         ctx = self._current_ctx
+        override = self._setup_lookup_override(name)
+        if override is not None:
+            if override not in self._lookup_sources and override not in self._lookup_loaded:
+                raise _SetupLookupError("setup requires a bundled controller lookup %r" % name)
+            raise _UnsupportedLookup(name)
+        if (_LEGACY_SETUP_TEMPLATE in ctx and name in self._lookup_sources
+                and not _legacy_setup_supports_lookup(name)):
+            raise _UnsupportedLookup(name)
         if str(name).rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
             return ctx
         view = dict(ctx)
@@ -4470,24 +4829,42 @@ class _Templater:
                 view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
         return view
 
+    def _setup_lookup_override(self, name):
+        setup_lookups = self._current_ctx.get("__ansiroll_setup_controller_lookups") or {}
+        return "file" if name in setup_lookups.get("file_overrides", ()) else None
+
     def _keyword_member(self, access, container, key):
         return _keyword_omit_value(access(container, key), self._current_ctx)
+
+    def _mark_lookup_result(self, value, kwargs):
+        # Expose the requested legacy type without granting lookup text trust.
+        condition_text = _LEGACY_SETUP_TEMPLATE in self._current_ctx
+        if _legacy_setup_plain_lookup(self._current_ctx, kwargs):
+            condition_text = _LegacyPlainLookupText
+        if condition_text and value is not None and (not isinstance(value, (list, tuple)) or value):
+            marker = _LegacyPlainLookupText if condition_text is _LegacyPlainLookupText else _UntrustedConditionValue
+            self._note_legacy_setup_lookup_text(marker)
+        return _mark_unsafe(value, preserve_lookup_hostvars=True, condition_text=condition_text)
+
+    def _note_legacy_setup_lookup_text(self, marker):
+        current = self._legacy_setup_lookup_text
+        if current is not None and (not current or marker is _UntrustedConditionValue):
+            self._legacy_setup_lookup_text = marker
 
     def _g_lookup(self, name, *a, **k):
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
             # Lookup output is data and is never templated again.
-            return _mark_unsafe(
-                _lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+            return self._mark_lookup_result(_lookup(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
-            vals = self._plugin_lookup(name, a, k)
+            override = self._setup_lookup_override(name)
+            vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
             if _is_undef(vals):
                 return vals
-            vals = _mark_unsafe(vals)
-            if k.pop("wantlist", False):
-                return vals
-            return vals[0] if len(vals) == 1 else ",".join(str(v) for v in vals)
+            return self._mark_lookup_result(_lookup_result(vals, self._current_ctx, k, k.get("wantlist", False)), k)
+        except _SetupLookupError:
+            raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:
@@ -4497,11 +4874,15 @@ class _Templater:
         try:
             a = tuple(self._template_lookup_term(v) for v in a)
             k = {key: self._template_lookup_arg(value) for key, value in k.items()}
-            return _mark_unsafe(
-                _query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), preserve_lookup_hostvars=True)
+            return self._mark_lookup_result(_query(name, *a, _ansiroll_ctx=self._lookup_ctx(name, a), **k), k)
         except _UnsupportedLookup:
-            vals = self._plugin_lookup(name, a, k)
-            return vals if _is_undef(vals) else _mark_unsafe(vals)
+            override = self._setup_lookup_override(name)
+            vals = self._plugin_lookup(override or name, a, k, setup_alias=name if override else None)
+            if vals is None:
+                return []
+            return vals if _is_undef(vals) else self._mark_lookup_result(vals, k)
+        except _SetupLookupError:
+            raise
         except jinja2.UndefinedError as e:
             return _captured_jinja_error(e)
         except Exception as e:
@@ -4557,8 +4938,10 @@ class _Templater:
                     continue
                 wrapped = _wrap_custom_plugin(fn, self)
                 target[pname] = _wrap_filter(wrapped) if kind == "filter" else wrapped
+                if "." not in pname:
+                    self._baked_plugin_names[kind].add(pname)
 
-    def _plugin_lookup(self, name, args, kwargs):
+    def _plugin_lookup(self, name, args, kwargs, *, setup_alias=None):
         """Run a baked lookup plugin; errors come back captured."""
         if name in self._lookup_loaded:
             try:
@@ -4566,10 +4949,20 @@ class _Templater:
                 converted = {}
                 with self._plugin_arg_scope(converted) as restored:
                     terms = _custom_plugin_arg(list(args), converted)
-                    options = _custom_plugin_arg(kwargs, converted)
+                    control_options = {"errors", "wantlist"}
+                    if _legacy_templating():
+                        control_options.add("allow_unsafe")
+                    plugin_options = {key: value for key, value in kwargs.items() if key not in control_options}
+                    options = _custom_plugin_arg(plugin_options, converted)
                     result = list(self._lookup_loaded[name](terms, variables, **options))
                 return _restore_plugin_result(result, converted, restored)
+            except _SetupLookupError:
+                raise
             except Exception as e:
+                if setup_alias is not None and _core_at_least(2, 19):
+                    return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
+                if _recover_legacy_lookup_error(self._current_ctx, name, kwargs, e):
+                    return None
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
         if name in self._lookup_errors:
             return _captured("lookup plugin '%s' failed to load: %s"
@@ -4589,15 +4982,16 @@ class _Templater:
         except Exception as e:
             self._lookup_errors[name] = str(e)
             return _captured("lookup plugin '%s' failed to load: %s" % (name, e))
-        return self._plugin_lookup(name, args, kwargs)
+        return self._plugin_lookup(name, args, kwargs, setup_alias=setup_alias)
 
     def resolve_variable(self, key, value, ctx, strict=False):
         """Template a variable's trusted value when a template references it."""
         if isinstance(value, _DelegatedTemplateValue):
             return value.resolve()
         self._observe_untrusted(value)
-        if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and _looks_templated(
-                value, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None):
+        looks_templated = _looks_setup_template if _LEGACY_SETUP_TEMPLATE in ctx else partial(
+            _looks_templated, comments=ctx.get(_CHECK_MODE_TEMPLATE) is not None)
+        if type(value) in (str, _TaskVarTemplate, _BlockVarTemplate, _PlayVarTemplate) and looks_templated(value):
             cache = None
             if isinstance(ctx, _PlayVarScope) and isinstance(value, _TaskVarTemplate):
                 cache = ctx.resolved_task
@@ -4629,6 +5023,9 @@ class _Templater:
 
     def _observe_untrusted(self, value):
         if isinstance(value, _UntrustedConditionValue):
+            if self._legacy_setup_lookup_text is not None:
+                marker = _LegacyPlainLookupText if isinstance(value, _LegacyPlainLookupText) else _UntrustedConditionValue
+                self._note_legacy_setup_lookup_text(marker)
             if self._untrusted_task_interpolation is not None:
                 self._untrusted_task_interpolation = True
             if self._native_inline_unsafe is not None:
@@ -4669,9 +5066,11 @@ class _Templater:
                       file_newline=None, file_options=(), file_header=False):
         if not isinstance(text, str) or isinstance(text, _NO_TEMPLATE + (_LegacyNativeText,)):
             return text
+        legacy_setup = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx
         if file_newline is None:
-            templated = _looks_templated(
-                text, comments=comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None)
+            comments = comment_only or ctx.get(_CHECK_MODE_TEMPLATE) is not None
+            templated = (_looks_setup_template(text) if legacy_setup else
+                         _looks_templated(text, comments=comments))
         else:
             settings = dict(file_options)
             starts = [
@@ -4686,10 +5085,19 @@ class _Templater:
             if file_newline is not None and _legacy_templating():
                 return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", file_newline)
             return text
+        if legacy_setup:
+            raw = _legacy_setup_literal_input(text, ctx)
+            if raw is None:
+                return _legacy_setup_null_value(text, ctx)
+            if isinstance(raw, Number):
+                return raw
         ctx = self._play_var_scope(ctx, strict)
         previous = self._current_ctx
         scope = ctx.get("vars")
         self._current_ctx = scope if isinstance(scope, _HandlerNameVars) else ctx
+        previous_setup_lookup_text = self._legacy_setup_lookup_text
+        if legacy_setup:
+            self._legacy_setup_lookup_text = False
         previous_interpolation = self._untrusted_task_interpolation
         alias = previous_interpolation is not None and isinstance(text, (_TaskVarTemplate, _PlayVarTemplate))
         if alias:
@@ -4698,8 +5106,31 @@ class _Templater:
             # A Python plugin can read an alias that starts a nested template.
             # Its Jinja expressions still need lazy hostvars entries.
             with self._plugin_arg_scope(None):
-                result = self._render_string(
-                    text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                try:
+                    result = self._render_string(
+                        text, ctx, strict, file_newline=file_newline, file_options=file_options, file_header=file_header)
+                except _SetupLookupUndefined as error:
+                    result = _captured_jinja_error(error)
+            if legacy_setup:
+                config = ctx.get("__ansiroll_controller_config", {})
+                if config.get("DEFAULT_UNDEFINED_VAR_BEHAVIOR") is False:
+                    try:
+                        _fail_on_undef(result)
+                    except _CapturedTemplateError:
+                        raise
+                    except jinja2.UndefinedError:
+                        source = text.partition("\n")[2] if text.startswith("#jinja2:") else text
+                        return _UnsafeText(source)
+                if result is None and _legacy_non_native(ctx):
+                    return _legacy_setup_null_value(text, ctx)
+                marker = self._legacy_setup_lookup_text
+                if marker is _UntrustedConditionValue and isinstance(result, _LegacyNativeText):
+                    result = _legacy_native_text(result, unsafe=True)
+                elif marker and isinstance(result, str) and not isinstance(result, (_Omit, _LegacyNativeText)):
+                    result = marker(result)
+                elif marker and isinstance(result, (dict, list, tuple)):
+                    result = _mark_unsafe(result, condition_text=marker, preserve_lookup_hostvars=True,
+                                          preserve_native_text=marker is _LegacyPlainLookupText)
             if alias:
                 if isinstance(result, (bool, dict, list, tuple)):
                     # Collection members carry their own markers, which the
@@ -4711,6 +5142,7 @@ class _Templater:
                 else:
                     self._observe_untrusted(result)
         finally:
+            self._legacy_setup_lookup_text = previous_setup_lookup_text
             if alias:
                 self._untrusted_task_interpolation |= previous_interpolation
             # A nested render (a lazily templated variable, a lookup term)
@@ -4721,7 +5153,8 @@ class _Templater:
         if isinstance(result, str):
             # Rendered output is data: like Ansible, it is never templated
             # again (trusted variable values are templated when looked up).
-            return (_UnsafeText(result) if _looks_templated(result, comments=True)
+            looks_templated = _looks_setup_template if legacy_setup else partial(_looks_templated, comments=True)
+            return (_UnsafeText(result) if looks_templated(result)
                     else str(result) if isinstance(result, _UnsafeTemplate)
                     else result)
         return _rendered_number(result, text, ctx)
@@ -4924,11 +5357,25 @@ class _Templater:
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         native_keyword = check_mode_template is True
         tracking = self._untrusted_task_interpolation is not None
-        lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES))
+        lazy_names = tracking or bool(ctx.get(_DEFER_LOOKUP_NAMES)) or _LEGACY_SETUP_TEMPLATE in ctx
         if lazy_names:
             env = self._strict_conditional_env if strict else self._conditional_env
         else:
             env = self._strict_env if strict else self.env
+        legacy_setup = file_newline is None and _LEGACY_SETUP_TEMPLATE in ctx
+        setup_header = legacy_setup and text.startswith("#jinja2:")
+        template_source = text
+        native_setup = False
+        setup_string_filters = ()
+        if legacy_setup:
+            text, env = _legacy_setup_template_parts(text, env, partial(_warn_setup_template, ctx))
+            stripped = text.strip()
+            if setup_header and _core_at_least(2, 15, 2) and not _has_template_delimiter(text, env):
+                return template_source
+            config = ctx.get("__ansiroll_controller_config") or {}
+            native_setup = config.get("DEFAULT_JINJA2_NATIVE") is True
+            if native_setup or _core_at_least(2, 13):
+                setup_string_filters = tuple(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
         native_file = file_newline is not None and not _legacy_templating()
         if native_keyword:
             if env not in self._keyword_environments:
@@ -4967,11 +5414,12 @@ class _Templater:
             env = self._file_environments[key]
         expr = None
         legacy_header = file_header and not native_file
-        if (not legacy_header and (check_mode_template is None or text == stripped)
+        if (not (legacy_header or legacy_setup)
+                and (check_mode_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
             expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword)
-        template_key = (text, *template_options)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword, legacy_setup)
+        template_key = (template_source, setup_header, native_setup, setup_string_filters, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
@@ -5016,6 +5464,8 @@ class _Templater:
                                                      else previous_unsafe or self._native_inline_unsafe)
                 else:
                     result = compiled(ctx)
+            except _SetupLookupError:
+                raise
             except Exception as e:
                 # Capture evaluation errors without replaying lookups.
                 return _captured_jinja_error(e, syntax=isinstance(e, jinja2.TemplateSyntaxError))
@@ -5023,6 +5473,35 @@ class _Templater:
             try:
                 tmpl = self._template_cache.get(template_key)
                 if tmpl is None:
+                    if legacy_setup:
+                        env = env.overlay()
+                        env.code_generator_class = _ConditionalFileCodeGenerator
+                        env.concat = _concat_legacy_setup_native if native_setup else _concat_legacy_setup_text
+                        env._ansiroll_concat_expression = _concat_legacy_setup_expression
+                        if native_setup:
+                            env.finalize = _concretize
+                        filters = _PluginDict("filter", self._plugin_errors["filter"])
+                        filters.update(env.filters)
+                        for name, fn in _ANSIBLE_FILTERS.items():
+                            if "." not in name:
+                                builtin = filters.setdefault("ansible.builtin." + name, _wrap_filter(fn))
+                                if _core_at_least(2, 14):
+                                    filters["ansible.legacy." + name] = dict.get(filters, name, builtin)
+                        if _core_at_least(2, 14):
+                            for name in self._baked_plugin_names["filter"]:
+                                filters.setdefault("ansible.legacy." + name, filters[name])
+                        env.filters = _LegacyNativeFilters(filters, setup_string_filters)
+                        tests = _PluginDict("test", self._plugin_errors["test"])
+                        tests.update(env.tests)
+                        for name, fn in _ANSIBLE_TESTS.items():
+                            if "." not in name:
+                                builtin = tests.setdefault("ansible.builtin." + name, fn)
+                                if _core_at_least(2, 14):
+                                    tests["ansible.legacy." + name] = dict.get(tests, name, builtin)
+                        if _core_at_least(2, 14):
+                            for name in self._baked_plugin_names["test"]:
+                                tests.setdefault("ansible.legacy." + name, tests[name])
+                        env.tests = tests
                     tmpl = env.from_string(text)
                     self._template_cache[template_key] = tmpl
                 if native_file:
@@ -5031,12 +5510,16 @@ class _Templater:
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
                 elif native_keyword:
                     result = _concat_keyword_segments(tmpl.generate(ctx))
+                elif legacy_setup:
+                    result = tmpl.environment.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
                 return _captured_jinja_error(
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
                 )
+            except _SetupLookupError:
+                raise
             except Exception as e:
                 if not has_lookup:
                     raise
@@ -5048,6 +5531,8 @@ class _Templater:
             if native_bare or (legacy_loop_control and expr is None
                                and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True):
                 result = _finalize_legacy_native_text(result, text)
+            if legacy_setup and not native_setup and not _core_at_least(2, 13):
+                result = _convert_legacy_setup_result(result)
             if non_native_loop_control and isinstance(result, str) and not isinstance(result, _LegacyNativeText):
                 if result in ("True", "False"):
                     result = result == "True"
@@ -5085,6 +5570,11 @@ class _Templater:
                 # Core 2.14–2.18 restore using the overlay's newline sequence.
                 restored_newline = env.newline_sequence if not native_file and _core_at_least(2, 14) else file_newline
                 result += restored_newline * (source_newlines - result_newlines)
+            if legacy_setup and isinstance(result, str) and not isinstance(result, _Omit):
+                source_newlines = len(template_source) - len(template_source.rstrip("\n"))
+                result_newlines = len(result) - len(result.rstrip("\n"))
+                if source_newlines > result_newlines:
+                    result += env.newline_sequence * (source_newlines - result_newlines)
             if self._untrusted_task_interpolation and type(result) in (dict, list, tuple):
                 # Filter-produced containers can outlive this member's tracking
                 # when a later assertion member reads a cached alias.
@@ -5360,7 +5850,7 @@ class Runtime:
             # set_fact: they outrank play/role/block/task vars.
             self._set_fact_overrides[name] = self.vars[name]
 
-    def template(self, value, ctx, _seen=None, strict=False, *, comment_only=False):
+    def template(self, value, ctx, _seen=None, strict=False, *, fail_fast=False, comment_only=False):
         if isinstance(value, (dict, list, tuple)):
             if _seen is None:
                 _seen = set()
@@ -5375,12 +5865,12 @@ class Runtime:
             if set(value.keys()) == {"__ansiroll_vault__"}:
                 return value
             # Ansible leaves mapping keys literal.
-            return {_mark_unsafe_key(k): self.template(v, ctx, _seen, strict)
+            return {_mark_unsafe_key(k): self.template(v, ctx, _seen, strict, fail_fast=fail_fast)
                     for k, v in value.items()}
         if isinstance(value, list):
-            return [self.template(v, ctx, _seen, strict) for v in value]
+            return [self.template(v, ctx, _seen, strict, fail_fast=fail_fast) for v in value]
         if isinstance(value, tuple):
-            return tuple(self.template(v, ctx, _seen, strict) for v in value)
+            return tuple(self.template(v, ctx, _seen, strict, fail_fast=fail_fast) for v in value)
         if isinstance(value, str):
             out = self.templater.render_string(value, ctx, strict=strict, comment_only=comment_only)
             if isinstance(out, (dict, list, tuple, _RawSnapshotMapping, _RawSnapshotList)) and out is not value:
@@ -5388,8 +5878,8 @@ class Runtime:
                 # variable views -- resolve them now that it is used.  The
                 # result is data and is never templated again.
                 out = _mark_unsafe(out)
-            return out
-        return value
+            return _fail_on_undef(out) if fail_fast else out
+        return _fail_on_undef(value) if fail_fast else value
 
     def template_vars(self, d, ctx, dynamic=False, higher_vars=None, defer=False, block_vars=False):
         """Prepare variables with lazy containers and optional deferred templates.
@@ -5913,6 +6403,7 @@ class Runtime:
                 setup_options=play.get("gather_setup_options"),
                 setup_defaults=play.get("gather_setup_defaults"),
                 gather_defaults=play.get("gather_action_defaults"),
+                legacy_defaults=play.get("gather_legacy_defaults"),
                 option_contexts=option_contexts,
                 timeout_template=timeout_template, timeout_vars=timeout_vars,
                 blocked_timeout_inputs=blocked_timeout_inputs,
@@ -6514,6 +7005,7 @@ class Runtime:
 
     def _pre_setup_template_inputs(self, source, ctx, *, selector=False, paths=None, setup_lookups=False,
                                    mapping_shape=False):
+        legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
         inputs = {}
         pending = [(source, (), None, ())]
         seen = set()
@@ -6523,7 +7015,12 @@ class Runtime:
                 return None
             ancestors = (*ancestors, (origin, remaining))
             try:
-                expression = self.templater.env.parse(source)
+                env = self.templater.env
+                if legacy_setup:
+                    source, env = _legacy_setup_template_parts(source, env)
+                    if not _has_template_delimiter(source, env):
+                        continue
+                expression = env.parse(source)
             except jinja2.TemplateSyntaxError:
                 return None
             analysis = _selector_scope(expression, ctx)
@@ -6540,6 +7037,18 @@ class Runtime:
                     continue
                 if selector and _is_literal_vars_lookup(call):
                     continue
+                if (legacy_setup and isinstance(method, nodes.Name) and method.name in ("lookup", "query", "q")
+                        and call.args and isinstance(call.args[0], nodes.Const)
+                        and isinstance(call.args[0].value, str)):
+                    name = call.args[0].value
+                    if not _legacy_setup_supports_lookup(name):
+                        # Baked plugins can read arbitrary entries in their variable scope.
+                        if name not in self.templater._lookup_sources:
+                            # The renderer rejects this lookup if execution reaches it.
+                            continue
+                    elif not _setup_builtin_lookup(name) and not (call.dyn_args or call.dyn_kwargs):
+                        if name.rsplit(".", 1)[-1] != "vars" or _is_literal_vars_lookup(call):
+                            continue
                 if (setup_lookups and isinstance(method, jinja2.nodes.Name) and method.name in ("lookup", "query", "q")
                         and call.args and all(isinstance(arg, jinja2.nodes.Const) and isinstance(arg.value, str)
                                               for arg in call.args)
@@ -6568,7 +7077,7 @@ class Runtime:
                 inputs[name] = value
                 pending.extend((alias, suffix, (name, location), ancestors)
                                for alias, suffix, location in _selector_template_sources(
-                                   value, path, include_members=not direct_mapping))
+                                   value, path, include_members=not direct_mapping, legacy_setup=legacy_setup))
         return inputs
 
     def _task_ctx(self, task, overlay):
@@ -8985,22 +9494,28 @@ class Runtime:
                 raise ValueError("gather_timeout must be an integer")
         return int(value)
 
-    def _render_setup_defaults(self, layers, explicit_args, ctx, blocked, *, final_setup=False):
-        def check_dependencies(value, *, mapping_shape=False):
-            if not blocked:
-                return
-            for source, _, _ in _selector_template_sources(value):
-                paths = set()
-                inputs = self._pre_setup_template_inputs(
-                    source, ctx, selector=True, paths=paths, setup_lookups=True, mapping_shape=mapping_shape)
-                if inputs is None or _vars_file_reads_blocked(blocked, paths):
-                    raise ValueError("setup module defaults require a vars file that cannot be selected before setup")
+    def _check_setup_default_dependencies(self, value, ctx, blocked, *, mapping_shape=False):
+        if not blocked:
+            return
+        for source, _, _ in _selector_template_sources(value, legacy_setup=_LEGACY_SETUP_TEMPLATE in ctx):
+            paths = set()
+            inputs = self._pre_setup_template_inputs(
+                source, ctx, selector=True, paths=paths, setup_lookups=True, mapping_shape=mapping_shape)
+            if inputs is None or _vars_file_reads_blocked(blocked, paths):
+                raise ValueError("setup module defaults require a vars file that cannot be selected before setup")
 
+    def _render_setup_defaults(self, layers, explicit_args, ctx, blocked, *, final_setup=False,
+                               legacy_defaults=None):
+        if legacy_defaults:
+            # Legacy Core templates the whole defaults map before selecting an action.
+            self._check_setup_default_dependencies(legacy_defaults, ctx, blocked)
+            rendered = self.template(legacy_defaults, ctx, strict=True, fail_fast=True)
+            layers = [rendered[key] for key in layers or ()]
         defaults = {}
         modern = _core_at_least(2, 19)
         for entry in layers or ():
-            if isinstance(entry, str):
-                check_dependencies(entry, mapping_shape=modern)
+            if isinstance(entry, str) and not legacy_defaults:
+                self._check_setup_default_dependencies(entry, ctx, blocked, mapping_shape=modern)
                 entry = self.templater.render_string(entry, ctx, strict=True)
                 if isinstance(entry, _LazyTplDict):
                     entry = entry._raw
@@ -9008,13 +9523,13 @@ class Runtime:
                 _fail_on_undef(entry)
             if not isinstance(entry, dict) or set(entry) == {"__ansiroll_unsafe__"}:
                 raise ValueError("setup module defaults must resolve to a dictionary")
-            if not modern:
-                check_dependencies(entry)
+            if not modern and not legacy_defaults:
+                self._check_setup_default_dependencies(entry, ctx, blocked)
                 entry = _fail_on_undef(self.template(entry, ctx, strict=True))
             defaults.update(entry)
         inherited = {key: value for key, value in defaults.items() if key not in explicit_args}
         if modern:
-            check_dependencies(inherited)
+            self._check_setup_default_dependencies(inherited, ctx, blocked)
             return _setup_omit(self.template(inherited, ctx, strict=True))
         # Legacy Core removes omit before the setup action applies its own defaults.
         return inherited if final_setup else _setup_omit(inherited)
@@ -9022,7 +9537,8 @@ class Runtime:
     def gather_facts(self, environment=None, become=False, become_user=None,
                      fact_schema=None, ignore_errors=None, ctx=None, when=None, no_log=False,
                      gather_timeout=None, timeout_template=None, timeout_vars=None, blocked_timeout_inputs=(),
-                     setup_options=None, setup_defaults=None, gather_defaults=None, option_contexts=None):
+                     setup_options=None, setup_defaults=None, gather_defaults=None, option_contexts=None,
+                     legacy_defaults=None):
         # Reported as a task so the recap matches Ansible's "Gathering Facts".
         node = {"name": "Gathering Facts", "action": "gather_facts",
                 "uuid": "__gather_facts__", "runtime_id": "__gather_facts__",
@@ -9048,7 +9564,8 @@ class Runtime:
                 self.become_user = _as_text(self.template(become_user, ctx))
             self._module_env = self._task_environment(
                 {"environment": environment}, ctx)
-            if self.gather_setup_fn is not None and (setup_options or setup_defaults or gather_defaults):
+            has_module_defaults = bool(setup_defaults or gather_defaults or legacy_defaults)
+            if self.gather_setup_fn is not None and (setup_options or has_module_defaults):
                 controller_setup = self.gather_setup_fn()
                 if controller_setup["error"] is not None:
                     raise ValueError(controller_setup["error"])
@@ -9090,15 +9607,19 @@ class Runtime:
                     gather_timeout, timeout_template, ctx, timeout_vars, blocked_timeout_inputs)
                 if gather_timeout is not None and (gather_timeout or _core_at_least(2, 13)):
                     setup_args["gather_timeout"] = gather_timeout
-                if gather_defaults or setup_defaults:
+                if has_module_defaults:
                     defaults_ctx, defaults_blocks = (option_contexts or {}).get("fact_path", (ctx, ()))
+                    if legacy_defaults:
+                        defaults_ctx = {**defaults_ctx, _LEGACY_SETUP_TEMPLATE: set()}
                     gather_args = {**setup_args, **{key: value for key, value in resolved_options.items() if value == _OMIT}}
-                    setup_args.update(self._render_setup_defaults(gather_defaults, gather_args, defaults_ctx, defaults_blocks))
+                    setup_args.update(self._render_setup_defaults(
+                        gather_defaults, gather_args, defaults_ctx, defaults_blocks, legacy_defaults=legacy_defaults))
                     setup_args.pop("parallel", None)
                 setup_args = {key: value for key, value in setup_args.items() if value is not None}
-                if setup_defaults:
+                if setup_defaults or legacy_defaults:
                     setup_args.update(self._render_setup_defaults(
-                        setup_defaults, setup_args, defaults_ctx, defaults_blocks, final_setup=True))
+                        setup_defaults, setup_args, defaults_ctx, defaults_blocks, final_setup=True,
+                        legacy_defaults=legacy_defaults))
             fast_facts = os.environ.get("ANSIROLL_FAST_FACTS", "").lower()
             if not setup_args and fast_facts in ("1", "true", "yes", "on"):
                 from ansiroll.accelerated_modules import facts
