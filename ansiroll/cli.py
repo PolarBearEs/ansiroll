@@ -60,7 +60,13 @@ def main(argv=None, *, _standalone=False):
             return 2
         if args.output == "-":
             parser.error("use the ansiroll command for -o -, or compile_playbook() from Python")
-        return _cmd_compile(args)
+        try:
+            return _cmd_compile(args)
+        except OSError as ex:
+            if not _standalone:
+                raise
+            _report_file_compile_diagnostic(args, "ansiroll: %s\n" % ex)
+            return 2
     if args.command == "run":
         return _cmd_run(args)
     parser.error("unknown command")
@@ -526,6 +532,7 @@ def _python_stream_fd(stream):
 
 def _check_file_diagnostics(destinations=None, *, paths=(), stderr_only=False):
     # Check both paths against stderr before reporting a stdout conflict.
+    path_error = None
     streams = [("stderr", 2, sys.stderr)]
     if not stderr_only:
         streams.append(("stdout", 1, sys.stdout))
@@ -542,7 +549,7 @@ def _check_file_diagnostics(destinations=None, *, paths=(), stderr_only=False):
                 continue
             if destinations is None:
                 # Only a live, non-discarding descriptor needs a pathname check.
-                destinations = _file_diagnostic_stats(paths)
+                destinations, path_error = _file_diagnostic_stats(paths)
             for name, path, info, destination_fd in destinations:
                 if info is None or fd == destination_fd:
                     continue  # The writer can reuse a previously closed standard descriptor.
@@ -556,18 +563,26 @@ def _check_file_diagnostics(destinations=None, *, paths=(), stderr_only=False):
                     raise _FileDiagnosticConflict(stream, str(ex)) from ex
                 if shares_stream and not _discard_stream(info):
                     raise _FileDiagnosticConflict(stream, "%s points to %s: %s" % (name, stream, path))
+    return path_error
 
 
 def _file_diagnostic_stats(paths):
     destinations = []
+    path_error = None
     for name, path in paths:
         try:
             info = os.stat(path)
         except (FileNotFoundError, NotADirectoryError, ValueError):
             # Missing and invalid paths cannot identify an open destination.
             info = None
+        except OSError as ex:
+            if ex.errno != errno.ENAMETOOLONG:
+                raise
+            # Finish checking the other destinations before reporting this error.
+            path_error = path_error or ex
+            info = None
         destinations.append((name, path, info, None))
-    return destinations
+    return destinations, path_error
 
 
 def _write_optional_compile_diagnostic(message):
@@ -615,9 +630,12 @@ def _guard_file_compile(compile_command):
 
         try:
             try:
-                _check_file_diagnostics(paths=_file_compile_paths(args))
+                path_error = _check_file_diagnostics(paths=_file_compile_paths(args))
             except OSError:
                 return 2  # Separation could not be established.
+            if path_error is not None:
+                _report_file_compile_diagnostic(args, "ansiroll: %s\n" % path_error)
+                return 2
             return compile_command(args, stdout)
         except _FileDiagnosticConflict as ex:
             # An error on the conflicting stderr would also reach the artifact.

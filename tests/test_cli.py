@@ -216,7 +216,8 @@ def test_file_compile_accepts_separate_diagnostics_without_null_device(monkeypat
 
 
 @pytest.mark.parametrize("late_destination", ["output", "manifest", "separate"])
-def test_file_compile_rechecks_stderr_on_caught_compiler_error(monkeypatch, cli_os, tmp_path, late_destination):
+@pytest.mark.parametrize("stage", ["compile", "write"])
+def test_file_compile_rechecks_stderr_on_caught_error(monkeypatch, cli_os, tmp_path, late_destination, stage):
     output = tmp_path / "compiled.py"
     manifest = tmp_path / "manifest.json"
     with (tmp_path / "compile.log").open("w+") as log:
@@ -233,10 +234,47 @@ def test_file_compile_rechecks_stderr_on_caught_compiler_error(monkeypatch, cli_
             monkeypatch.setattr(cli_os, "stat", changed_stat)
             raise ValueError("mock compiler error")
 
-        monkeypatch.setattr(cli, "compile_playbook", compile_playbook)
-        assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", str(output), "-m", str(manifest)]) == 2
+        error = "mock compiler error"
+        if stage == "compile":
+            monkeypatch.setattr(cli, "compile_playbook", compile_playbook)
+        else:
+            error = "mock output write error"
+            monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: ("pass\n", {}))
+
+            def write(*args):
+                monkeypatch.setattr(cli_os, "stat", changed_stat)
+                raise OSError(error)
+
+            monkeypatch.setattr(cli, "_write_compile_files", write)
+        assert cli.main(["compile", str(tmp_path / "play.yml"), "-o", str(output), "-m", str(manifest)],
+                        _standalone=True) == 2
         log.seek(0)
-        assert log.read() == ("ansiroll: mock compiler error\n" if late_destination == "separate" else "")
+        assert log.read() == ("ansiroll: %s\n" % error if late_destination == "separate" else "")
+
+
+@pytest.mark.parametrize("alias_manifest", [False, True])
+def test_file_compile_reports_overlong_destination_only_with_separate_stderr(monkeypatch, cli_os, tmp_path,
+                                                                           alias_manifest):
+    output = str(tmp_path / "compiled.py")
+    log_path = tmp_path / "compile.log"
+    manifest = log_path if alias_manifest else tmp_path / "manifest.json"
+
+    def path_stat(path):
+        if path == output:
+            raise OSError(errno.ENAMETOOLONG, "File name too long", path)
+        return os.stat(path)
+
+    monkeypatch.setattr(cli_os, "stat", path_stat)
+    monkeypatch.setattr(cli, "compile_playbook", lambda *a, **k: pytest.fail("invalid destination must fail preflight"))
+    with log_path.open("w+") as log:
+        monkeypatch.setattr(sys, "stderr", log)
+        assert cli.main(["compile", "play.yml", "-o", output, "-m", str(manifest)]) == 2
+        log.seek(0)
+        report = log.read()
+    if alias_manifest:
+        assert report == ""
+    else:
+        assert "File name too long" in report and output in report
 
 
 @pytest.mark.parametrize("destination", ["output", "manifest"])
