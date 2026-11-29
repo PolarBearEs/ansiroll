@@ -748,8 +748,11 @@ def _selector_alias_value(source, variables, aliases):
             value = _legacy_padded_expression_value(value, source, variables)
     else:
         value = _rendered_number(value, source, variables)
-    if source.endswith("\n") and isinstance(value, str) and not isinstance(value, _Omit):
-        return _with_inline_newlines(source, value)
+    if source.endswith("\n"):
+        if value is None and len(parts) == 1 and _legacy_non_native(variables):
+            value = ""
+        if isinstance(value, str) and not isinstance(value, _Omit):
+            return _with_inline_newlines(source, value)
     return value
 
 
@@ -5173,6 +5176,8 @@ class _Templater:
                     # Native restores source newlines only for text, after
                     # converting numbers in legacy non-native mode.
                     result = _rendered_number(result, text, ctx)
+                    if result is None and expr is not None and not loop_control and _legacy_non_native(ctx):
+                        result = ""
                     if isinstance(result, str) and not isinstance(result, _Omit):
                         padded = _with_inline_newlines(text, result)
                         if padded != result:

@@ -225,6 +225,24 @@ def test_padded_legacy_native_conditions_keep_typed_values(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("legacy_native", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Jinja native mode")),
+], ids=["default", "legacy-native"])
+def test_inline_null_restores_legacy_text_newlines(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    playbook = json.dumps([{"hosts": "localhost", "gather_facts": False, "tasks": [{
+        "debug": {"msg": "{{ [plain, trimmed] | to_json }}"},
+        "vars": {"plain": "{{ none }}\n", "trimmed": "{{ none -}}\n"},
+    }]}])
+    messages, _ = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
+    expected = None if MODERN_TEMPLATING or legacy_native else "\n"
+    assert [json.loads(message) for message in messages] == [[expected, expected]]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
 def test_now_alias_respects_native_templating(tmp_path, monkeypatch, use_strategy, native):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
