@@ -5628,6 +5628,7 @@ class Runtime:
             if send_register and (emitted_result is not result or native_values):
                 include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True,
                                                        native_text_type=native_text)
+        display_result = emitted_result
         if not no_log and not include:
             if loop_item is not None:
                 public_loop_item = loop_item.public()
@@ -5720,12 +5721,12 @@ class Runtime:
                     frame["included_vars_references"] = references
             self.on_result(frame)
         elif self.pretty:
-            self._emit_pretty(frame)
+            self._emit_pretty(frame, display_result)
         else:
             sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=str) + "\n")
             sys.stdout.flush()
 
-    def _emit_pretty(self, frame):
+    def _emit_pretty(self, frame, display_result):
         # Ansible-callback-style lines for humans running the compiled file
         # directly (controllers use on_result and never reach this).
         if frame.get("is_item"):
@@ -5746,6 +5747,9 @@ class Runtime:
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
+        debug = frame.get("action") in ("debug", "ansible.builtin.debug", "ansible.legacy.debug")
+        if debug:
+            res = _public_loop_payload(display_result) if _contains_typed_mapping_keys(display_result) else display_result
         if status in ("failed", "unreachable"):
             line = "fatal: [%s]:%s %s! => %s" % (
                 host, suffix, status.upper() if status == "unreachable" else "FAILED",
@@ -5759,9 +5763,9 @@ class Runtime:
         else:
             verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
-            if frame.get("action") in ("debug", "ansible.builtin.debug", "ansible.legacy.debug"):
+            if debug:
                 shown = {k: v for k, v in res.items()
-                         if not k.startswith("_") and k not in ("changed", "failed")}
+                         if k not in ("changed", "failed") and not k.startswith(("_ansible_", "_ansiroll_"))}
                 line += " => %s" % json.dumps(shown, default=str, indent=4)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -7875,6 +7879,9 @@ class Runtime:
                                     "resolving value for %r: %s" % (key, ex)),
                         }
                     raise
+            # Standalone artifacts run at verbosity zero.
+            if self.on_result is None and int(args.get("verbosity") or 0) > 0:
+                return {"changed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.

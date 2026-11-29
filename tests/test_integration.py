@@ -5617,6 +5617,42 @@ def test_standalone_debug_displays_messages_and_censors_no_log(tmp_path, monkeyp
     assert "hidden sample payload" not in proc.stdout + proc.stderr
 
 
+def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    threshold: 1
+    _sample: explicit variable fixture
+  tasks:
+    - ansible.builtin.debug:
+        msg: above threshold fixture
+        verbosity: "{{ threshold }}"
+    - ansible.builtin.debug:
+        msg: "{{ item.label }}"
+      loop: [{label: selected fixture, other: unselected fixture}]
+      loop_control:
+        label: "{{ item.label }}"
+    - ansible.builtin.debug:
+        msg: "{{ {('one', 'two'): 'tuple value fixture'} }}"
+    - ansible.builtin.debug:
+        var: _sample
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "above threshold fixture" not in proc.stdout
+    assert "(item=selected fixture)" in proc.stdout
+    assert "unselected fixture" not in proc.stdout
+    assert '"msg": "selected fixture"' in proc.stdout
+    assert "tuple value fixture" in proc.stdout
+    assert '"_sample": "explicit variable fixture"' in proc.stdout
+
+
 def test_compiled_simple_runs_and_matches(tmp_path):
     src, _ = compile_playbook(os.path.join(FIXTURES, "simple.yml"))
     path = os.path.join(tmp_path, "compiled.py")
