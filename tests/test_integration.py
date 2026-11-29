@@ -6470,6 +6470,269 @@ def _run_strategy_play(tmp_path, playbook, *args, environment=None, inventory="l
     )
 
 
+@pytest.mark.parametrize("leased", [False, True], ids=["available", "transient-lease"])
+def test_strategy_delegated_template_reads_one_inode(tmp_path, monkeypatch, leased):
+    import errno
+    from ansible.parsing.dataloader import DataLoader
+
+    plugin_type = _load_strategy_module().StrategyModule
+    strategy = plugin_type.__new__(plugin_type)
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    strategy._loader = loader
+    src = tmp_path / "source.j2"
+    src.write_text("original source")
+    src.chmod(0o641)
+    replacement = tmp_path / "replacement"
+    replacement.write_text("replacement source")
+    replacement.chmod(0o644)
+    open_fd = os.open
+    source_open_flags = []
+
+    def open_with_lease(path, flags, *args, **kwargs):
+        if os.fsdecode(path) == str(src):
+            source_open_flags.append(flags)
+            if leased and len(source_open_flags) == 1:
+                raise BlockingIOError(errno.EAGAIN, "synthetic active write lease")
+        fd = open_fd(path, flags, *args, **kwargs)
+        if os.fsdecode(path) == str(src) and replacement.exists():
+            replacement.replace(src)
+        return fd
+
+    monkeypatch.setattr(os, "open", open_with_lease)
+
+    def record_result(name, task, args, ctx, **kwargs):
+        assert name == "template"
+        assert args["mode"] == "preserve"
+        return {"source": task["_baked"][src.name], "mode": task["_baked_meta"][src.name]["mode"]}
+
+    rt = SimpleNamespace(check_mode=False, diff_mode=False, become_user="root",
+                         _copy_transfer_check_mode=None, _copy_content_diff_mode=None, _run_file_action=record_result)
+    strategy._local_runtime = lambda _: rt
+    frame = {"args": {"src": src.name, "dest": str(tmp_path / "result"), "mode": "preserve"}}
+    assert strategy._run_local_template(frame, None) == {"source": "original source", "mode": 0o641}
+    assert src.read_text() == "replacement source"
+    assert len(source_open_flags) == (2 if leased else 1)
+    assert all(flags & os.O_NONBLOCK for flags in source_open_flags)
+
+
+@pytest.mark.parametrize("pathname_is_regular", [False, True], ids=["known-special", "changed-descriptor"])
+def test_strategy_delegated_template_rejects_nonregular_sources(tmp_path, monkeypatch, pathname_is_regular):
+    from ansible.parsing.dataloader import DataLoader
+
+    plugin_type = _load_strategy_module().StrategyModule
+    strategy = plugin_type.__new__(plugin_type)
+    loader = DataLoader()
+    loader.set_basedir(str(tmp_path))
+    strategy._loader = loader
+    source = tmp_path / "source.j2"
+    source.write_text("synthetic input")
+    stat_path, open_fd, stat_fd = os.stat, os.open, os.fstat
+    opened = []
+
+    def mocked_stat(path, *args, **kwargs):
+        if not pathname_is_regular and os.fsdecode(path) == str(source):
+            return SimpleNamespace(st_mode=stat.S_IFCHR)
+        return stat_path(path, *args, **kwargs)
+
+    def checked_open(path, flags):
+        assert os.fsdecode(path) == str(source)
+        assert pathname_is_regular, "the controller opened a known special file"
+        assert flags & os.O_NONBLOCK
+        fd = open_fd(path, flags)
+        opened.append(fd)
+        return fd
+
+    def mocked_fstat(fd):
+        return SimpleNamespace(st_mode=stat.S_IFCHR) if fd in opened else stat_fd(fd)
+
+    def unexpected_reader(*args, **kwargs):
+        pytest.fail("the controller read from a nonregular file descriptor")
+
+    frame = {"args": {"src": source.name, "dest": str(tmp_path / "result")}}
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", mocked_stat)
+        patch.setattr(os, "open", checked_open)
+        patch.setattr(os, "fstat", mocked_fstat)
+        patch.setattr(os, "fdopen", unexpected_reader)
+        result = strategy._run_local_template(frame, None)
+
+    assert result["failed"] and "not a regular file" in result["msg"]
+    assert len(opened) == int(pathname_is_regular)
+    for fd in opened:
+        with pytest.raises(OSError):
+            stat_fd(fd)
+
+
+@pytest.mark.parametrize(("cli_diff", "content_changed"), [
+    pytest.param(True, True, id="enable-content-diff-from-invocation"),
+    pytest.param(False, True, id="disable-content-diff-from-invocation"),
+    pytest.param(False, False, id="preserve-module-metadata-diff"),
+])
+@pytest.mark.parametrize(("action", "looped", "no_log"), [
+    pytest.param("template", False, False, id="delegated-template"),
+    pytest.param("copy", False, False, id="copy"),
+    pytest.param("template", True, False, id="delegated-template-loop"),
+    pytest.param("template", True, True, id="hidden-delegated-template-loop"),
+])
+def test_strategy_file_action_diff_omit_uses_native_effective_flag(
+        tmp_path, cli_diff, content_changed, action, looped, no_log):
+    from ansiroll.loader import _core_version
+
+    original = "original synthetic input"
+    rendered = "rendered synthetic input" if content_changed else original
+    destination = tmp_path / "destination.txt"
+    destination.write_text(original + "\n")
+    destination.chmod(0o600)
+    (tmp_path / "source.j2").write_text(rendered + "\n")
+    block_diff = not cli_diff
+    expects_diff = not content_changed or (cli_diff if _core_version() < (2, 17) else block_diff)
+    if not expects_diff:
+        condition = "RESULT.diff | default([]) | length == 0"
+    elif content_changed and no_log:
+        condition = """RESULT.diff[0].before == '' and "no_log: true" in RESULT.diff[0].after"""
+    elif content_changed:
+        condition = f"RESULT.diff[0].before | trim == '{original}' and RESULT.diff[0].after | trim == '{rendered}'"
+    else:
+        condition = "RESULT.diff.before.mode == '0600' and RESULT.diff.after.mode == '0640'"
+    condition = condition.replace("RESULT", "saved.results[0]" if looped else "saved")
+    controls = ""
+    if action == "template":
+        controls += "          delegate_to: localhost\n"
+    if looped:
+        controls += "          loop: [once]\n"
+    if no_log:
+        controls += "          no_log: true\n"
+    mode = "" if content_changed else "            mode: '0640'\n"
+    playbook = """- hosts: localhost
+  gather_facts: false
+  connection: local
+  tasks:
+    - block:
+        - ACTION:
+            src: source.j2
+            dest: "{{ playbook_dir }}/destination.txt"
+MODE          check_mode: true
+          diff: '{{ omit }}'
+CONTROLS          register: saved
+      diff: BLOCK_DIFF
+    - assert:
+        quiet: true
+        that:
+          - saved is changed
+          - CONDITION
+""".replace("BLOCK_DIFF", json.dumps(block_diff)).replace("CONDITION", json.dumps(condition)).replace(
+        "MODE", mode).replace("ACTION", action).replace("CONTROLS", controls)
+    args = ["-e", json.dumps({"ansible_python_interpreter": sys.executable})]
+    if cli_diff:
+        args.append("--diff")
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, *args, environment={
+            "ANSIBLE_STRATEGY": strategy, "ANSIROLL_NATIVE_ONLY": "0",
+        })
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, (strategy, output)
+        visible = expects_diff and content_changed and not no_log
+        assert (original in output, rendered in output) == (visible, visible), (strategy, output)
+        assert destination.read_text() == original + "\n"
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(("task_diff", "block_diff", "apply_diff", "cli_diff", "hide", "limit", "expected_diff", "legacy_native"), [
+    pytest.param(None, None, None, True, False, 104448, "visible", False, id="cli-default"),
+    pytest.param("false", "true", None, True, False, 104448, "absent", False, id="false-override"),
+    pytest.param("null", "true", None, True, False, 104448, "absent", False, id="null-override"),
+    pytest.param('"{{ none }}"', "true", None, True, False, 104448, "absent", False, id="rendered-null"),
+    pytest.param('"{{ unset_diff }}"', "true", None, True, False, 104448, "absent", False, id="null-variable"),
+    pytest.param("|\n    {{ unset_diff }}", "true", None, True, False, 104448, "absent", False,
+                 id="null-variable-newline"),
+    pytest.param('"{{ none }}"', "true", None, True, False, 104448, "absent", True, id="legacy-native-null"),
+    pytest.param(None, "true", None, False, False, 104448, "visible", False, id="inherit-block"),
+    pytest.param('"{{ omit }}"', "false", None, True, False, 104448, "absent", False, id="omit-inherit-block"),
+    pytest.param('"{{ omit }}"', '"{{ true }}"', None, True, False, 104448, "failed", False, id="omit-invalid-inherited"),
+    pytest.param(None, "true", None, True, True, 104448, "redacted", False, id="include-apply-no-log"),
+    pytest.param(None, None, '"{{ omit }}"', True, False, 104448, "visible", False, id="include-apply-omit"),
+    pytest.param(None, None, '"{{ none }}"', True, False, 104448, "absent", False, id="include-apply-null"),
+    pytest.param(None, None, None, True, False, 8, "limited", False, id="size-limit"),
+])
+def test_strategy_delegated_template_diff_in_check_mode(
+        tmp_path, task_diff, block_diff, apply_diff, cli_diff, hide, limit, expected_diff, legacy_native):
+    from ansible.parsing.vault import VaultLib, VaultSecret
+    from ansiroll.loader import _core_version
+
+    version = _core_version()
+    if (task_diff == '"{{ omit }}"' or apply_diff is not None) and version < (2, 19):
+        pytest.skip("requires native keyword omission and include apply rendering")
+    if task_diff == "null" and version < (2, 17):
+        expected_diff = "visible"
+    if legacy_native and version >= (2, 19):
+        pytest.skip("requires legacy native Jinja configuration")
+    if task_diff == '"{{ none }}"' and version < (2, 19) and not legacy_native:
+        expected_diff = "failed"
+    secret = VaultSecret(b"test-vault-password")
+    password_file = tmp_path / "vault-password"
+    password_file.write_bytes(secret.bytes + b"\n")
+    before = "old synthetic template data"
+    after = "new synthetic template data"
+    destination = tmp_path / "rendered.txt"
+    destination.write_text(before + "\n")
+    (tmp_path / "source.j2").write_bytes(
+        VaultLib([("default", secret)]).encrypt((after + "\n").encode(), secret=secret))
+    (tmp_path / "child.yml").write_text("""- template:
+    src: source.j2
+    dest: "{{ playbook_dir }}/rendered.txt"
+  delegate_to: localhost
+  check_mode: true
+  register: saved
+""" + (f"  diff: {task_diff}\n" if task_diff is not None else ""))
+    block = ("      diff: " + block_diff + "\n") if block_diff is not None else ""
+    apply = ("              diff: " + apply_diff + "\n") if apply_diff is not None else ""
+    playbook = """- hosts: localhost
+  gather_facts: false
+  vars:
+    hide_template_output: HIDE
+    unset_diff: null
+  tasks:
+    - block:
+        - include_tasks:
+            file: child.yml
+            apply:
+              no_log: "{{ hide_template_output }}"
+APPLYBLOCK    - assert:
+        quiet: true
+        that:
+          - saved is changed
+          - EXPECTED
+""".replace("HIDE", json.dumps(hide)).replace("APPLY", apply).replace("BLOCK", block)
+    assertion = {
+        "visible": f"saved.diff[0].before | trim == '{before}' and saved.diff[0].after | trim == '{after}'",
+        "absent": "saved.diff | default([]) | length == 0",
+        "redacted": '''saved.diff[0].before == '' and "no_log: true" in saved.diff[0].after''',
+        "limited": f"saved.diff[0] == {{'src_larger': {limit}, 'dst_larger': {limit}}}",
+        "failed": "false",
+    }[expected_diff]
+    playbook = playbook.replace("EXPECTED", json.dumps(assertion))
+    args = ["-c", "local", "-e", json.dumps({"ansible_python_interpreter": sys.executable})]
+    if cli_diff:
+        args.append("--diff")
+    environment = {
+        "ANSIBLE_VAULT_PASSWORD_FILE": str(password_file),
+        "ANSIBLE_MAX_DIFF_SIZE": str(limit),
+    }
+    if version < (2, 19):
+        environment["ANSIBLE_JINJA2_NATIVE"] = str(legacy_native)
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, *args, environment={**environment, "ANSIBLE_STRATEGY": strategy})
+        output = result.stdout + result.stderr
+        if expected_diff == "failed":
+            assert result.returncode == 2 and "diff" in output and "TASK [assert]" not in output, (strategy, output)
+        else:
+            assert result.returncode == 0, (strategy, output)
+        assert (before in output) == (expected_diff == "visible"), (strategy, output)
+        assert (after in output) == (expected_diff == "visible"), (strategy, output)
+        assert destination.read_text() == before + "\n"
+
+
 @pytest.mark.parametrize("guard", ["matches", "unmatched", "absent"])
 def test_strategy_missing_literal_unarchive_source_honors_creates(tmp_path, guard):
     destination = tmp_path / "dest"
@@ -7657,6 +7920,48 @@ def test_compile_expands_nested_filename_from_portable_apply_var(tmp_path, monke
     assert "nested-runtime" in proc.stdout
 
 
+@pytest.mark.parametrize("dead_arm", [
+    "raw | synthetic.fixtures.trim_filename",
+    "'unused.yml' if raw is synthetic.fixtures.check_filename else 'other.yml'",
+], ids=["filter", "test"])
+def test_compile_defers_apply_filename_with_dead_collection_plugin(tmp_path, monkeypatch, dead_arm):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires native include apply rendering")
+    from ansible._internal._templating._jinja_plugins import JinjaPluginIntercept
+
+    original = JinjaPluginIntercept.__getitem__
+    loads = []
+
+    def find_plugin(registry, name):
+        if name.startswith("synthetic.fixtures."):
+            loads.append(name)
+            return lambda value: value
+        return original(registry, name)
+
+    monkeypatch.setattr(JinjaPluginIntercept, "__getitem__", find_plugin)
+    tasks = tmp_path / "roles" / "fixture" / "tasks"
+    tasks.mkdir(parents=True)
+    (tasks / "main.yml").write_text("- include_tasks: '{{ source_file }}'\n")
+    (tasks / "chosen.yml").write_text("- debug: {msg: synthetic-child}\n")
+    play = tmp_path / "play.yml"
+    expression = "{{ 'chosen.yml' if true else (" + dead_arm + ") }}"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  vars: {raw: fallback}
+  tasks:
+    - include_role:
+        name: fixture
+        apply:
+          vars:
+            source_file: EXPRESSION
+""".replace("EXPRESSION", json.dumps(expression)))
+    _, manifest = compile_playbook(str(play))
+    assert not loads
+    assert any("runtime apply variables" in item["reason"] for item in manifest["fallback_tasks"])
+
+
 def test_compile_skips_deferred_child_include_under_active_apply(tmp_path, monkeypatch):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
@@ -7731,6 +8036,51 @@ def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypat
     assert "unreachable-child" not in proc.stdout
 
 
+@pytest.mark.parametrize("controller_lookup", [False, True], ids=["portable-name", "controller-lookup"])
+@pytest.mark.parametrize("import_action", ["import_tasks", "import_role"])
+def test_compile_guards_reachable_import_operands_before_native_parser(
+        tmp_path, monkeypatch, controller_lookup, import_action):
+    from ansible.plugins.loader import lookup_loader
+
+    calls = []
+    if import_action == "import_role":
+        (tmp_path / "main.yml").write_text("- import_role: {name: '{{ source_file }}'}\n")
+        child = tmp_path / "roles" / "fixture_child" / "tasks" / "main.yml"
+        child.parent.mkdir(parents=True)
+        operand = "fixture_{{ 'CHILD' | lower }}"
+        selected = "fixture_child"
+    else:
+        (tmp_path / "main.yml").write_text("- import_tasks: '{{ source_file }}'\n")
+        child = tmp_path / "child.yml"
+        operand = "{{ 'CHILD' | lower }}.yml"
+        selected = "child.yml"
+    child.write_text("- debug: {msg: synthetic-static-child}\n")
+
+    def mock_lookup(plugin, terms, variables=None, **kwargs):
+        assert list(terms) == ["ANSIROLL_SYNTHETIC_STATIC_IMPORT"]
+        calls.append(True)
+        return [selected]
+
+    monkeypatch.setattr(type(lookup_loader.get("env")), "run", mock_lookup)
+    if controller_lookup:
+        operand = "{{ lookup('env', 'ANSIROLL_SYNTHETIC_STATIC_IMPORT') }}"
+    play = tmp_path / "play.yml"
+    play.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - include_tasks:
+        file: main.yml
+        apply:
+          vars:
+            source_file: OPERAND
+""".replace("OPERAND", json.dumps(operand)))
+    source, manifest = compile_playbook(str(play))
+    assert not calls
+    assert bool(manifest["fallback_tasks"]) == controller_lookup
+    plan = _compiled_plays(source, tmp_path)[0]
+    assert ("synthetic-static-child" in json.dumps(plan)) is not controller_lookup
+
+
 @pytest.mark.parametrize(("selector", "deferred"), [
     ("{{ options.filename }}", False),
     ("{{ 'chosen.yml' if true else options.unused }}", False),
@@ -7738,6 +8088,10 @@ def test_compile_skips_static_import_under_unreachable_apply(tmp_path, monkeypat
     ("{{ filenames[1] }}", True),
     ("{{ filenames[-2] }}", True),
     ("{{ reversed_filenames[1] }}", True),
+    ("{{ records[0].filename }}", False),
+    ("{{ records[1].filename }}", False),
+    ("{{ records[-2].filename }}", False),
+    ("{{ records[0].unused }}", True),
 ])
 def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypatch, selector, deferred):
     from ansible.plugins.loader import lookup_loader
@@ -7765,6 +8119,10 @@ def test_compile_projects_only_needed_apply_filename_members(tmp_path, monkeypat
               unused: "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"
             filenames: [chosen.yml, "{{ lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') }}"]
             reversed_filenames: ["{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}", chosen.yml]
+            records:
+              - filename: chosen.yml
+                unused: "{{ omit if lookup('env', 'ANSIROLL_TASK_APPLY_UNUSED') else 'unused.yml' }}"
+              - {filename: chosen.yml}
 """)
     source, manifest = compile_playbook(str(play))
     assert not calls
@@ -11715,7 +12073,9 @@ def test_vars_file_alternate_selector_rejects_shadowed_vars_lookup(tmp_path, mon
 
 @pytest.mark.parametrize(("kind", "expression"), [("filter", "child | lower"), ("test", "child is string")])
 @pytest.mark.parametrize("location", ["playbook", "configured"])
-def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path, monkeypatch, kind, expression, location):
+@pytest.mark.parametrize("reachable", [False, True])
+def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(
+        tmp_path, monkeypatch, kind, expression, location, reachable):
     from types import SimpleNamespace
 
     from ansible.plugins.loader import filter_loader, test_loader
@@ -11727,13 +12087,16 @@ def test_vars_file_alternate_selector_rejects_controller_jinja_plugins(tmp_path,
     monkeypatch.setattr(loader, "_get_paths_with_context", lambda: paths)
     task = SimpleNamespace(get_search_path=lambda: [str(tmp_path)],
                            _loader=SimpleNamespace(get_basedir=lambda: str(tmp_path)))
+    if not reachable:
+        expression = "'chosen.yml' if true else (" + expression + ")"
     filename = "{{ " + expression + " }}"
     if _core_version() >= (2, 19):
         from ansible.template import trust_as_template
 
         filename = trust_as_template(filename)
     variables = {"filename": filename, "child": "child.yml"}
-    assert _portable_include_scope(task, ["{{ filename }}"], variables) == variables
+    expected = variables if reachable or _core_version() >= (2, 19) else {"filename": filename}
+    assert _portable_include_scope(task, ["{{ filename }}"], variables) == expected
     plugin_dir.mkdir()
     (plugin_dir / "plugin.py").touch()
     assert _portable_include_scope(task, ["{{ filename }}"], variables) is None
@@ -11930,7 +12293,8 @@ def test_vars_file_variant_writes_invalidate_an_earlier_include_path(tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "included-body", "later-task", "list-bridge", "role-bridge", "omitted-binding", "own-register", "skipped-include",
+    "included-body", "later-task", "list-bridge", "list-mapping-bridge", "role-bridge",
+    "omitted-binding", "own-register", "skipped-include",
     "preceding-include", "loop-body", "recursive-body", "lookup", "public-role", "gathered-fact",
     "skipped-public-role", "public-role-default", "vars-member", "vars-attribute", "private-role-string",
     "public-role-child", "preceding-vars-member",
@@ -11974,6 +12338,17 @@ def test_nested_apply_filename_uses_values_at_outer_include(tmp_path, monkeypatc
     apply:
       vars:
         paths: ['{{ source_file }}']
+"""
+    elif case == "list-mapping-bridge":
+        invocation += write
+        (tmp_path / "bridge.yml").write_text(outer.replace("source_file", "paths[0].filename"))
+        outer = """- include_tasks:
+    file: bridge.yml
+    apply:
+      vars:
+        paths:
+          - filename: '{{ source_file }}'
+            unused: '{{ absent | default(omit) }}'
 """
     elif case == "role-bridge":
         invocation += write
@@ -12073,8 +12448,8 @@ def test_nested_apply_filename_uses_values_at_outer_include(tmp_path, monkeypatc
         assert '"mode": "linear-fallback"' in result.stdout
     assert result.returncode == 0, result.stdout + result.stderr
     assert re.findall(r"selected-(initial|updated)", result.stdout) == expected
-    if case in ("included-body", "later-task", "list-bridge", "role-bridge", "omitted-binding",
-                "vars-member", "vars-attribute"):
+    if case in ("included-body", "later-task", "list-bridge", "list-mapping-bridge", "role-bridge",
+                "omitted-binding", "vars-member", "vars-attribute"):
         env = {**os.environ, "ANSIROLL_EXTRA_VARS": json.dumps({"basename": "updated"})}
         override = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
                                   capture_output=True, text=True, timeout=30)
@@ -12345,3 +12720,62 @@ def test_vars_file_include_resolves_unsafe_filename_as_literal(tmp_path, prefix)
     runtime.run_play(_compiled_plays(source, tmp_path)[0])
     assert not runtime.failed
     assert "alternate-body" in json.dumps(frames)
+
+
+@pytest.mark.parametrize("inherited", [False, True, None])
+def test_diff_omit_restores_inherited_flag(tmp_path, inherited):
+    from ansiroll.loader import _core_version
+    from ansiroll.runtime import _OMIT
+
+    playbook = """- hosts: localhost
+  gather_facts: false
+  diff: INHERITED
+  tasks:
+    - debug: {msg: synthetic no-op}
+      diff: '{{ omit }}'
+"""
+    if inherited is None:
+        playbook = playbook.replace("  diff: INHERITED\n", "")
+    else:
+        playbook = playbook.replace("INHERITED", json.dumps(inherited))
+    invocation = not inherited
+    opts = ["--diff"] if invocation else []
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, *opts, environment={"ANSIBLE_STRATEGY": strategy})
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    plays, _ = parse_playbook(str(tmp_path / "play.yml"))
+    frames = []
+    omit = _OMIT if _core_version() >= (2, 19) else "__omit_place_holder__synthetic"
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost", "omit": omit},
+                      diff_mode=invocation, on_result=frames.append)
+    runtime.run_play(plays[0])
+    # Before Core 2.14, post-validation resets omit to the field default.
+    effective = invocation if inherited is None or _core_version() < (2, 14) else inherited
+    assert [(frame["status"], frame["diff_mode"]) for frame in frames] == [("ok", effective)]
+
+
+@pytest.mark.parametrize("expression, succeeds", [
+    ("{{ omit }} ", False),
+    (" {{- omit -}} ", True),
+    (" {{ false }} ", True),
+    ("{{ alias }}", False),
+])
+def test_strategy_validates_modern_diff_keyword_segments(tmp_path, expression, succeeds):
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        pytest.skip("requires modern keyword rendering")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: synthetic no-op}
+      vars:
+        alias: '{{ omit }} '
+      diff: DIFF_MODE
+""".replace("DIFF_MODE", json.dumps(expression))
+    for strategy in ("linear", "ansiroll.core.ansiroll"):
+        result = _run_strategy_play(tmp_path, playbook, environment={"ANSIBLE_STRATEGY": strategy})
+        output = result.stdout + result.stderr
+        assert (result.returncode == 0) is succeeds, output
+        assert ('"msg": "synthetic no-op"' in result.stdout) is succeeds, output

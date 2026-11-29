@@ -994,6 +994,8 @@ def _convert_play(play, actions, basedir=None, only_tags=None, skip_tags=None,
         config_names.add("DEFAULT_GATHER_SUBSET")
     if core_version >= (2, 19):
         config_names.add("DISPLAY_TRACEBACK")
+    else:
+        config_names.add("DEFAULT_NULL_REPRESENTATION")
     controller_config = _controller_config_values(config_names)
     if core_version < (2, 19) and controller_config.get("DEFAULT_JINJA2_NATIVE") is True:
         from jinja2.nativetypes import NativeEnvironment
@@ -1370,7 +1372,7 @@ def _vars_filename_template_environment():
 
 
 def _vars_filename_controller_requirements(source, portable, *, paths=None, jinja_plugin_allowed=None,
-                                           reachable_scope=None):
+                                           reachable_scope=None, additional_filters=()):
     from jinja2 import nodes, TemplateSyntaxError
     from .runtime import _selector_scope, _selector_template_sources
 
@@ -1387,20 +1389,21 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
         except TemplateSyntaxError:
             return True, {}
         unreachable = _selector_scope(parsed, reachable_scope)[1] if reachable_scope is not None else ()
-        pending = [parsed]
+        # Jinja resolves filters and tests when compiling even dead branches.
+        # Lookup calls are evaluated only on the reachable path.
+        pending = [(parsed, True)]
         while pending:
-            node = pending.pop()
-            if id(node) in unreachable:
-                continue
-            pending.extend(node.iter_child_nodes())
+            node, reachable = pending.pop()
+            reachable = reachable and id(node) not in unreachable
+            pending.extend((child, reachable) for child in node.iter_child_nodes())
             if isinstance(node, (nodes.Filter, nodes.Test)):
                 kind, supported, missing = (("filter", env.filters, missing_filters) if isinstance(node, nodes.Filter)
                                             else ("test", env.tests, missing_tests))
                 if jinja_plugin_allowed is not None and not jinja_plugin_allowed(kind, node.name):
                     return True, {}
-                if node.name not in supported:
+                if node.name not in supported and not (kind == "filter" and node.name in additional_filters):
                     missing.add(node.name)
-            if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
+            if (reachable and isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
                     and node.node.name in ("lookup", "query", "q") and node.args
                     and isinstance(node.args[0], nodes.Const)
                     and str(node.args[0].value).rsplit(".", 1)[-1] in ("file", "pipe")):
@@ -2710,17 +2713,13 @@ def _include_source_loader(loader, plaintext_only, roots):
 
 @contextmanager
 def _include_import_scope(task, includes):
-    """Give the native import parser the candidate's play bindings."""
+    """Check import operands before giving Core the candidate play bindings."""
     from ansible import constants as C
     from ansible.playbook.task_include import TaskInclude
 
     controller_scope = includes.controller_execution and _has_templated_vars_files(_play_of(task))
     native_scope = (not controller_scope and includes.vars_file_scopes is None
                     and includes.compile_selected_vars is not None)
-    if native_scope and not includes.build_only_selector_names:
-        yield
-        return
-
     manager = task.get_variable_manager()
     original = vars(manager).get("get_vars")
     get_vars = manager.get_vars
@@ -2734,11 +2733,12 @@ def _include_import_scope(task, includes):
             candidate_play.vars_files = []
             kwargs["play"] = candidate_play
         variables = get_vars(*args, **kwargs)
-        if current is not None and current.action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
+        action = getattr(current, "action", None)
+        if action in (*C._ACTION_IMPORT_TASKS, *C._ACTION_IMPORT_ROLE):
             # The native parser templates the operand and its ancestry before
             # opening a file. Validate both before it can run controller lookups.
             sources = [current.args]
-            if current.action in C._ACTION_IMPORT_ROLE:
+            if action in C._ACTION_IMPORT_ROLE:
                 sources.extend((current._role_name, current._from_files, current.vars))
             parent = _include_parent(current)
             while parent is not None:
@@ -2750,6 +2750,12 @@ def _include_import_scope(task, includes):
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
             if controller_scope and any(not _is_literal_include_template(source) for source in templates):
                 raise ValueError("templated imports with dynamic vars files require core linear")
+            portable_scope = _portable_include_scope(
+                current, templates, variables, build_selected=includes.compile_selected_vars is not None)
+            if portable_scope is None:
+                raise ValueError("static import uses a controller-only template")
+            if native_scope and not includes.build_only_selector_names:
+                return variables
             selector_reads = set()
             for source in templates:
                 reads, unknown_lookup = set(), set()
@@ -2768,9 +2774,7 @@ def _include_import_scope(task, includes):
             else:
                 includes.compile_selector_reads.update(selector_reads)
             if includes.compile_selected_vars is None:
-                variables = _portable_include_scope(current, templates, variables)
-                if variables is None:
-                    raise ValueError("runtime-only import uses a controller-only template")
+                variables = portable_scope
         return variables
 
     manager.get_vars = scoped_get_vars
@@ -3142,12 +3146,15 @@ def _template_include_filename(task, value, includes, *, runtime_portable=False,
 
 def _compile_apply_filename_vars(task, variables, includes, *, portable=False, ordered_vars=None, scope_reads=None):
     """Project non-looped apply bindings into the filename resolver's scope."""
+    def literal_mapping(value):
+        return isinstance(value, dict) and all(not _is_templated(key) for key in value)
+
     compiled = {}
     for name, value in variables.items():
         if not _contains_dynamic_value(value):
             compiled[name] = value
             continue
-        if portable and isinstance(value, dict) and all(not _is_templated(key) for key in value):
+        if portable and literal_mapping(value):
             member_order = set() if ordered_vars is not None else None
             compiled[name] = _compile_apply_filename_vars(
                 task, value, includes, portable=True, ordered_vars=member_order, scope_reads=scope_reads)
@@ -3160,6 +3167,11 @@ def _compile_apply_filename_vars(task, variables, includes, *, portable=False, o
             for index, item in enumerate(value):
                 if not _contains_dynamic_value(item):
                     prefix.append(item)
+                    continue
+                if literal_mapping(item):
+                    # Deferred mapping members do not remove the list entry.
+                    prefix.append(_compile_apply_filename_vars(
+                        task, item, includes, portable=True, ordered_vars=ordered_reads, scope_reads=scope_reads))
                     continue
                 rendered = _template_include_value(task, {name: [item]}, includes, portable=True,
                                                    ordered_reads=ordered_reads, scope_reads=scope_reads)
@@ -3220,7 +3232,7 @@ def _include_template_variables(task, includes):
     return variables, (role_vars, task_vars, role_params, include_params, extra_vars)
 
 
-def _portable_include_scope(task, sources, variables):
+def _portable_include_scope(task, sources, variables, *, build_selected=False):
     from ansible.errors import AnsibleError
     from ansible.plugins.loader import filter_loader, lookup_loader, test_loader
     from ansible.plugins.lookup import vars as builtin_vars
@@ -3272,6 +3284,9 @@ def _portable_include_scope(task, sources, variables):
         receiver = _selector_vars_key(call.node.node, visible, (), template_variables=scope)
         return isinstance(receiver, str)
 
+    # Core has a pure path_join filter for filenames selected at build time.
+    # Runtime-selected variants still require the standalone filter set.
+    additional_filters = ("path_join", "ansible.builtin.path_join", "ansible.legacy.path_join") if build_selected else ()
     reads = {}
     for source in sources:
         paths = set()
@@ -3280,7 +3295,7 @@ def _portable_include_scope(task, sources, variables):
             vars_lookup_allowed=builtin_lookup, scalar_method_allowed=string_method_allowed)
         if dependencies is None or _vars_filename_controller_requirements(
                 source, dependencies, paths=paths, jinja_plugin_allowed=builtin_jinja_plugin,
-                reachable_scope=variables)[0]:
+                reachable_scope=variables, additional_filters=additional_filters)[0]:
             return None
         for name, path in paths:
             probe = None in path
@@ -6361,6 +6376,11 @@ def _execution_keyword(task, keyword, *, node_key=None):
 
     key = node_key or keyword
     value = getattr(task, keyword, None)
+    if (keyword == "diff" and value is None and _core_version() >= (2, 17)
+            and task._get_parent_attribute(keyword) is None):
+        # Copy uses the task's diff flag directly starting in 2.17.
+        # An unset flag can also resolve to None when compiling outside the CLI.
+        value = False
     if isinstance(value, _AppliedExecutionFlag):
         binding = _execution_omit_fallback(value, keyword=keyword, task=task)
         result = {key: binding}
@@ -6374,13 +6394,14 @@ def _execution_keyword(task, keyword, *, node_key=None):
             return {key: None, "check_mode_null": True}
     value = _tag_untrusted(value)
     result = {key: value}
-    if keyword == "check_mode" and isinstance(value, str):
+    if keyword in ("check_mode", "diff") and isinstance(value, str):
         try:
             inherited = task._get_parent_attribute(keyword, omit=True)
         except TypeError:
             inherited = Sentinel
         if inherited is Sentinel:
-            result[key + "_on_omit"] = "invocation"
+            if keyword == "check_mode":
+                result[key + "_on_omit"] = "invocation"
         elif isinstance(inherited, _AppliedExecutionFlag):
             result[key + "_on_omit"] = _execution_omit_fallback(inherited)
         elif _core_version() < (2, 19):
