@@ -3473,16 +3473,19 @@ def test_loop_control_label_is_added_to_item_results():
     assert item["item"] == {"name": "public", "secret": "hidden"}
 
 
-@pytest.mark.parametrize("loop_var,label_source", [
-    ("item", None),
-    ("item", "{{ item }}"),
-    ("ansible_loop", None),
+@pytest.mark.parametrize("version,loop_var,label_source,access", [
+    ("2.21.0", "item", None, ("ansible_loop",)),
+    ("2.21.0", "item", "{{ item }}", ("ansible_loop",)),
+    ("2.21.0", "ansible_loop", None, ()),
+    ("2.21.0", "item", "{{ {'wrapper': [ansible_loop]} }}", ("wrapper", 0)),
+    ("2.20.11", "item", "{{ ansible_loop }}", ()),
+    ("2.18.20", "item", "{{ [ansible_loop] }}", (0,)),
 ])
-def test_expanded_include_label_keeps_neighbor_metadata_private(monkeypatch, loop_var, label_source):
+def test_expanded_include_label_keeps_neighbor_metadata_private(monkeypatch, version, loop_var, label_source, access):
     from ansiroll import runtime
 
-    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.21.0")
-    context = "_ansible_item_label" + (".ansible_loop" if loop_var == "item" else "")
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", version)
+    context = "_ansible_item_label" + "".join("[%r]" % part for part in access)
     include = _task("1", "include", "include_tasks", type="include", file="fixture.yml",
                     register="item", loop=["first", "second"], loop_var=loop_var,
                     loop_label=label_source, loop_extended=True, no_log="{{ ansible_loop.last }}", tasks=[
@@ -3494,9 +3497,8 @@ def test_expanded_include_label_keeps_neighbor_metadata_private(monkeypatch, loo
     assert not rt.failed
     first = next(frame for frame in frames if frame.get("is_item"))
     label = first["result"]["_ansible_item_label"]
-    if loop_var == "item":
-        assert label["item"] == "first"
-        label = label["ansible_loop"]
+    for part in access:
+        label = label[part]
     assert label["index"] == 1
     assert not {"allitems", "previtem", "nextitem"}.intersection(label)
 

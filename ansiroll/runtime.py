@@ -1139,31 +1139,45 @@ def _result_with_module_fields(result):
     return {**result, **module_fields} if module_fields else result
 
 
+_NEIGHBOR_LOOP_FIELDS = frozenset(("allitems", "previtem", "nextitem"))
+
+
 def _public_loop_metadata(extended):
     # Neighboring items can have a different no_log setting, including
     # iterations whose no_log has yet to be evaluated.
-    return {key: value for key, value in extended.items()
-            if key not in ("allitems", "previtem", "nextitem")}
+    return {key: value for key, value in extended.items() if key not in _NEIGHBOR_LOOP_FIELDS}
 
 
 def _public_include_loop_label(label, extended):
-    if extended is None or not isinstance(label, dict):
+    if extended is None:
         return label
     public = _public_loop_metadata(extended)
+    memo = {}
 
-    def is_iteration_metadata(value):
-        # Label rendering copies mappings. Recognize the current iteration
-        # by its scalar fields without comparing or walking neighboring items.
-        return (isinstance(value, dict) and value.keys() <= extended.keys()
-                and all(type(value.get(key)) is type(entry) and value[key] == entry
-                        for key, entry in public.items()))
+    def project(value):
+        if not isinstance(value, (dict, list, tuple)):
+            return value
+        identity = id(value)
+        if identity in memo:
+            return memo[identity]
+        if isinstance(value, dict):
+            # Aliases may be copied or nested by template evaluation.
+            # Match the scalar iteration fields without reading neighbors.
+            metadata = all(type(dict.get(value, key)) is type(entry) and dict.__getitem__(value, key) == entry
+                           for key, entry in public.items())
+            result = memo[identity] = {}
+            for key, member in dict.items(value):
+                if not metadata or key not in _NEIGHBOR_LOOP_FIELDS:
+                    result[key] = project(member)
+        elif isinstance(value, list):
+            result = memo[identity] = []
+            result.extend(project(member) for member in list.__iter__(value))
+        else:
+            memo[identity] = value
+            result = memo[identity] = tuple(project(member) for member in value)
+        return result
 
-    if is_iteration_metadata(label):
-        return _public_loop_metadata(label)
-    metadata = label.get("ansible_loop")
-    if is_iteration_metadata(metadata):
-        return {**label, "ansible_loop": _public_loop_metadata(metadata)}
-    return label
+    return project(label)
 
 
 class _LoopItem:
@@ -6307,7 +6321,7 @@ class Runtime:
             if carries_register:
                 base_ctx[register] = self._include_item_register(
                     node, result, result_vars, include_args, label_fields, shared_items=shared_register_items)
-            public_label = _public_include_loop_label(label, loop_item.extended) if unified_results else label
+            public_label = label if item_no_log else _public_include_loop_label(label, loop_item.extended)
             presentation = (
                 _LoopItemResult({**reported, "_ansible_item_label": public_label}, reported.extended)
                 if (label_source or (unified_results and label is not item))
