@@ -5567,11 +5567,15 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
       register: access
     - set_fact:
         extracted: '{{ saved.msg[omit] }}'
+        present: '{{ omit in saved.msg }}'
+        method: '{{ saved.msg.get(omit, "missing") }}'
     - assert:
         that:
           - access['saved.msg[omit]'] == 'kept'
           - saved.msg[omit] == 'kept'
           - extracted == 'kept'
+          - present is true
+          - method == 'kept'
     - debug:
         msg: '{{ {true: "yes", none: "missing"} }}'
 """)
@@ -5595,6 +5599,8 @@ def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mod
         assert results[4]["msg"] == {"true": "yes", "null": "missing"}
     else:
         assert '"<<Omit>>": "kept"' in compiled.stdout
+        assert '"true": "yes"' in compiled.stdout
+        assert '"null": "missing"' in compiled.stdout
         assert '"saved.msg[omit]": "kept"' in compiled.stdout
 
 

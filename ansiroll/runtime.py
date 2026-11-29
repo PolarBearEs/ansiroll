@@ -3636,6 +3636,13 @@ class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
 
+    # Normal expressions and modern keyword expressions expose the same omit key.
+    def __eq__(self, other):
+        return other is self or other is _OMIT
+
+    def __hash__(self):
+        return hash(_OMIT)
+
 
 _KEYWORD_OMIT = _KeywordOmit()
 
@@ -4391,14 +4398,6 @@ def _bare_template_expression(text, *, lex=None, verify=False):
     return None
 
 
-class _AnsirollEnvironment(jinja2.Environment):
-    def getitem(self, obj, argument):
-        # Modern argument finalization can preserve a typed omit mapping key.
-        if isinstance(argument, _Omit) and isinstance(obj, dict) and _KEYWORD_OMIT in obj:
-            argument = _KEYWORD_OMIT
-        return super().getitem(obj, argument)
-
-
 class _AnsirollTemplate(jinja2.Template):
     def new_context(self, vars=None, shared=False, locals=None):
         # Ansible through 2.14 can bind a typed loop index. Jinja's
@@ -4434,7 +4433,7 @@ class _Templater:
         self._lookup_sources = {}   # name -> python source (loaded on demand)
         self._lookup_loaded = {}    # name -> run(terms, variables) callable
         self._lookup_errors = {}    # name -> load error text
-        self.env = _AnsirollEnvironment(
+        self.env = jinja2.Environment(
             undefined=_AnsirollUndefined,
             keep_trailing_newline=True,
             finalize=(getattr(jinja2, "pass_context", None) or jinja2.contextfunction)(_finalize_text_segment),
@@ -5851,7 +5850,8 @@ class Runtime:
             suffix = " => (item=%s)" % label
         debug = frame.get("action") in ("debug", "ansible.builtin.debug", "ansible.legacy.debug")
         if debug:
-            res = _public_loop_payload(display_result) if _contains_typed_mapping_keys(display_result) else display_result
+            res = (_public_loop_payload(display_result, json_keys=True)
+                   if _contains_typed_mapping_keys(display_result) else display_result)
         if status in ("failed", "unreachable"):
             line = "fatal: [%s]:%s %s! => %s" % (
                 host, suffix, status.upper() if status == "unreachable" else "FAILED",
