@@ -1353,6 +1353,14 @@ class StrategyModule(StrategyBase):
 
                 for name, packed in metadata.items():
                     value = _restore_rescue_scalars({"value": job_vars[name], **packed})
+                    for path in packed.get("unsafe_paths", ()):
+                        if not path:
+                            value = _mark_unsafe(value)
+                            continue
+                        container = value
+                        for key in path[:-1]:
+                            container = container[key]
+                        container[path[-1]] = _mark_unsafe(container[path[-1]])
                     job_vars[name] = self._restore_play_fallback(
                         value, packed["undefined"], packed.get("errors", ()), packed.get("mapping_keys", ()),
                         runtime_marker=runtime_marker,

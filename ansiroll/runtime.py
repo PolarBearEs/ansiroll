@@ -10418,9 +10418,6 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
-    template_wire_types = (_UnavailableControllerVault,)
-    if template_native_text:
-        template_wire_types += (_LegacyNativeText,) + _WIRE_SCALAR_TYPES
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
@@ -10448,16 +10445,19 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if (lazy_play is not None and deferred.get(key) == "play"
                         and (controller_vars or {}).get(key) != value):
                     lazy_play.add(key)
+            eager_snapshot = False
             if templater is not None and (resolve_keys is None or key in resolve_keys):
                 if isinstance(value, _PlayVarTemplate):
                     value = scope[key]
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
                 elif isinstance(value, _TaskVarTemplate) or (
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
-                    if resolve_keys is None:
-                        value = _delegate_template_value(value)
+                    eager_snapshot = resolve_keys is None
+            unavailable_vault = template_metadata is not None and _contains_wire_types(
+                value, (_UnavailableControllerVault,))
+            if eager_snapshot and not unavailable_vault:
+                value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
             if metadata is not None:
@@ -10466,11 +10466,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    (template_native_text and _contains_typed_mapping_keys(value))
-                    or _contains_wire_types(value, template_wire_types)):
+                    unavailable_vault or (template_native_text and (
+                        _contains_typed_mapping_keys(value)
+                        or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
-                    native_text_type=_LegacyNativeText if template_native_text else None)
+                    native_text_type=_LegacyNativeText if template_native_text else None,
+                    preserve_unsafe=unavailable_vault and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:
