@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from ansiroll.runtime import (
-    ConditionalError, Runtime, UntrustedConditional, _default_omit, _parse_output,
+    ConditionalError, Runtime, UntrustedConditional, _core_at_least, _default_omit, _parse_output,
 )
 
 
@@ -1525,6 +1525,8 @@ def test_loop_lookups_consume_lazy_hostvars_values(plugin, expected):
         "alias": "{{ lookup('source') }}", "mixed": "{{ lookup('source') }}/tail",
     })
     expression = "{{ query('" + plugin + "', hostvars[inventory_hostname].values()) }}"
+    if _core_at_least(2, 19):
+        expected = expected[:-1]
     assert runtime.template(expression, runtime._task_ctx(task, {})) == expected
 
 
