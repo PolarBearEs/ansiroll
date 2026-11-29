@@ -1357,7 +1357,7 @@ def _vars_filename_template_environment():
 
 
 def _vars_filename_controller_requirements(source, portable, *, paths=None, jinja_plugin_allowed=None,
-                                           reachable_scope=None):
+                                           reachable_scope=None, additional_filters=()):
     from jinja2 import nodes, TemplateSyntaxError
     from .runtime import _selector_scope, _selector_template_sources
 
@@ -1386,7 +1386,7 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
                                             else ("test", env.tests, missing_tests))
                 if jinja_plugin_allowed is not None and not jinja_plugin_allowed(kind, node.name):
                     return True, {}
-                if node.name not in supported:
+                if node.name not in supported and not (kind == "filter" and node.name in additional_filters):
                     missing.add(node.name)
             if (reachable and isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
                     and node.node.name in ("lookup", "query", "q") and node.args
@@ -2624,7 +2624,8 @@ def _include_import_scope(task, includes):
             templates = [source for value in sources for source, _, _ in _selector_template_sources(value)]
             if controller_scope and any(not _is_literal_include_template(source) for source in templates):
                 raise ValueError("templated imports with dynamic vars files require core linear")
-            portable_scope = _portable_include_scope(current, templates, variables)
+            portable_scope = _portable_include_scope(
+                current, templates, variables, build_selected=includes.compile_selected_vars is not None)
             if portable_scope is None:
                 raise ValueError("static import uses a controller-only template")
             if native_scope and not includes.build_only_selector_names:
@@ -3031,7 +3032,7 @@ def _include_template_variables(task, includes):
     return variables, (role_vars, task_vars, role_params, include_params, extra_vars)
 
 
-def _portable_include_scope(task, sources, variables):
+def _portable_include_scope(task, sources, variables, *, build_selected=False):
     from ansible.errors import AnsibleError
     from ansible.plugins.loader import filter_loader, lookup_loader, test_loader
     from ansible.plugins.lookup import vars as builtin_vars
@@ -3083,6 +3084,9 @@ def _portable_include_scope(task, sources, variables):
         receiver = _selector_vars_key(call.node.node, visible, (), template_variables=scope)
         return isinstance(receiver, str)
 
+    # Core has a pure path_join filter for filenames selected at build time.
+    # Runtime-selected variants still require the standalone filter set.
+    additional_filters = ("path_join", "ansible.builtin.path_join", "ansible.legacy.path_join") if build_selected else ()
     reads = {}
     for source in sources:
         paths = set()
@@ -3091,7 +3095,7 @@ def _portable_include_scope(task, sources, variables):
             vars_lookup_allowed=builtin_lookup, scalar_method_allowed=string_method_allowed)
         if dependencies is None or _vars_filename_controller_requirements(
                 source, dependencies, paths=paths, jinja_plugin_allowed=builtin_jinja_plugin,
-                reachable_scope=variables)[0]:
+                reachable_scope=variables, additional_filters=additional_filters)[0]:
             return None
         for name, path in paths:
             probe = None in path
