@@ -259,9 +259,10 @@ def _legacy_environment_validator(validate, aliases):
 
 
 class _OmitKeyJsonFactCache:
-    """Keep typed omit keys alongside the readable jsonfile projection."""
+    """Keep typed omit facts separate from stock jsonfile facts."""
 
-    _metadata_key = "_ansiroll:typed-omit-facts:v1"
+    _metadata_key = "_ansiroll:typed-omit-facts:v2"
+    _projection_key = "_ansiroll:typed-omit-facts:v1"
 
     def __init__(self, plugin):
         self._plugin = plugin
@@ -270,42 +271,42 @@ class _OmitKeyJsonFactCache:
         return getattr(self._plugin, name)
 
     def set(self, key, value):
-        from ansiroll.runtime import _has_omit_mapping_key, _pack_delegated_value, _public_loop_payload
+        from ansiroll.runtime import _has_omit_mapping_key, _pack_delegated_value
 
         packed = {name: _pack_delegated_value(fact, preserve_scalars=True)
                   for name, fact in value.items() if _has_omit_mapping_key(fact)}
         if not packed:
             return self._plugin.set(key, value)
-        projection = {**value, **{name: _public_loop_payload(value[name]) for name in packed}}
-        projection[self._metadata_key] = packed
-        return self._plugin.set(key, projection)
+        ordinary = {name: fact for name, fact in value.items() if name not in packed}
+        ordinary[self._metadata_key] = packed
+        return self._plugin.set(key, ordinary)
 
     def get(self, key):
-        from ansiroll.runtime import _public_loop_payload, _restore_delegated_mapping_keys, _restore_rescue_scalars
+        from ansiroll.runtime import _restore_delegated_mapping_keys, _restore_rescue_scalars
 
         value = self._plugin.get(key)
-        metadata = value.get(self._metadata_key) if isinstance(value, dict) else None
-        if not isinstance(metadata, dict):
+        if not isinstance(value, dict):
+            return value
+        metadata = value.get(self._metadata_key)
+        if not isinstance(metadata, dict) and not isinstance(value.get(self._projection_key), dict):
             return value
         restored = dict(value)
-        del restored[self._metadata_key]
-        for name, packed in metadata.items():
-            if name not in value or not isinstance(packed, dict):
-                continue
-            try:
-                # Decoding mutates wire containers, including when the
-                # backing cache returns the same snapshot more than once.
-                fact = _restore_rescue_scalars(deepcopy(packed))
-                fact = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
-                projection = json.dumps(_public_loop_payload(fact))
-                current = json.dumps(value[name])
-            except (IndexError, KeyError, TypeError, ValueError):
-                continue
-            # A stock Ansible writer may update the JSON fact while keeping
-            # metadata at the top level. Compare the JSON form so, for
-            # example, a change from 1 to true also invalidates the entry.
-            if current == projection:
-                restored[name] = fact
+        if isinstance(value.get(self._projection_key), dict):
+            # The old format cannot distinguish its own projection from a
+            # stock writer that stored the same value. Keep the ordinary facts.
+            del restored[self._projection_key]
+        if isinstance(metadata, dict):
+            del restored[self._metadata_key]
+            for name, packed in metadata.items():
+                if name in value or not isinstance(packed, dict):
+                    continue  # An explicit stock write always takes precedence.
+                try:
+                    # Decoding mutates the wire containers, so leave the
+                    # backing cache's snapshot intact for subsequent readers.
+                    fact = _restore_rescue_scalars(deepcopy(packed))
+                    restored[name] = _restore_delegated_mapping_keys(fact, packed["mapping_keys"])
+                except (IndexError, KeyError, TypeError, ValueError):
+                    continue
         return restored
 
 
@@ -1426,7 +1427,7 @@ class StrategyModule(StrategyBase):
             if names or metadata:
                 from ansiroll.runtime import (
                     _DEFER_LOOKUP_NAMES,
-                    _OMIT,
+                    _NATIVE_OMIT,
                     _AnsirollUndefined,
                     _captured,
                     _DelegatedTemplateValue,
@@ -1467,7 +1468,7 @@ class StrategyModule(StrategyBase):
                     if "error" in resolved:
                         return _captured(resolved["error"])
                     if [] in resolved.get("omit_paths", ()):
-                        return _OMIT
+                        return _NATIVE_OMIT
                     if "undefined_hint" in resolved:
                         return runtime_marker(resolved["undefined_hint"], missing=True)
                     value = self._restore_play_fallback(
