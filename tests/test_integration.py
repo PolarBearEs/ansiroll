@@ -5857,6 +5857,122 @@ def test_strategy_reports_runtime_created_controller_source_close_error(tmp_path
     assert result == {"error": "could not read controller source %r: mocked close error" % str(source)}
 
 
+def test_strategy_reads_live_archives_only_below_task_source_roots(tmp_path):
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.parsing.vault import VaultLib, VaultSecret
+    from ansiroll.loader import _linked_role_source_patterns
+
+    strategy = _load_strategy_module()
+    root = tmp_path / "playbook"
+    root.mkdir()
+    (root / "nested").mkdir()
+    inside = root / "archive-live.zip"
+    inside.write_bytes(b"inside")
+    unrelated = root / "unrelated.zip"
+    secret = VaultSecret(b"synthetic-test-password")
+    unrelated.write_bytes(VaultLib([("default", secret)]).encrypt(b"unrelated", secret=secret))
+    outside = tmp_path / "archive-outside.zip"
+    outside.write_bytes(b"outside")
+    alias = root / "archive-linked.zip"
+    alias.symlink_to(outside)
+    loader = DataLoader()
+    loader.set_basedir(str(root))
+    loader.set_vault_secrets([("default", secret)])
+    task = SimpleNamespace(_loader=loader, action="unarchive", get_search_path=lambda: [str(root)])
+    read = strategy.StrategyModule._read_controller_source
+    patterns = [pattern for _, pattern in _linked_role_source_patterns(
+        str(tmp_path) + "/{{ directories }}archive-{{ name }}.zip", allow_absolute=True)[1]]
+
+    def read_archive(path, decrypt=True):
+        return read(str(path), role_task=task, archive_decrypt=decrypt, archive_patterns=patterns)
+
+    assert base64.b64decode(read_archive(inside, decrypt=False)["data"]) == b"inside"
+    assert "does not match the task's src" in read_archive(unrelated)["error"]
+    assert "does not match the task's src" in read_archive(root / "nested" / ".." / inside.name)["error"]
+    for path in (outside, alias):
+        result = read_archive(path)
+        assert "outside its task's source directories" in result["error"]
+
+
+@pytest.mark.parametrize("requested_path", ["files/unlisted.zip", "./files/first.zip"])
+@pytest.mark.parametrize("selector", ["loop", "conditional"])
+def test_strategy_denies_archive_outside_exact_paths_before_lookup(monkeypatch, requested_path, selector):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(
+        _vault=SimpleNamespace(secrets=[object()]),
+        path_dwim_relative_stack=lambda *_: pytest.fail("denied archive reached source lookup"),
+    ))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip", "files/second.zip"], "loop_var": "archive_path"}
+    expected = node["loop"]
+    if selector == "conditional":
+        node["args"]["src"] = "{{ 'files/first.zip' if selected else 'files/second.zip' }}"
+        node["loop"] = None
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    patterns = node["_live_archive_source_patterns"]
+    assert patterns == expected
+
+    result = _load_strategy_module().StrategyModule._read_controller_source(
+        requested_path, role_task=task, archive_decrypt=True, archive_patterns=patterns)
+    assert "does not match the task's src" in result["error"]
+
+
+def test_strategy_does_not_schedule_live_archive_for_unresolved_literal_loop_binding(monkeypatch):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "{{ archive_path }}"},
+            "loop": ["files/first.zip"], "loop_var": "{{ selected_loop_variable }}"}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_: False)
+
+    loader._bake_sources(node, task, ".", controller_execution=True)
+
+    assert "_live_archive_source_patterns" not in node
+
+
+def test_strategy_checks_wildcard_archive_spelling_before_source_lookup(monkeypatch):
+    from ansible.errors import AnsibleError
+    from ansiroll import loader
+
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "./archives/{{ name }}.zip"}}
+    requested = []
+
+    def lookup_source(search_path, subdir, path):
+        requested.append(path)
+        raise AnsibleError("mock source is absent")
+
+    task = SimpleNamespace(
+        _loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()]), path_dwim_relative_stack=lookup_source),
+        action="unarchive", get_search_path=lambda: [],
+    )
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    read = _load_strategy_module().StrategyModule._read_controller_source
+    for path in ("./archives/fixture.zip", "archives/fixture.zip"):
+        assert "error" in read(path, role_task=task, archive_decrypt=False,
+                               archive_patterns=node["_live_archive_source_patterns"])
+    assert requested == ["./archives/fixture.zip"]
+
+
+@pytest.mark.parametrize(("index_var", "loop", "expected"), [
+    ("archive_index", ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ({"__ansiroll_unsafe__": "archive_index"}, ["first", "second"], ["archives/0.zip", "archives/1.zip"]),
+    ("{{ index_name }}", ["first", "second"], None),
+    ("archive_index", "{{ entries }}", None),
+])
+def test_strategy_live_archive_policy_uses_only_known_loop_indices(monkeypatch, index_var, loop, expected):
+    from ansiroll import loader
+
+    task = SimpleNamespace(_loader=SimpleNamespace(_vault=SimpleNamespace(secrets=[object()])))
+    node = {"action": "ansible.builtin.unarchive", "args": {"src": "archives/{{ archive_index }}.zip"},
+            "loop": loop, "loop_var": "item", "index_var": index_var}
+    monkeypatch.setattr(loader, "_bake_search_tree", lambda *_, **__: False)
+    loader._bake_sources(node, task, ".", controller_execution=True)
+    assert node.get("_live_archive_source_patterns") == expected
+
+
 @pytest.mark.parametrize("action", ["copy", "template"])
 def test_strategy_preserves_runtime_created_source_mode(tmp_path, action):
     delegation = "      delegate_to: localhost" if action == "template" else ""
