@@ -1108,6 +1108,8 @@ def _trust_set_fact_value(value):
 # merges include params after the nonpersistent fact cache).
 _HIGH_VARS_KEY = "__ansiroll_high_vars__"
 _INCLUDE_PARAMS_KEY = "__ansiroll_include_params__"
+# Callback-only state carried through included scopes.
+_INCLUDE_PRIVATE_NEIGHBORS = object()
 _RESCUE_FACT_NAMES = frozenset(("ansible_failed_task", "ansible_failed_result"))
 
 # Core 2.21 imports these fields from action output into its structured result.
@@ -5430,6 +5432,7 @@ class Runtime:
         for o in overlays:
             if o:
                 d.update(o)
+        d.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         self._pin_magic_vars(d)
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
@@ -5691,10 +5694,10 @@ class Runtime:
         self.stats[bucket] = self.stats.get(bucket, 0) + 1
 
     def emit(self, node, status, result, item=None, ignored=False, is_item=False, name=None, no_log=None,
-             *, loop_item=None, loop_label=_NO_LOOP_LABEL):
+             *, loop_item=None, loop_label=_NO_LOOP_LABEL, callback_result=None):
         # Reporting only; recap tallies are applied explicitly by the caller so
         # rescued/ignored/loop semantics match Ansible.
-        emitted_result = _result_with_module_fields(result)
+        emitted_result = _result_with_module_fields(result if callback_result is None else callback_result)
         include_register = None
         native_text = (_LegacyNativeText if _legacy_templating()
                        and (self.vars.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True
@@ -5728,7 +5731,7 @@ class Runtime:
                     if extended is not None:
                         emitted_result = {**result, "ansible_loop": _public_loop_metadata(extended)}
                 else:
-                    emitted_result = _public_loop_result(result)
+                    emitted_result = _public_loop_result(emitted_result)
             if _contains_typed_mapping_keys((emitted_result, item)):
                 emitted_result = _public_loop_payload(emitted_result)
                 item = _public_loop_payload(item) if item is not None else None
@@ -6230,7 +6233,7 @@ class Runtime:
         ignore_loop = False
         failed_items_ignored = True
         legacy_failure = None
-        legacy_label_failure = False
+        legacy_diagnostic = None
         unified_results = _core_at_least(2, 21)
         for i, item in enumerate(items if looped else [None]):
             if not looped:
@@ -6312,7 +6315,7 @@ class Runtime:
                         label_diagnostic = ("msg", message)
                     else:
                         legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
-                        legacy_label_failure = True
+                        legacy_diagnostic = "label"
                         break
             label_fields = {"_ansible_item_label": label} if valid_label and register_include_args else {}
             stop = False
@@ -6325,10 +6328,12 @@ class Runtime:
                 try:
                     stop = self.when(node["loop_break_when"], break_ctx, keyword="break_when")
                 except ConditionalError as ex:
-                    if not unified_results:
-                        legacy_failure = ({"failed": True, "changed": False, "msg": str(ex)}, ignored, item_no_log)
-                        break
                     break_diagnostic = str(ex)
+                    if not unified_results:
+                        legacy_failure = ({"failed": True, "changed": False, "msg": break_diagnostic},
+                                          ignored, item_no_log)
+                        legacy_diagnostic = "break_when"
+                        break
                     result.update(failed=True, break_when_result=break_diagnostic)
                     stop = True
                 else:
@@ -6361,13 +6366,17 @@ class Runtime:
                 break
 
         failure = None
+        private_neighbors = overlay.get(_INCLUDE_PRIVATE_NEIGHBORS, False)
         if looped:
+            callback_result = None
             aggregate_no_log = any(hidden for _, _, _, hidden in results)
             checked_items = len(results) + int(legacy_failure is not None)
             unchecked_items = checked_items < len(items) and node.get("no_log") not in (None, False)
-            hide_labels = (label_source and (metadata_flags[0] or carries_register)
-                           and (aggregate_no_log or unchecked_items))
+            if (metadata_flags[0] or carries_register) and (aggregate_no_log or unchecked_items):
+                private_neighbors = True
+            hide_labels = label_source and private_neighbors
             hidden_error = "Failed to template loop_control label: details censored due to no_log"
+            hidden_break_error = "Failed to evaluate break_when: details censored due to no_log"
             if hide_labels:
                 # Formatting and filter diagnostics can erase a neighboring
                 # item's provenance. Keep child labels and mask callback output.
@@ -6378,7 +6387,7 @@ class Runtime:
                 if hidden:
                     continue
                 if hide_labels and break_error is not None and presentation.get("break_when_result") is break_error:
-                    presentation["break_when_result"] = "Failed to evaluate break_when: details censored due to no_log"
+                    presentation["break_when_result"] = hidden_break_error
                 if diagnostic is None:
                     continue
                 field, message = diagnostic
@@ -6393,8 +6402,9 @@ class Runtime:
             if legacy_failure is not None:
                 aggregate, ignored, failed_no_log = legacy_failure
                 aggregate_no_log = aggregate_no_log or failed_no_log
-                if hide_labels and legacy_label_failure:
-                    aggregate["msg"] = hidden_error
+                if hide_labels and legacy_diagnostic:
+                    message = hidden_break_error if legacy_diagnostic == "break_when" else hidden_error
+                    callback_result = {**aggregate, "msg": message}
                 selected.clear()
                 status = _status_of(aggregate)
             else:
@@ -6425,7 +6435,8 @@ class Runtime:
             self._store_register(node, aggregate)
             report_no_log = aggregate_no_log or bool(hide_labels and label_diagnostics)
             if status != "ok":
-                self.emit(node, status, aggregate, ignored=ignored, name=name, no_log=report_no_log)
+                self.emit(node, status, aggregate, ignored=ignored, name=name,
+                          no_log=report_no_log, callback_result=callback_result)
             if status == "failed":
                 if ignored:
                     self._tally("ok")
@@ -6450,6 +6461,8 @@ class Runtime:
                                         defer=_core_at_least(2, 19))
             params.update(loop_vars)
             scope = _with_high_vars(body_overlay, params)
+            if private_neighbors:
+                scope[_INCLUDE_PRIVATE_NEIGHBORS] = True
             if apply_flags:
                 scope[_INCLUDE_APPLY_FLAGS] = {**(overlay.get(_INCLUDE_APPLY_FLAGS) or {}), **apply_flags}
             # Handlers execute later, so retain the expressions as well as
@@ -6868,6 +6881,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(role_vars)
         ctx.update(overlay)
+        ctx.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         higher_vars = self._layered_ctx({}, overlay, task.get("role_params"))
         if task.get("type") == "include":
             higher_vars.update(task.get("include_params", task.get("vars")) or {})
@@ -9133,6 +9147,7 @@ class Runtime:
         ctx.update(self._task_host_vars())
         ctx.update(handler.get("role_vars") or {})
         ctx.update(scope)
+        ctx.pop(_INCLUDE_PRIVATE_NEIGHBORS, None)
         higher = self._layered_ctx({}, role_params=handler.get("role_params"))
         if block_vars:
             scoped = self.template_vars(block_vars, ctx, higher_vars=higher)
