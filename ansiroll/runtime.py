@@ -6177,25 +6177,19 @@ class Runtime:
                 skipped = all(outcome.get("skipped") for _, outcome, _, _ in results)
                 aggregate = {"changed": False,
                              "results": [reported for _, _, reported, _ in results]}
-                # Preserve the existing register handling for all-skipped loops.
-                if failed or unified_results or skipped:
+                reports_skipped = _core_at_least(2, 11)
+                if failed or unified_results:
                     aggregate["failed"] = failed
                 if failed:
                     aggregate["msg"] = "One or more items failed"
-                elif skipped and _core_at_least(2, 11):
+                elif skipped and reports_skipped:
                     aggregate.update(skipped=True, msg="All items skipped")
-                    if _core_at_least(2, 11) and not _core_at_least(2, 21):
-                        del aggregate["failed"]
                 else:
                     aggregate["msg"] = "All items completed"
-                    if skipped:
-                        # 2.10's callback counts an all-skipped loop even though
-                        # the executor omits the aggregate skip and failure flags.
-                        del aggregate["failed"]
+                # Core 2.10 counts an all-skipped loop even without a register flag.
                 status = "skipped" if skipped and not failed else _status_of(aggregate)
-                ignored = ignore_loop if _core_at_least(2, 21) else failed_items_ignored
-                # Core 2.11 through 2.20 includes the flag even when it is false.
-                if not skipped and _core_at_least(2, 11) and not _core_at_least(2, 21):
+                ignored = ignore_loop if unified_results else failed_items_ignored
+                if not skipped and reports_skipped and not unified_results:
                     aggregate["skipped"] = False
                 for item, outcome, reported, item_no_log in results:
                     item_status = _status_of(outcome)
