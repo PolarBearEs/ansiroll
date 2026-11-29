@@ -499,9 +499,10 @@ def _capture_setup_plugin_config(play, requests, variables):
         try:
             values = plugin.run([term], variables=variables, plugin_type=plugin_type, plugin_name=plugin_name,
                                 show_origin=with_origin, on_missing="skip")
-        except AnsibleError:
-            continue
-        entry = (values[0] if with_origin else [values[0], None]) if values else None
+        except AnsibleError as error:
+            entry = {"error": str(error)}
+        else:
+            entry = (values[0] if with_origin else [values[0], None]) if values else None
         captured.setdefault(plugin_type, {}).setdefault(plugin_name, {})[term] = entry
     return captured
 
@@ -611,18 +612,19 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                 alias = call.args[0].value
                 plugin = _setup_builtin_lookup(alias)
                 if plugin in lookups:
-                    if plugin == "config" and any(
-                            option.key in ("plugin_type", "plugin_name") for option in call.kwargs):
+                    if plugin == "config" and _core_version() >= (2, 12):
                         options = {option.key: option.value for option in call.kwargs}
                         plugin_type = options.get("plugin_type")
                         plugin_name = options.get("plugin_name")
-                        if ("plugin_config" in lookups and isinstance(plugin_type, nodes.Const)
-                                and isinstance(plugin_type.value, str) and isinstance(plugin_name, nodes.Const)
-                                and isinstance(plugin_name.value, str)):
-                            lookups["plugin_config"].update(
-                                (plugin_type.value, plugin_name.value, arg.value) for arg in call.args[1:]
-                                if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
-                        continue
+                        if any(option is not None and (not isinstance(option, nodes.Const) or option.value)
+                               for option in (plugin_type, plugin_name)):
+                            if ("plugin_config" in lookups and isinstance(plugin_type, nodes.Const)
+                                    and isinstance(plugin_type.value, str) and isinstance(plugin_name, nodes.Const)
+                                    and isinstance(plugin_name.value, str)):
+                                lookups["plugin_config"].update(
+                                    (plugin_type.value, plugin_name.value, arg.value) for arg in call.args[1:]
+                                    if isinstance(arg, nodes.Const) and isinstance(arg.value, str))
+                            continue
                     terms = lookups[plugin].setdefault(alias, set()) if plugin == "file" else lookups[plugin]
                     terms.update(arg.value for arg in call.args[1:]
                                  if isinstance(arg, nodes.Const) and isinstance(arg.value, str))

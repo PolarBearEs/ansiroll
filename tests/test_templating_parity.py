@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+from textwrap import indent
 
 import pytest
 
@@ -846,6 +847,42 @@ def test_legacy_setup_env_undefined_default_raises_before_comparison(tmp_path, m
     assert recap[3] == ("1" if fail_on_undefined else "0")
 
 
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup eagerly renders unrelated defaults")
+def test_legacy_setup_captures_global_config_when_plugin_scope_is_inactive(tmp_path):
+    scope = ("plugin_type='shell', plugin_name='sh'" if LEGACY_SETUP
+             else "plugin_type=none, plugin_name=none")
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    COPY_ACTION:
+      content: >-
+        {{ 'valid' if query('config', 'DEFAULT_FORKS', SCOPE)[0] is number
+           else missing | mandatory }}
+  tasks: []
+""".replace("COPY_ACTION", "copy" if LEGACY_SETUP else "ansible.builtin.copy").replace("SCOPE", scope))
+    assert recap[3] == "0"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with plugin-scoped config")
+@pytest.mark.parametrize("plugin_scope,failures", [
+    ("plugin_type='shell', plugin_name='ansiroll_missing_shell_fixture'", "0"),
+    ("plugin_type='shell'", "1"),
+])
+def test_legacy_setup_replays_scoped_config_error_policy(tmp_path, plugin_scope, failures):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  module_defaults:
+    ansible.builtin.copy:
+      content: >-
+        {{ 'valid' if query('config', 'remote_tmp', SCOPE, errors='ignore') == []
+           else missing | mandatory }}
+  tasks: []
+""".replace("SCOPE", plugin_scope))
+    assert recap[3] == failures
+
+
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup lookup return shapes")
 def test_legacy_setup_preserves_local_lookup_results(tmp_path):
     _, recap = _assert_parity(tmp_path, """
@@ -1121,6 +1158,21 @@ def test_legacy_setup_vars_lookup_stops_at_the_first_undefined_value(tmp_path, e
     _, standalone = _ansiroll(path, tmp_path)
     assert native[3] == failure
     assert standalone == native
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING or LEGACY_SETUP, reason="legacy setup with validated config options")
+def test_legacy_setup_vars_lookup_cannot_suppress_invalid_config_options(tmp_path):
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_subset: ['!all', '!min', distribution]
+  vars:
+    bad_config: "{{ lookup('config', 'DEFAULT_JINJA2_NATIVE', on_missing='bogus') }}"
+  module_defaults:
+    ansible.builtin.copy:
+      content: "{{ query('vars', 'bad_config', errors='ignore') | length }}"
+  tasks: []
+""")
+    assert recap[3] == "1"
 
 
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core eagerly loads setup defaults")
@@ -2429,6 +2481,273 @@ def test_delegated_template_alias_uses_file_text_mode(tmp_path, monkeypatch):
     output.unlink()
     assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == expected
     assert output.read_text() == expected_text
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible resolves collection members lazily")
+@pytest.mark.parametrize("scope", ["play", "task"])
+@pytest.mark.parametrize(("expression", "expected_text"), [
+    ("alias.available", "value=ready\n"),
+    ("alias.missing", None),
+    ("alias.missing | default('fallback')", "value=fallback\n"),
+    ("alias.values() | first", None),
+    ("alias.items() | first", None),
+    ("alias | string", None),
+    ("alias ~ ''", None),
+    ("alias | pprint", None),
+    ("alias.values() | pprint", None),
+    ("alias.items() | pprint", None),
+    ("alias.values() | default('fallback')", "value=fallback\n"),
+    ("alias.items() | default('fallback')", "value=fallback\n"),
+])
+def test_delegated_template_resolves_only_read_alias_members(tmp_path, scope, expression, expected_text):
+    definitions = """vars:
+  alias: "{{ payload }}"
+  payload:
+    available: ready
+    missing: "{{ absent_value }}"
+"""
+    play_vars = indent(definitions, "  ") if scope == "play" else ""
+    task_vars = indent(definitions, "      ") if scope == "task" else ""
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+""" + play_vars + """  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""" + task_vars, {"sample.j2": "value={{ " + expression + " }}\n"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == ("1" if expected_text is None else "0")
+    expected_text = expected_text or "existing\n"
+    assert output.read_text() == expected_text
+    if expression in ("alias.available", "alias.missing"):
+        output.write_text("existing\n")
+        assert _ansiroll(path, tmp_path) == native
+        assert output.read_text() == expected_text
+    output.write_text("existing\n")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected_text
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
+def test_delegated_template_does_not_write_omit_alias(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      vars:
+        alias: "{{ omit }}"
+""", {"sample.j2": "{{ alias }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "existing\n"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1] == native[1]
+    assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern delegated aliases defer undefined members")
+@pytest.mark.parametrize("expression", ["alias | list | string", "alias[:] ~ ''"])
+def test_delegated_template_validates_explicit_list_stringification(tmp_path, expression):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload: [ready, "{{ absent_value }}"]
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    output.write_text("existing\n")
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "1"
+    assert output.read_text() == "existing\n"
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "existing\n"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file stringification validates its inputs")
+@pytest.mark.parametrize(("expression", "expected"), [
+    ("[missing] | string | default('fallback')", "fallback"),
+    ("(1, 2) | string", "(1, 2)"),
+    ("[(1, 2)] | string", "[(1, 2)]"),
+    ("(1, 2) ~ ''", "(1, 2)"),
+])
+def test_delegated_template_explicit_stringification(tmp_path, expression, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ " + expression + " }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file rendering can default undefined mapping views")
+@pytest.mark.parametrize("method", ["items", "values"])
+def test_delegated_template_can_default_an_agent_mapping_view(tmp_path, method):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload.METHOD() }}"
+    payload:
+      available: ready
+      missing: "{{ absent_value }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""".replace("METHOD", method), {"sample.j2": "{{ alias | default('fixture') }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert native[1][3] == "0"
+    assert output.read_text() == "fixture"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "fixture"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern file views propagate deferred markers")
+@pytest.mark.parametrize("fallback", [False, True])
+def test_delegated_template_can_default_after_first_mapping_value(tmp_path, fallback):
+    source = "{{ alias.values() | first" + (" | default('fixture')" if fallback else "") + " }}"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      missing: "{{ absent_value }}"
+      available: ready
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    output.write_text("original")
+    native = _ansible(path, tmp_path)
+    expected = "fixture" if fallback else "original"
+    assert output.read_text() == expected
+    output.write_text("original")
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Ansible has a typed omit value")
+@pytest.mark.parametrize(("source", "expected"), [
+    ("{{ alias }}", "{'available': 'ready'}"),
+    (" {{ alias }}", " {'available': 'ready'}"),
+    ("{{ alias }}\n\n", "{'available': 'ready'}\n\n"),
+    ("{{ alias.values() | list }}", "['ready']"),
+    (" {{ alias | string }}", " {'available': 'ready', 'omitted': <<Omit>>}"),
+    ("{{ alias ~ '' }}", "{'available': 'ready', 'omitted': <<Omit>>}"),
+])
+def test_delegated_template_handles_nested_omit(tmp_path, source, expected):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    alias: "{{ payload }}"
+    payload:
+      available: ready
+      omitted: "{{ omit }}"
+  tasks:
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": source})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == expected
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="ordinary task alias deferral requires modern Ansible")
+def test_delegated_template_resolves_alias_in_file_context(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - template:
+        src: "{{ stamp }}.j2"
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      vars:
+        stamp: "{{ lookup('fixture_counter') }}"
+""", {
+        "1.j2": "{{ stamp }}",
+        "lookup_plugins/fixture_counter.py": """
+try:
+    from ansible.plugins.lookup import LookupBase
+except ImportError:
+    class LookupBase:
+        def __init__(self, **kwargs):
+            pass
+
+class LookupModule(LookupBase):
+    count = 0
+
+    def run(self, terms, variables=None, **kwargs):
+        type(self).count += 1
+        return [str(type(self).count)]
+""",
+    })
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    expected = output.read_text()
+    assert expected == "2"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="ordinary task alias deferral requires modern Ansible")
+def test_delegated_template_preserves_current_host_task_bindings(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        source: inventory
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+      when: hostvars[inventory_hostname].alias == 'INVENTORY'
+      vars:
+        alias: "{{ source | upper }}"
+        labels: [first, second]
+""", {"sample.j2": "{{ hostvars[inventory_hostname].alias }}\n"
+                   "{{ hostvars[inventory_hostname].labels | join(',') }}\n"})
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")[1][3] == "0"
+    assert (tmp_path / "rendered.txt").read_text() == "INVENTORY\nfirst,second\n"
 
 
 @pytest.mark.parametrize("src", ["sites/app.j2", "sites/{{ site }}.j2"])
