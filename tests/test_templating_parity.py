@@ -1695,6 +1695,31 @@ def test_file_lookup_with_null_strip_options(tmp_path):
     assert messages == [expected_null, contents]
 
 
+@pytest.mark.parametrize(("option", "value"), [("lstrip", "[]"), ("rstrip", "{enabled: true}")])
+def test_file_lookup_with_container_strip_options(tmp_path, option, value):
+    contents = " \tpayload \t\n"
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    strip_option: VALUE
+  tasks:
+    - debug:
+        msg: "{{ lookup('file', playbook_dir ~ '/data.txt', OPTION=strip_option) }}"
+""".replace("VALUE", value).replace("OPTION", option), {"data.txt": contents})
+    native, compiled = _ansible(path, tmp_path, raw=True), _ansiroll(path, tmp_path, raw=True)
+
+    if not LEGACY_SETUP and not MODERN_TEMPLATING:
+        for result in (native, compiled):
+            assert result.returncode != 0, result.stdout + result.stderr
+            assert "unhashable type" in result.stdout + result.stderr
+    else:
+        expected = contents.rstrip() if option == "lstrip" or LEGACY_SETUP else contents
+        for result in (native, compiled):
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert _summary(result.stdout, result.stderr)[0] == [expected]
+
+
 def test_delegated_template_does_not_run_unused_block_lookups(tmp_path):
     marker = tmp_path / "lookup-marker"
     playbook = _write(tmp_path, """

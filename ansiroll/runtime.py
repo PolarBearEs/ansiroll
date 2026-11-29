@@ -1455,7 +1455,7 @@ _BOOLEANS_TRUE = frozenset(("y", "yes", "on", "1", "true", "t", 1))
 _BOOLEANS_FALSE = frozenset(("n", "no", "off", "0", "false", "f", 0))
 
 
-def _boolean(value, strict=False):
+def _boolean(value, strict=False, *, reject_unhashable=False):
     """Keyword/action-arg coercion: ansible.module_utils.parsing.convert_bool
     .boolean, which (unlike the `bool` filter) also accepts y/t and n/f."""
     if isinstance(value, bool):
@@ -1470,6 +1470,8 @@ def _boolean(value, strict=False):
         if not strict or value in _BOOLEANS_FALSE:
             return False
     except TypeError:
+        if reject_unhashable:
+            raise
         if not strict:
             return False
     raise TypeError("Invalid boolean value")
@@ -2045,8 +2047,10 @@ def _lookup_values(name, args, kwargs, ctx=None):
         rstrip = kwargs.get("rstrip", True)
         # Core 2.12 began treating these as typed lookup options.
         if _core_at_least(2, 12):
-            lstrip = _boolean(lstrip)
-            rstrip = _boolean(rstrip)
+            # Core 2.19's non-strict conversion accepts unhashable values.
+            reject_unhashable = not _core_at_least(2, 19)
+            lstrip = _boolean(lstrip, reject_unhashable=reject_unhashable)
+            rstrip = _boolean(rstrip, reject_unhashable=reject_unhashable)
         if setup_lookups is not None:
             files = setup_lookups.get("file", {}).get(qualified_name, {})
             for term in map(str, args):
