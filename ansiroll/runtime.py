@@ -2180,7 +2180,7 @@ def _setup_lookup_error_mode(value):
     return value if isinstance(value, str) and value in ("ignore", "warn") else "strict"
 
 
-def _recover_legacy_lookup_error(ctx, name, kwargs, error):
+def _recover_legacy_lookup_error(ctx, name, kwargs, error, *, strict_error=_SetupLookupError):
     if _LEGACY_SETUP_TEMPLATE not in ctx:
         return False
     if isinstance(error, (jinja2.UndefinedError, _SetupLookupError)):
@@ -2190,7 +2190,7 @@ def _recover_legacy_lookup_error(ctx, name, kwargs, error):
     if mode == "warn":
         _warn_setup_template(ctx, message)
     elif mode != "ignore":
-        raise _SetupLookupError(message) from error
+        raise strict_error(message) from error
     return True
 
 
@@ -2242,6 +2242,8 @@ def _lookup_values(name, args, kwargs, ctx=None):
             raise ValueError("setup requires an uncaptured controller %s value; pass the option's input through "
                              "extra vars or select the vars file at compile time" % name)
     if name == "vars":
+        legacy_setup = _LEGACY_SETUP_TEMPLATE in ctx
+        has_default = "default" in kwargs and (not legacy_setup or kwargs["default"] is not None)
         vals = []
         for a in args:
             key = str(a)
@@ -2251,11 +2253,11 @@ def _lookup_values(name, args, kwargs, ctx=None):
                 if not _is_undef(value):
                     vals.append(value)
                     continue
-            if "default" in kwargs:
+            if has_default:
                 vals.append(kwargs["default"])
             else:
                 message = "lookup vars: no variable named %r" % key
-                if _LEGACY_SETUP_TEMPLATE in ctx:
+                if legacy_setup:
                     raise _SetupLookupUndefined(message)
                 raise jinja2.UndefinedError(message)
         return vals
@@ -2349,10 +2351,15 @@ def _lookup_values(name, args, kwargs, ctx=None):
                     elif mode != "ignore":
                         if _legacy_templating():
                             raise _SetupFileLookupError(message)
-                        raise _SetupLookupError(message)
+                        raise ValueError(message)
                     return None
                 if term not in files:
-                    raise _SetupLookupError("setup requires an uncaptured controller file %r" % term)
+                    message = "setup requires an uncaptured controller file %r" % term
+                    if _legacy_templating() and mode == "strict":
+                        raise _SetupLookupError(message)
+                    # A discarded result can stay unevaluated, but its use
+                    # still requires a controller-confirmed value or failure.
+                    raise ValueError(message)
                 value = files[term]
                 if lstrip:
                     value = value.lstrip()
@@ -4873,10 +4880,11 @@ class _Templater:
         if qualified_name.rsplit(".", 1)[-1] != "vars" or not isinstance(ctx, dict):
             return ctx
         view = dict(ctx)
+        has_default = kwargs.get("default") is not None
         for term in terms:
             key = str(term)
             if key not in ctx:
-                if legacy_setup and "default" not in kwargs:
+                if legacy_setup and not has_default:
                     break
                 continue
             if key.startswith("__ansiroll"):
@@ -4903,7 +4911,7 @@ class _Templater:
                 if not legacy_setup:
                     raise
                 view.pop(key, None)
-                if "default" not in kwargs:
+                if not has_default:
                     break
                 continue
             view[key] = _LookupHostVars(value) if key == "hostvars" and isinstance(value, _LazyTplDict) else value
@@ -5060,9 +5068,15 @@ class _Templater:
             except _SetupLookupError:
                 raise
             except Exception as e:
-                if setup_alias is not None and _core_at_least(2, 19):
-                    return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
-                if _recover_legacy_lookup_error(self._current_ctx, name, kwargs, e):
+                strict_error = _SetupLookupError
+                if setup_alias is not None:
+                    if _core_at_least(2, 19):
+                        if _setup_lookup_error_mode(kwargs.get("errors")) == "strict":
+                            return _captured("lookup plugin %r failed: %s" % (setup_alias, e))
+                        return _setup_lookup_error(self._current_ctx, setup_alias, kwargs, str(e))
+                    if not isinstance(e, _FileLookupOptionError):
+                        strict_error = _SetupFileLookupError
+                if _recover_legacy_lookup_error(self._current_ctx, name, kwargs, e, strict_error=strict_error):
                     return None
                 return _captured("lookup plugin '%s' failed: %s" % (name, e))
         if name in self._lookup_errors:

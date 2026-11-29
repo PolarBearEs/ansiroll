@@ -1126,11 +1126,12 @@ def test_legacy_setup_deduplicates_file_warnings_across_lookup_aliases(tmp_path)
                for line in proc.stderr.splitlines()) == 1
 
 
-@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup evaluates discarded file lookups")
 @pytest.mark.parametrize(("lookup", "term", "errors", "branch"), [
     pytest.param("lookup", '"missing-fact-path.txt"', None, "true", id="default-strict"),
     pytest.param("query", '"missing-fact-path.txt"', "strict", "true", id="explicit-strict"),
     pytest.param("q", "path_name | lower", None, "true", id="uncaptured-strict"),
+    pytest.param("q", "path_name | lower", "ignore", "true", id="uncaptured-ignore"),
+    pytest.param("lookup", "path_name | lower", "warn", "true", id="uncaptured-warn"),
     pytest.param("q", '"missing-fact-path.txt"', "ignore", "true", id="ignore"),
     pytest.param("lookup", '"missing-fact-path.txt"', "warn", "true", id="warn"),
     pytest.param("lookup", '"missing-fact-path.txt"', None, "false", id="unused-branch"),
@@ -1153,7 +1154,7 @@ def test_implicit_setup_discarded_file_lookup(tmp_path, lookup, term, errors, br
     - debug: {msg: gathered}
 """.replace("SETUP_ACTION", "setup" if LEGACY_SETUP else "ansible.builtin.setup").replace(
         "FACT_PATH_EXPRESSION", json.dumps(source)))
-    failed = branch == "true" and errors in (None, "strict")
+    failed = not MODERN_TEMPLATING and branch == "true" and errors in (None, "strict")
     assert recap[3] == ("1" if failed else "0")
     assert messages == ([] if failed else ["gathered"])
 
@@ -1217,6 +1218,7 @@ def test_legacy_setup_vars_lookup_resolves_magic_mapping(tmp_path):
 @pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy setup validates unrelated lookup results")
 @pytest.mark.parametrize(("expression", "failure"), [
     ("{{ query('vars', 'absent', 'bad', errors='ignore') | length }}", "1"),
+    ("{{ query('vars', 'absent', 'bad', default=none, errors='ignore') | length }}", "1"),
     ("{{ 'ok' if query('vars', 'payload', default='fallback') == ['fallback'] else other_missing }}", "0"),
 ])
 def test_legacy_setup_vars_lookup_stops_at_the_first_undefined_value(tmp_path, expression, failure):
@@ -1320,9 +1322,12 @@ class LookupModule(LookupBase):
     assert "synthetic private contents" not in result.stdout
 
 
-@pytest.mark.parametrize("mode", ["success", "ignore", "warn", "strict"])
+@pytest.mark.parametrize("mode", ["success", "ignore", "warn", "strict", "enclosing-ignore", "enclosing-warn"])
 def test_setup_replays_a_baked_file_lookup_override(tmp_path, mode):
-    if mode != "success" and not MODERN_TEMPLATING:
+    enclosing = mode.startswith("enclosing-")
+    if enclosing and MODERN_TEMPLATING:
+        pytest.skip("legacy setup evaluates enclosing vars lookups eagerly")
+    if mode != "success" and not enclosing and not MODERN_TEMPLATING:
         pytest.skip("modern setup lookup error modes")
     expressions = {
         "success": "query('file', 'fixture-lookup.txt') | first",
@@ -1330,7 +1335,11 @@ def test_setup_replays_a_baked_file_lookup_override(tmp_path, mode):
         "warn": "'ansible_distribution' if lookup('file', 'fixture-error.txt', errors='warn') is none else missing | mandatory",
         "strict": "'ansible_distribution' if lookup('file', 'fixture-error.txt') is none else missing | mandatory",
     }
-    expression = expressions[mode]
+    if enclosing:
+        expression = ("'ansible_distribution' if query('vars', 'file_alias', errors='%s') == [] "
+                      "else missing | mandatory" % mode.split("-", 1)[1])
+    else:
+        expression = expressions[mode]
     if not LEGACY_SETUP:
         expression = "[" + expression + "]"
     files = {"lookup_plugins/file.py": """
@@ -1349,6 +1358,8 @@ class LookupModule(LookupBase):
     path = _write(tmp_path, """
 - hosts: localhost
   gather_subset: ['!all', '!min', distribution]
+  vars:
+    file_alias: "{{ lookup('file', 'fixture-error.txt') }}"
   module_defaults:
     SETUP_ACTION:
       filter: "{{ EXPRESSION }}"
