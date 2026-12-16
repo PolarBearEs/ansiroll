@@ -560,17 +560,20 @@ def _selector_scope(expression, variables, *, retain_mutable=False):
     return bindings, unreachable, calls, closure_reads, closure_nodes
 
 
-def _is_literal_vars_lookup(call):
-    """Whether selector analysis can enumerate every variable read by a lookup."""
+def _is_literal_vars_lookup(call, *, dynamic=False):
+    """Whether selector analysis can enumerate every variable read by a lookup.
+
+    With ``dynamic``, the terms can be computed and the caller must resolve them.
+    """
     nodes = jinja2.nodes
     return (
         isinstance(call.node, nodes.Name) and call.node.name in ("lookup", "query", "q")
         and call.dyn_args is None and call.dyn_kwargs is None and call.args
         and isinstance(call.args[0], nodes.Const)
         and call.args[0].value in ("vars", "ansible.builtin.vars", "ansible.legacy.vars")
-        and all(isinstance(arg, nodes.Const) and isinstance(arg.value, str)
-                and not _looks_templated(arg.value) and "{#" not in arg.value
-                for arg in call.args[1:])
+        and (dynamic or all(isinstance(arg, nodes.Const) and isinstance(arg.value, str)
+                            and not _looks_templated(arg.value) and "{#" not in arg.value
+                            for arg in call.args[1:]))
     )
 
 
@@ -872,6 +875,10 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
         index = resolve(node.arg)
         if isinstance(value, (str, list)) and isinstance(index, int) and -len(value) <= index < len(value):
             return value[index]
+        if isinstance(value, dict) and isinstance(index, (str, int)) and dict.__contains__(value, index):
+            member = dict.__getitem__(value, index)
+            if not _looks_templated(member) or isinstance(member, _NO_TEMPLATE):
+                return member
     if isinstance(node, jinja2.nodes.Filter) and node.name in ("default", "d"):
         arguments = _selector_default_arguments(node)
         if arguments is None:
