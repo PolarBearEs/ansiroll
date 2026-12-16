@@ -56,6 +56,8 @@ _FOOTER = '''
 
 if __name__ == "__main__":
     import sys as _sys
+    if _legacy_templating():
+        _STANDALONE_LEGACY_OMIT = _OMIT = _Omit("__omit_place_holder__" + os.urandom(20).hex())
     _host = globals().get("_INJECTED_HOST") or os.environ.get("ANSIROLL_HOST", _ANSIROLL_HOST)
     _host_vars = {"inventory_hostname": _mark_unsafe(_host)}
     _host_vars.update(_BAKED_GROUP_VARS)
@@ -115,6 +117,11 @@ def compile_playbook(playbook_path, python_interpreter="/usr/bin/python3",
                      tree_shake=False, freeze_playbook_vars=False,
                      freeze_vars=None, on_playbook_open=None):
     """Parse, embed modules, and return (source_text, manifest_dict)."""
+    from .runtime import _legacy_templating
+
+    if _legacy_templating() and extra_vars and "omit" in extra_vars:
+        # The generated omit marker takes precedence over an authored value.
+        extra_vars = {name: value for name, value in extra_vars.items() if name != "omit"}
     plays, actions = parse_playbook(playbook_path, vault_password_file=vault_password_file,
                                    extra_vars=extra_vars, on_playbook_open=on_playbook_open)
     for play in plays:
@@ -324,6 +331,8 @@ def _resolve_frozen_vars(plays, group_vars, extra_vars,
     skipped = {}
     frozen = {}
     shadowed = _shadowed_var_names(plays)
+    if _legacy_templating():
+        shadowed.add("omit")
     runtime_context = _RUNTIME_INVENTORY_NAMES - extra_vars.keys()
 
     def is_shadowed(name):
@@ -440,7 +449,7 @@ def _condition_value(condition, variables, templater):
     try:
         from jinja2 import meta as jinja_meta
         source = str(condition) if trusted else "{{ (%s) }}" % condition
-        parsed = templater.env.parse(source)
+        parsed = templater.parse_inline(source) if trusted else templater.env.parse(source)
         # Jinja's undeclared-variable scan compiles and can fold constant
         # filter operands in this AST. Check for runtime filters first.
         if _uses_nondeterministic_filter(parsed):
@@ -530,8 +539,9 @@ def _runtime_dependent(value, variables, env, _seen=None):
     if not isinstance(value, str) or ("{{" not in value and "{%" not in value):
         return False
     from jinja2 import nodes
+    from .runtime import _escape_inline_backslashes
     try:
-        parsed = env.parse(value)
+        parsed = env.parse(_escape_inline_backslashes(value, env))
     except Exception:
         return False
     def depends(name):

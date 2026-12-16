@@ -1273,11 +1273,12 @@ class StrategyModule(StrategyBase):
         decode = {"native_text": native_text} if native_text is not None else {}
         if mapping_keys and runtime_marker is None:
             try:
+                from ansible._internal._templating._utils import Omit
                 from ansible.template import trust_as_template
             except ImportError:
                 pass
             else:
-                return _restore_delegated_mapping_keys(value, mapping_keys, fact_template=trust_as_template, **decode)
+                decode.update(fact_template=trust_as_template, keyword_omit=Omit)
         return _restore_delegated_mapping_keys(value, mapping_keys, **decode)
 
     def _restore_private_result(self, packed, *, wrap_result=False):

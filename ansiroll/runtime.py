@@ -30,7 +30,7 @@ import hashlib
 import re
 import shlex
 from collections import ChainMap
-from collections.abc import Generator, ItemsView, KeysView, MutableMapping, MutableSequence, ValuesView
+from collections.abc import Generator, ItemsView, KeysView, MappingView, MutableMapping, MutableSequence, ValuesView
 from contextlib import contextmanager
 from functools import partial, wraps
 from itertools import groupby
@@ -83,6 +83,16 @@ _CHECK_MODE_TEMPLATE = "__ansiroll_check_mode_template"
 _LEGACY_NATIVE_KEYWORD = object()
 _LOOP_CONTROL_TEMPLATE = "__ansiroll_loop_control_template"
 _INCLUDE_APPLY_FLAGS = "__ansiroll_apply_flags"
+_INLINE_TEMPLATE_OPTIONS = {"trim_blocks": True}
+
+
+def _with_inline_newlines(source, result):
+    source_newlines = len(source) - len(source.rstrip("\n"))
+    result_newlines = len(result) - len(result.rstrip("\n"))
+    if source_newlines <= result_newlines:
+        return result
+    restored = result + "\n" * (source_newlines - result_newlines)
+    return type(result)(restored) if isinstance(result, _NO_TEMPLATE) else restored
 
 
 class _OmittedApplyBecome:
@@ -102,6 +112,13 @@ def _rendered_number(value, source, ctx):
     return value
 
 
+def _hide_modern_omit(values):
+    omit = dict.get(values, "omit")
+    if (omit is _OMIT or omit is _KEYWORD_OMIT) and _core_at_least(2, 19):
+        # Modern Core exposes omit as a templating global, outside magic vars.
+        dict.pop(values, "omit")
+
+
 def _vars_snapshot(ctx):
     # Ansible exposes a shallow copy of the task context under the magic
     # variable. From 2.20 onward it also exposes one nested copy under 'vars'.
@@ -111,6 +128,7 @@ def _vars_snapshot(ctx):
                 _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT, _INCLUDE_APPLY_FLAGS, _CHECK_MODE_TEMPLATE,
                 _LOOP_CONTROL_TEMPLATE}
     snapshot = {key: value for key, value in ctx.items() if key not in excluded}
+    _hide_modern_omit(snapshot)
     if _core_at_least(2, 20):
         snapshot["vars"] = dict(snapshot)
     return snapshot
@@ -191,6 +209,7 @@ class _Omit(str):
 
 
 _OMIT = _Omit("__omit_place_holder__ansiroll")
+_STANDALONE_LEGACY_OMIT = None
 
 
 class _FactKeyTemplate(str):
@@ -723,6 +742,61 @@ def _selector_default_uses_fallback(value, boolean):
     return not truth if boolean is True and truth is not None else None
 
 
+def _legacy_direct_null(source, variables):
+    # Legacy Core's single-variable shortcut accepts one final newline,
+    # and a deferred alias must keep its ordinary rendering path.
+    match = re.match(r"^\{\{\s*(\w+)\s*\}\}$", source)
+    if match is None:
+        return False
+    name = match.group(1)
+    raw = dict.get(variables, name, ...) if isinstance(variables, dict) else variables.get(name, ...)
+    return raw is None
+
+
+def _selector_alias_value(source, variables, aliases):
+    unknown = _UNRESOLVED_SELECTOR_KEY
+    env = jinja2.Environment(**_INLINE_TEMPLATE_OPTIONS)
+    if _bare_template_expression(source, lex=env.lex) is None:
+        return unknown
+    try:
+        body = env.parse(_escape_inline_backslashes(source, env)).body
+    except jinja2.TemplateSyntaxError:
+        return unknown
+    if len(body) != 1 or not isinstance(body[0], jinja2.nodes.Output):
+        return unknown
+    parts = body[0].nodes
+    expressions = [part for part in parts if not isinstance(part, jinja2.nodes.TemplateData)]
+    if len(expressions) != 1:
+        return unknown
+    expression = expressions[0]
+    value = _selector_vars_key(expression, variables, aliases)
+    if len(parts) > 1:
+        if not isinstance(value, str) and type(value) not in (bool, int, float, type(None)):
+            return unknown
+        legacy = _legacy_templating()
+        segment = _finalize_text_segment(variables, value) if legacy else _finalize_padded_inline_segment(value)
+        value = "".join(part.data if isinstance(part, jinja2.nodes.TemplateData) else str(segment) for part in parts)
+        if legacy:
+            value = _legacy_padded_expression_value(value, source, variables)
+    else:
+        value = _rendered_number(value, source, variables)
+        if _legacy_non_native(variables) and _core_at_least(2, 13):
+            if isinstance(value, str) and isinstance(expression, jinja2.nodes.Filter):
+                config = variables.get("__ansiroll_controller_config") or {}
+                if expression.name in config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS):
+                    value = _LegacyNativeText(value)
+            if source.endswith("\n"):
+                value = _legacy_inline_boolean(value)
+    if source.endswith("\n"):
+        if value is None and len(parts) == 1 and _legacy_non_native(variables):
+            if _legacy_direct_null(source, variables):
+                return (variables.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
+            value = ""
+        if isinstance(value, str) and not isinstance(value, _Omit):
+            return _with_inline_newlines(source, value)
+    return value
+
+
 def _selector_vars_key(node, variables, aliases=None, *, template_variables=None):
     """Resolve known values without running template plugins."""
     if template_variables is None:
@@ -762,15 +836,7 @@ def _selector_vars_key(node, variables, aliases=None, *, template_variables=None
         if isinstance(value, (int, float, dict, list, tuple)):
             return value
         if aliases is not None and len(aliases) < 64 and node.name not in aliases and isinstance(value, str):
-            source = _bare_template_expression(value)
-            if source is not None:
-                try:
-                    body = jinja2.Environment().parse("{{ " + source + " }}").body
-                except jinja2.TemplateSyntaxError:
-                    return unknown
-                if len(body) == 1 and isinstance(body[0], jinja2.nodes.Output) and len(body[0].nodes) == 1:
-                    rendered = _selector_vars_key(body[0].nodes[0], template_variables, (*aliases, node.name))
-                    return _rendered_number(rendered, value, template_variables)
+            return _selector_alias_value(value, template_variables, (*aliases, node.name))
     if isinstance(node, jinja2.nodes.Compare):
         # Delegate each comparison of known scalars to Jinja's own operator
         # semantics. Evaluate chained operands only when needed.
@@ -1313,6 +1379,29 @@ def _setup_omit(args):
     return _fail_on_undef(args)
 
 
+def _is_debug_omit(value, legacy_token):
+    return (
+        isinstance(value, _Omit) or value is _KEYWORD_OMIT
+        or (legacy_token is not None and isinstance(value, str) and value == legacy_token
+            and (legacy_token is not _OMIT or legacy_token is _STANDALONE_LEGACY_OMIT))
+    )
+
+
+def _omit_debug_args(args, legacy_token):
+    def clean(value):
+        if isinstance(value, dict):
+            return {key: clean(member) for key, member in value.items() if not _is_debug_omit(member, legacy_token)}
+        if legacy_token is None and isinstance(value, (list, tuple)):
+            members = [clean(member) for member in value if not _is_debug_omit(member, legacy_token)]
+            return tuple(members) if isinstance(value, tuple) else members
+        if isinstance(value, list):
+            # Legacy Core visits mappings directly inside lists.
+            return [clean(member) if isinstance(member, dict) else member for member in value]
+        return value
+
+    return clean(args)
+
+
 def _fail_on_undef(value, *, allow_missing=False):
     """Raise nested undefined errors, optionally allowing missing values."""
     if isinstance(value, dict):
@@ -1330,6 +1419,35 @@ def _fail_on_undef(value, *, allow_missing=False):
     return value
 
 
+def _debug_argument_error(args):
+    if "msg" in args and "var" in args:
+        if _core_at_least(2, 15):
+            return "parameters are mutually exclusive: msg|var"
+        return "'msg' and 'var' are incompatible options"
+    name = args.get("var")
+    if _core_at_least(2, 19) and name is not None and not isinstance(name, str):
+        return "debug argument 'var' is not a string (got %s)" % type(name).__name__
+    # The parser can use internal fields for a standalone argument mapping.
+    unsupported = args.keys() - {"msg", "var", "verbosity", "_raw_params", "_variable_params"}
+    if unsupported:
+        names = ", ".join(sorted(map(str, unsupported)))
+        if _core_at_least(2, 15):
+            return "Unsupported parameters for (debug) module: %s. Supported parameters include: msg, var, verbosity." % names
+        return "Invalid options for debug: %s" % names
+    return None
+
+
+def _debug_verbosity(args):
+    value = args.get("verbosity", 0)
+    if _core_at_least(2, 18) and not isinstance(value, int):
+        value = Decimal(value)
+        if not value.is_finite() or value != value.to_integral_value():
+            raise ValueError("debug verbosity must be an integer")
+    elif _core_at_least(2, 15) and not isinstance(value, (int, str)):
+        raise TypeError("debug verbosity must be an integer")
+    return int(value)
+
+
 def _debug_var_value(value):
     if not _core_at_least(2, 19):
         try:
@@ -1337,7 +1455,13 @@ def _debug_var_value(value):
         except jinja2.UndefinedError:
             return "VARIABLE IS NOT DEFINED!"
 
+    if value is _KEYWORD_OMIT:
+        return str(value)
+
     error_count = 0
+
+    def keep(member):
+        return member is not _KEYWORD_OMIT and not isinstance(member, _Omit)
 
     def replace(v):
         nonlocal error_count
@@ -1348,9 +1472,9 @@ def _debug_var_value(value):
                 error_count += 1
                 return "<< error %d - %s >>" % (error_count, ex)
         if isinstance(v, dict):
-            return {k: replace(x) for k, x in v.items()}
+            return {k: replace(x) for k, x in v.items() if keep(x)}
         if isinstance(v, (list, tuple, _LazyMappingEntries)):
-            return [replace(x) for x in v]
+            return [replace(x) for x in v if keep(x)]
         return v
 
     return replace(value)
@@ -3686,6 +3810,13 @@ class _KeywordOmit:
     def __repr__(self):
         return "<<Omit>>"
 
+    # Normal expressions and modern keyword expressions expose the same omit key.
+    def __eq__(self, other):
+        return other is self or other is _OMIT
+
+    def __hash__(self):
+        return hash(_OMIT)
+
 
 _KEYWORD_OMIT = _KeywordOmit()
 
@@ -3771,6 +3902,149 @@ def _finalize_text_segment(context, value):
         if not native or text_finalizer:
             return ""
     return _concretize(value)
+
+
+def _finalize_legacy_inline_segment(context, value):
+    allow_missing = not _core_at_least(2, 13) and _legacy_non_native(context)
+    # Materialize deferred members once for both validation and string output.
+    result = _mark_unsafe(_finalize_text_segment(context, value))
+    return _fail_on_undef(result, allow_missing=allow_missing)
+
+
+def _finalize_padded_legacy_segment(context, value):
+    if isinstance(value, (range, MappingView)):
+        value = list(value)
+    return _finalize_legacy_inline_segment(context, value)
+
+
+def _is_omit(value):
+    return value is _KEYWORD_OMIT or isinstance(value, _Omit)
+
+
+def _modern_inline_collection(value, seen):
+    identity = id(value)
+    if identity in seen:
+        return seen[identity][1]
+    if isinstance(value, dict):
+        result = {
+            _modern_inline_collection(key, seen): _modern_inline_collection(member, seen)
+            for key, member in value.items() if not _is_omit(member)
+        }
+    elif isinstance(value, (list, tuple, MappingView)):
+        result = [_modern_inline_collection(member, seen) for member in value if not _is_omit(member)]
+    elif _is_omit(value):
+        # Omit mapping keys survive, using Core's representation in text.
+        return _KEYWORD_OMIT
+    else:
+        return _fail_on_undef(value)
+    seen[identity] = (value, result)
+    return result
+
+
+def _finalize_padded_inline_segment(value):
+    if _is_omit(value) or (value is None and _core_at_least(2, 19, 1)):
+        return ""
+    value = _concretize(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "surrogateescape")
+    return _modern_inline_collection(value, {})
+
+
+def _legacy_inline_boolean(value):
+    if isinstance(value, str) and not isinstance(value, _LegacyNativeText) and value in ("True", "False"):
+        return value == "True"
+    return value
+
+
+def _concat_legacy_inline_booleans(nodes):
+    values = list(nodes)
+    # Core protects an explicit string filter only when it is the sole output.
+    if len(values) == 1 and isinstance(values[0], _LegacyNativeText):
+        return values[0]
+    return _legacy_inline_boolean("".join(map(str, values)))
+
+
+def _legacy_padded_expression_value(result, source, ctx):
+    """Restore the native values legacy Core parses from concatenated text."""
+    import ast
+
+    if _legacy_non_native(ctx):
+        if not _core_at_least(2, 13):
+            # Older Core parses collections after restoring source newlines.
+            result = _with_inline_newlines(source, result)
+            config = ctx.get("__ansiroll_controller_config") or {}
+            filters = config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)
+            names = "|".join(map(re.escape, filters))
+            if names and re.match(r".*?\|\s*(?:%s)(?:\([^|]*\))?\s*\)?\s*\}\}" % names, source):
+                return result
+        if not (result.startswith(("[", "{")) or result in ("True", "False")):
+            return result
+    try:
+        value = ast.literal_eval(ast.parse(result, mode="eval"))
+    except (TypeError, ValueError, SyntaxError):
+        return result
+    if isinstance(value, str) and _core_at_least(2, 14, 1):
+        quote = result[0]
+        return quote + value + quote
+    return value
+
+
+def _finalize_inline_block_segment(context, value):
+    value = _finalize_legacy_inline_segment(context, value) if _legacy_templating() else _concretize(value)
+    if context.eval_ctx.autoescape:
+        return str(jinja2.runtime.escape(value))
+    # Key-view output has its own compatibility rules.
+    return str(value) if isinstance(value, KeysView) else value
+
+
+def _legacy_inline_text_as_data(text):
+    if not (text.startswith(("{", "[")) or text in ("True", "False")):
+        return text
+
+    import ast
+
+    class JsonLiteralNames(ast.NodeTransformer):
+        values = {"true": True, "false": False, "null": None}
+
+        def visit_Name(self, node):
+            if node.id in self.values:
+                return ast.copy_location(ast.parse(repr(self.values[node.id]), mode="eval").body, node)
+            return node
+
+    try:
+        parsed = JsonLiteralNames().visit(ast.parse(text, mode="eval"))
+        value = ast.literal_eval(parsed)
+    except (TypeError, ValueError, SyntaxError, MemoryError, RecursionError):
+        return text
+    return _mark_unsafe(value, condition_text=isinstance(text, _UntrustedConditionValue))
+
+
+def _early_legacy_inline_text(ctx):
+    config = ctx.get("__ansiroll_controller_config") or {}
+    return not _core_at_least(2, 13) and config.get("DEFAULT_JINJA2_NATIVE") is not True
+
+
+def _concat_legacy_inline_block(nodes, native):
+    parts = list(nodes)
+    if not parts:
+        return None if native else ""
+    if len(parts) == 1:
+        value = parts[0]
+        if native:
+            return _finalize_legacy_native_text(value, "")
+        if isinstance(value, _LegacyNativeText):
+            return value
+    text = "".join(map(str, parts))
+    if any(isinstance(part, _UntrustedConditionValue) for part in parts):
+        text = _UntrustedConditionValue(text)
+    if native:
+        return _finalize_legacy_native_text(text, "")
+    return _legacy_inline_text_as_data(text)
+
+
+def _concat_modern_inline_block(nodes):
+    value = _concat_file_output(nodes)
+    return list(value) if isinstance(value, tuple) else value
 
 
 class _CapturedTemplateError(jinja2.UndefinedError):
@@ -4314,7 +4588,7 @@ def _finalize_file_value(value, *, preserve_omit=False):
     return _fail_on_undef(value)
 
 
-class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
+class _NativeOutputCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
     def write_commons(self):
         super().write_commons()
         self.writeline("concat = environment._ansiroll_keyword_capture")
@@ -4326,7 +4600,7 @@ class _KeywordCodeGenerator(_AnsirollCodeGenerator, NativeCodeGenerator):
         return super()._output_child_to_const(node, frame, finalize)
 
 
-class _ConditionalKeywordCodeGenerator(_ConditionalCodeGenerator, _KeywordCodeGenerator):
+class _ConditionalNativeOutputCodeGenerator(_ConditionalCodeGenerator, _NativeOutputCodeGenerator):
     pass
 
 
@@ -4441,28 +4715,59 @@ def _captured_jinja_error(error, syntax=False):
     return _captured(message, missing=missing)
 
 
-def _bare_template_expression(text, *, lex=None, verify=False):
+def _bare_template_expression(text, *, lex=None, verify=False, preserve_outer=False):
     stripped = text.strip()
     if not (stripped.startswith("{{") and stripped.endswith("}}")):
         return None
     inner = stripped[2:-2]
-    if not (verify or "{{" in inner or "}}" in inner or "{%" in inner or inner.startswith(("-", "+"))
+    if not (verify or (preserve_outer and text != stripped)
+            or "{{" in inner or "}}" in inner or "{%" in inner or inner.startswith(("-", "+"))
             or inner.endswith(("-", "}"))):
         return inner.strip()
     try:
-        tokens = iter((lex or jinja2.Environment().lex)(stripped))
+        tokens = iter((lex or jinja2.Environment().lex)(text if preserve_outer else stripped))
         _, kind, opening = next(tokens, (None, None, None))
         if kind != "variable_begin":
             return None
         for _, kind, closing in tokens:
             if kind == "variable_end":
                 if next(tokens, None) is None:
-                    return stripped[len(opening):-len(closing)].strip()
+                    return stripped[len(opening):-len(closing.rstrip())].strip()
                 break
     except jinja2.TemplateSyntaxError:
         # Rendering reports the error when the variable is consumed.
         pass
     return None
+
+
+def _escape_inline_backslashes(text, env):
+    """Keep backslashes in inline ``{{ }}`` strings literal, like Ansible.
+
+    Jinja still interprets escapes in ``{% %}`` and in template files.
+    """
+    if "\\" not in text or "{{" not in text:
+        return text
+    parts = []
+    in_variable = False
+    try:
+        for _, kind, value in env.lex(text):
+            if kind == "variable_begin":
+                in_variable = True
+            elif kind == "variable_end":
+                in_variable = False
+            elif in_variable and kind == "string":
+                quote = value[0]
+                value = value[1:-1].replace("\\", "\\\\")
+                if not _legacy_templating():
+                    # Legacy Core parses the doubled text again, so an escaped
+                    # quote ends the string there.
+                    value = value.replace(quote, "\\" + quote)
+                value = quote + value + quote
+            parts.append(value)
+    except jinja2.TemplateSyntaxError:
+        # Rendering reports the error when the variable is consumed.
+        return text
+    return "".join(parts)
 
 
 class _AnsirollTemplate(jinja2.Template):
@@ -4488,11 +4793,14 @@ class _Templater:
         self._condition_list_cache = {}
         self._template_cache = {}
         self._file_environments = {}
+        self._inline_block_environments = {}
         self._resolving_delegated_file_value = False
         self._keyword_environments = {}
+        self._padded_inline_environments = {}
         self._lookup_templates = {}
         self._inherited_lookup_scans = {}
         self._current_ctx = {}
+        self._legacy_debug_omit_token = None
         self._untrusted_task_interpolation = None
         self._native_inline_unsafe = None
         self._custom_plugin_args = None
@@ -4502,8 +4810,8 @@ class _Templater:
         self._lookup_errors = {}    # name -> load error text
         self.env = jinja2.Environment(
             undefined=_AnsirollUndefined,
-            keep_trailing_newline=True,
             finalize=(getattr(jinja2, "pass_context", None) or jinja2.contextfunction)(_finalize_text_segment),
+            **_INLINE_TEMPLATE_OPTIONS,
         )
         self.env.context_class = _AnsirollContext
         self.env.code_generator_class = _AnsirollCodeGenerator
@@ -4546,6 +4854,15 @@ class _Templater:
         self._conditional_env = self.env.overlay()
         self._conditional_env.code_generator_class = _ConditionalCodeGenerator
         self._strict_conditional_env = self._conditional_env.overlay(undefined=_StrictAnsirollUndefined)
+
+    @contextmanager
+    def _legacy_debug_args(self, omit_token):
+        previous = self._legacy_debug_omit_token
+        self._legacy_debug_omit_token = omit_token
+        try:
+            yield
+        finally:
+            self._legacy_debug_omit_token = previous
 
     @contextmanager
     def _plugin_arg_scope(self, converted, previous_results=None):
@@ -4974,6 +5291,9 @@ class _Templater:
             return _lazy_wrap(_mark_unsafe(value, preserve_views=True), self._runtime, ctx)
         return value
 
+    def parse_inline(self, text):
+        return self.env.parse(_escape_inline_backslashes(text, self.env))
+
     def _has_lookup_call(self, text):
         if not _looks_templated(text) or not self._LOOKUP_CALL.search(text):
             return False
@@ -4981,7 +5301,7 @@ class _Templater:
             nodes = jinja2.nodes
             has_lookup = defer_lookup = False
             try:
-                pending = [(self.env.parse(text), False, False)]
+                pending = [(self.parse_inline(text), False, False)]
                 while pending:
                     node, in_lookup, composed = pending.pop()
                     if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
@@ -5050,7 +5370,8 @@ class _Templater:
                 if _looks_templated(stripped) and self._SCOPE_REFERENCE.search(stripped):
                     return True
                 if self._has_lookup_call(stripped):
-                    if self._lookup_templates[stripped][1] or _bare_template_expression(stripped, lex=self.env.lex) is None:
+                    if (self._lookup_templates[stripped][1]
+                            or _bare_template_expression(value, lex=self.env.lex, preserve_outer=True) is None):
                         return True
             elif type(value) in (dict, list, tuple) and id(value) not in seen:
                 seen.add(id(value))
@@ -5062,12 +5383,65 @@ class _Templater:
                     pending.extend(value)
         return False
 
+    def _legacy_filter_environment(self, env, ctx, *, boolean_output=False, lazy_names=False):
+        config = ctx.get("__ansiroll_controller_config") or {}
+        string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
+        key = (env, string_filters, boolean_output)
+        if key not in self._legacy_native_expression_environments:
+            overlay = env.overlay()
+            overlay.filters = _LegacyNativeFilters(env.filters, string_filters)
+            if boolean_output:
+                # Validate before continuing to the next output expression,
+                # including expressions written to a capture buffer.
+                pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                overlay.finalize = pass_context(_finalize_legacy_inline_segment)
+                # Keep explicit string values available to concatenation.
+                overlay.concat = _concat_legacy_inline_booleans
+                overlay._ansiroll_keyword_capture = overlay.concat
+                overlay._ansiroll_legacy_text_capture = False
+                overlay.code_generator_class = (
+                    _ConditionalNativeOutputCodeGenerator if lazy_names else _NativeOutputCodeGenerator)
+            self._legacy_native_expression_environments[key] = overlay
+        return self._legacy_native_expression_environments[key]
+
+    def _inline_block_environment(self, env, ctx, lazy_names):
+        legacy = _legacy_templating()
+        config = ctx.get("__ansiroll_controller_config") or {}
+        native = config.get("DEFAULT_JINJA2_NATIVE") is True
+        string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)) if legacy else None
+        key = (env, native, string_filters)
+        if key not in self._inline_block_environments:
+            inline_env = env.overlay()
+            inline_env.keep_trailing_newline = False
+            inline_env.trim_blocks = True
+            if legacy and _early_legacy_inline_text(ctx):
+                inline_env.concat = "".join
+            else:
+                pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                inline_env.finalize = pass_context(_finalize_inline_block_segment)
+                inline_env.code_generator_class = (
+                    _ConditionalNativeOutputCodeGenerator if lazy_names else _NativeOutputCodeGenerator)
+                if legacy:
+                    inline_env.filters = _LegacyNativeFilters(env.filters, string_filters)
+                    inline_env.concat = partial(_concat_legacy_inline_block, native=native)
+                else:
+                    inline_env.concat = _concat_modern_inline_block
+            inline_env._ansiroll_keyword_capture = inline_env.concat
+            inline_env._ansiroll_legacy_text_capture = False
+            self._inline_block_environments[key] = inline_env
+        return self._inline_block_environments[key]
+
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
+        if file_newline is None:
+            text = _escape_inline_backslashes(text, self.env)
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
+        legacy_debug_omit = self._legacy_debug_omit_token if file_newline is None else None
         native_keyword = keyword_template is True
         legacy_native_keyword = keyword_template is _LEGACY_NATIVE_KEYWORD
+        inline = file_newline is None and keyword_template is None
         loop_control = file_newline is None and ctx.get(_LOOP_CONTROL_TEMPLATE)
+        legacy_inline_booleans = inline and not loop_control and _legacy_non_native(ctx) and _core_at_least(2, 13)
         legacy_loop_control = loop_control and _legacy_templating()
         non_native_loop_control = legacy_loop_control and _legacy_non_native(ctx)
         tracking = self._untrusted_task_interpolation is not None
@@ -5104,8 +5478,18 @@ class _Templater:
                     keyword_env._ansiroll_keyword_capture = _concat_legacy_jinja_capture
                 keyword_env.finalize = _concretize
                 keyword_env.code_generator_class = (
-                    _ConditionalKeywordCodeGenerator if lazy_names else _KeywordCodeGenerator)
+                    _ConditionalNativeOutputCodeGenerator if lazy_names else _NativeOutputCodeGenerator)
                 self._keyword_environments[key] = keyword_env
+            env = self._keyword_environments[key]
+        elif keyword_template is not None:
+            # Keep legacy text keywords and include-apply vars on their own
+            # whitespace rules when ordinary inline defaults change.
+            key = (env, False)
+            if key not in self._keyword_environments:
+                loop_env = env.overlay()
+                loop_env.keep_trailing_newline = True
+                loop_env.trim_blocks = False
+                self._keyword_environments[key] = loop_env
             env = self._keyword_environments[key]
         if file_newline is not None:
             key = (env, file_newline, file_options, native_file)
@@ -5132,10 +5516,27 @@ class _Templater:
         legacy_header = file_header and not native_file
         if (not legacy_header and (keyword_template is None or text == stripped)
                 and env.variable_start_string == "{{" and env.variable_end_string == "}}"):
-            expr = _bare_template_expression(stripped, lex=env.lex, verify=file_newline is not None)
-        template_options = (strict, lazy_names, file_newline, file_options, native_file, native_keyword,
-                            legacy_native_keyword)
-        template_key = (text, *template_options)
+            expr = _bare_template_expression(text, lex=env.lex, verify=file_newline is not None,
+                                             preserve_outer=inline)
+        padded_inline = (inline and expr is None and text != stripped
+                         and _bare_template_expression(stripped, lex=env.lex) is not None)
+        if padded_inline:
+            if env not in self._padded_inline_environments:
+                finalize = _finalize_padded_inline_segment
+                if _legacy_templating():
+                    pass_context = getattr(jinja2, "pass_context", None) or jinja2.contextfunction
+                    finalize = pass_context(_finalize_padded_legacy_segment)
+                self._padded_inline_environments[env] = env.overlay(finalize=finalize)
+            env = self._padded_inline_environments[env]
+        inline_block = (inline and expr is None and not padded_inline and not loop_control
+                        and not ctx.get(_TEMPLATE_FILE_TEXT) and "{%" in text)
+        if inline_block:
+            env = self._inline_block_environment(env, ctx, lazy_names)
+        boolean_output = legacy_inline_booleans and expr is None and not padded_inline and not inline_block
+        if boolean_output:
+            env = self._legacy_filter_environment(env, ctx, boolean_output=True, lazy_names=lazy_names)
+        template_options = (strict, lazy_names, file_newline, file_options, native_file, keyword_template)
+        template_key = (text, env, *template_options)
         # A bare "{{ expr }}" returns the native object (list/dict/int/...).
         has_lookup = self._has_lookup_call(stripped)
         legacy_bare = native_bare = False
@@ -5151,14 +5552,8 @@ class _Templater:
                     legacy_bare = all(kind != "data" for _, kind, _ in tokens)
                 config = ctx.get("__ansiroll_controller_config") or {}
                 native_bare = legacy_bare and config.get("DEFAULT_JINJA2_NATIVE") is True
-                if native_bare or non_native_loop_control:
-                    string_filters = frozenset(config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS))
-                    key = (env, string_filters)
-                    if key not in self._legacy_native_expression_environments:
-                        native_env = env.overlay()
-                        native_env.filters = _LegacyNativeFilters(env.filters, string_filters)
-                        self._legacy_native_expression_environments[key] = native_env
-                    env = self._legacy_native_expression_environments[key]
+                if native_bare or non_native_loop_control or (legacy_inline_booleans and legacy_bare):
+                    env = self._legacy_filter_environment(env, ctx)
                 if tracking and ("[" in expr or "(" in expr or "+" in expr or "{" in expr):
                     sequence = self._conditional_list(text.strip(), env, ctx, strict)
                     if sequence is not _NO_CONDITIONAL_LIST:
@@ -5193,8 +5588,10 @@ class _Templater:
                     # Bundled Jinja uses the global text concatenator in
                     # Template.render, even when the overlay has a native one.
                     result = _concat_file_output(tmpl.root_render_func(tmpl.new_context(ctx)))
-                elif native_keyword or legacy_native_keyword:
+                elif native_keyword or legacy_native_keyword or boolean_output:
                     result = env.concat(tmpl.generate(ctx))
+                elif inline_block:
+                    result = env.concat(tmpl.root_render_func(tmpl.new_context(ctx)))
                 else:
                     result = tmpl.render(ctx)
             except jinja2.TemplateError as e:
@@ -5202,11 +5599,36 @@ class _Templater:
                     e, syntax=isinstance(e, jinja2.TemplateSyntaxError)
                 )
             except Exception as e:
-                if not has_lookup:
+                if not (has_lookup or padded_inline):
                     raise
                 return _captured_jinja_error(e)
         try:
             result = _concretize(result)
+            if inline_block and isinstance(result, str) and not isinstance(result, _Omit):
+                missing = (len(text) - len(text.rstrip("\n"))) - (len(result) - len(result.rstrip("\n")))
+                if missing > 0:
+                    result = type(result)(result + "\n" * missing)
+                if _early_legacy_inline_text(ctx):
+                    config = ctx.get("__ansiroll_controller_config") or {}
+                    filters = "|".join(map(re.escape, config.get("STRING_TYPE_FILTERS", _LEGACY_STRING_FILTERS)))
+                    # Through Core 2.12 the authored filter prevents parsing the
+                    # finished text. Later Core observes the rendered marker.
+                    explicit_text = filters and re.match(r".*?\|\s*(?:%s)(?:\([^|]*\))?\s*\)?\s*}}" % filters, text)
+                    if not explicit_text:
+                        result = _legacy_inline_text_as_data(result)
+            if legacy_debug_omit is not None and isinstance(result, str):
+                if expr is not None and text != stripped and _is_debug_omit(result, legacy_debug_omit):
+                    # The bare-expression path discards surrounding text.
+                    # Keep the padding left by Jinja's whitespace controls.
+                    tokens = list(env.lex(text))
+                    prefix = tokens[0][2] if tokens[0][1] == "data" else ""
+                    suffix = tokens[-1][2] if tokens[-1][1] == "data" else ""
+                    if prefix or suffix:
+                        result = prefix + str(result) + suffix
+                if text.endswith("\n"):
+                    if isinstance(result, _Omit):
+                        result = str(result)
+                    result = _restore_legacy_native_newlines(result, text)
             if legacy_bare and isinstance(result, range):
                 result = list(result)
             if legacy_native_keyword and isinstance(result, _Omit) and text.endswith("\n"):
@@ -5245,6 +5667,21 @@ class _Templater:
                 elif legacy and (isinstance(result, _Omit) or text.endswith("\n")):
                     result = (str(_finalize_text_segment(ctx, result)) if result is None
                               else str(_as_text(result)))
+            if inline:
+                if padded_inline and isinstance(result, str) and _legacy_templating():
+                    result = _legacy_padded_expression_value(result, text, ctx)
+                if text.endswith("\n"):
+                    # Native restores source newlines only for text, after
+                    # converting numbers in legacy non-native mode.
+                    result = _rendered_number(result, text, ctx)
+                    if result is None and expr is not None and not loop_control and _legacy_non_native(ctx):
+                        if _legacy_direct_null(text, ctx):
+                            return (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_NULL_REPRESENTATION")
+                        result = ""
+                    if expr is not None and legacy_inline_booleans:
+                        result = _legacy_inline_boolean(result)
+                    if isinstance(result, str) and not isinstance(result, _Omit):
+                        result = _with_inline_newlines(text, result)
             if file_newline is not None and isinstance(result, str) and not isinstance(result, _Omit):
                 source_newlines = len(text) - len(text.rstrip("\n"))
                 if file_header and source_newlines == len(text):
@@ -5403,7 +5840,7 @@ class Runtime:
         self._play_var_names = set()
         self._replayed_play_vars = {}
         self._initial_host_vars = self._task_host_vars()
-        self._legacy_omit_token = self._initial_host_vars.get("omit", _OMIT)
+        self._legacy_omit_token = _STANDALONE_LEGACY_OMIT or self._initial_host_vars.get("omit", _OMIT)
         self._vars_file_host_vars = self._initial_host_vars
         self.python = python or sys.executable
         self.check_mode = check_mode
@@ -5527,7 +5964,7 @@ class Runtime:
         self._pin_magic_vars(d)
         d.setdefault("omit", _OMIT)
         if "hostvars" not in d:
-            d["hostvars"] = {self.host: dict(d)}
+            self._set_hostvars_for_scope(d, {}, dict(d))
         if standalone_startup and self._standalone_delegated_facts:
             d["hostvars"] = self._standalone_delegated_hostvars(d, dynamic=False)
         if "vars" not in d:
@@ -5538,6 +5975,8 @@ class Runtime:
         # Ansible ranks playbook_dir above play, block and task vars, set_fact and registers.
         if self._playbook_dir:
             ctx["playbook_dir"] = self._playbook_dir
+        if _STANDALONE_LEGACY_OMIT is not None:
+            ctx["omit"] = _STANDALONE_LEGACY_OMIT
 
     def _store_register(self, task, result):
         name = task.get("register")
@@ -5667,7 +6106,7 @@ class Runtime:
                     "cannot be evaluated." % cond)
             if self._direct_previous_register(cond, ctx):
                 raise UntrustedConditional("Encountered untrusted template or expression.")
-            result = self.templater.render_conditional_template(cond, ctx, strict=strict_vars)
+            result = self.templater.render_conditional_template(cond.strip(), ctx, strict=strict_vars)
             # Assert accepts an indirected list of expressions (for
             # example `that: "{{ expression_list }}"`). Evaluate the
             # resolved members as conditions rather than treating the
@@ -5723,7 +6162,7 @@ class Runtime:
             return False
         nodes = jinja2.nodes
         try:
-            parsed = self.templater.env.parse(condition.strip())
+            parsed = self.templater.parse_inline(condition.strip())
         except jinja2.TemplateError:
             return False
         if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
@@ -5831,6 +6270,7 @@ class Runtime:
             if send_register and (emitted_result is not result or native_values):
                 include_register = _pack_include_value(result, preserve_scalars=True, preserve_unsafe=True,
                                                        native_text_type=native_text)
+        display_result = emitted_result
         if not no_log and not include:
             if loop_item is not None:
                 public_loop_item = loop_item.public()
@@ -5863,11 +6303,13 @@ class Runtime:
                 private_result = _pack_loop_result(
                     state, preserve_scalars=True, preserve_unsafe=True, native_text_type=native_text,
                     on_unsupported=self.on_warning if native_text is not None and not no_log else None)
-        if not no_log and not include and (is_item or node.get("loop") is not None or native_text is not None):
-            if _contains_typed_mapping_keys(emitted_result):
-                emitted_result = _public_loop_payload(emitted_result)
-            if _contains_typed_mapping_keys(item):
-                item = _public_loop_payload(item)
+        if not no_log and not include:
+            omit_payload = _core_at_least(2, 19) and _contains_wire_types((emitted_result, item), (_KeywordOmit,))
+            if is_item or node.get("loop") is not None or native_text is not None or omit_payload:
+                if _contains_typed_mapping_keys(emitted_result):
+                    emitted_result = _public_loop_payload(emitted_result, json_keys=omit_payload)
+                if _contains_typed_mapping_keys(item):
+                    item = _public_loop_payload(item)
         if name is None:
             started_node, started_name = self._started_task_name
             name = started_name if started_node is node else self._node_name(node)
@@ -5936,12 +6378,16 @@ class Runtime:
                     frame["included_vars_references"] = references
             self.on_result(frame)
         elif self.pretty:
-            self._emit_pretty(frame)
+            debug_display = getattr(result, "debug_display", None)
+            if not no_log and status in ("ok", "changed") and debug_display is not None:
+                key, value = debug_display
+                display_result = {**display_result, key: value}
+            self._emit_pretty(frame, display_result)
         else:
             sys.stdout.write(RESULT_MARKER + " " + json.dumps(frame, default=str) + "\n")
             sys.stdout.flush()
 
-    def _emit_pretty(self, frame):
+    def _emit_pretty(self, frame, display_result):
         # Ansible-callback-style lines for humans running the compiled file
         # directly (controllers use on_result and never reach this).
         if frame.get("is_item"):
@@ -5962,6 +6408,10 @@ class Runtime:
             if not isinstance(label, str):
                 label = json.dumps(label, default=str)
             suffix = " => (item=%s)" % label
+        debug = frame.get("action") in ("debug", "ansible.builtin.debug", "ansible.legacy.debug")
+        if debug:
+            res = (_public_loop_payload(display_result, json_keys=True)
+                   if _contains_typed_mapping_keys(display_result) else display_result)
         if status in ("failed", "unreachable"):
             line = "fatal: [%s]:%s %s! => %s" % (
                 host, suffix, status.upper() if status == "unreachable" else "FAILED",
@@ -5975,9 +6425,11 @@ class Runtime:
         else:
             verb = "changed" if status == "changed" else "ok"
             line = "%s: [%s]%s" % (verb, host, suffix)
-            if frame.get("action") == "debug":
+            if debug:
+                requested = (self._executed_task_args or {}).get("var")
                 shown = {k: v for k, v in res.items()
-                         if not k.startswith("_") and k not in ("changed", "failed")}
+                         if k == requested or
+                         (k not in ("changed", "failed") and not k.startswith(("_ansible_", "_ansiroll_")))}
                 line += " => %s" % json.dumps(shown, default=str, indent=4)
         sys.stdout.write(line + "\n")
         sys.stdout.flush()
@@ -6051,7 +6503,8 @@ class Runtime:
                     {**vars_file_defaults, **(timeout_template.get("timeout_defaults") or {}),
                      **((option_scope or {}).get("defaults") or {})},
                     blocked_inputs=blocked_timeout_inputs, merge_hashes=merge_vars_files, magic=vars_file_magic,
-                    ordered=ordered_files is not None, deferred_entries=deferred_files)
+                    ordered=ordered_files is not None, deferred_entries=deferred_files,
+                    pre_setup_host_vars=self._vars_file_host_vars if play.get("inventory_vars_file_selectors") else None)
             setup_ctx = self._layered_ctx(self.ctx(play_vars if timeout_template or timeout_vars is None else {},
                                                    timeout_vars))
             if self._standalone_delegated_facts:
@@ -6714,18 +7167,24 @@ class Runtime:
                             candidates.append(os.path.join(d, entry["subdir"], name))
                         candidates.append(os.path.join(d, name))
                 checked_paths = entry.get("checked_paths", {})
+                blocked_paths = entry.get("blocked_paths", {}).get(raw, {})
                 if name in checked_paths:
                     path = checked_paths[name]
                     if path is None:
                         continue
-                    data = entry["files"][path]
+                    data = blocked_paths.get(path) or entry["files"][path]
                 else:
-                    pattern = entry.get("glob_patterns", {}).get(raw)
+                    patterns = entry.get("glob_patterns", {}).get(raw)
+                    if isinstance(patterns, str):
+                        patterns = (patterns,)
                     covered = raw not in entry.get("unmodeled", ()) and (
-                        pattern is None or _vars_file_glob_covers(pattern, name))
+                        patterns is None or any(_vars_file_glob_covers(pattern, name) for pattern in patterns))
                     data = None
                     if ".." not in name.split(os.path.sep) or not entry.get("glob_patterns"):
                         for candidate in map(os.path.normpath, candidates):
+                            if candidate in blocked_paths:
+                                data = blocked_paths[candidate]
+                                break
                             if candidate in entry["files"]:
                                 data = entry["files"][candidate]
                                 break
@@ -6769,7 +7228,7 @@ class Runtime:
                 return None
             ancestors = (*ancestors, (origin, remaining))
             try:
-                expression = self.templater.env.parse(source)
+                expression = self.templater.parse_inline(source)
             except jinja2.TemplateSyntaxError:
                 return None
             analysis = _selector_scope(expression, ctx)
@@ -6834,7 +7293,10 @@ class Runtime:
             higher_vars.update(self.extra_vars)
         higher_vars.update(task.get("role_magic") or {})
         self._pin_magic_vars(higher_vars)
-        if task.get("special") == "set_fact" and _legacy_templating():
+        special = task.get("special")
+        if special == "set_fact" and _core_at_least(2, 19):
+            ctx.setdefault("omit", _KEYWORD_OMIT)
+        if special in ("set_fact", "debug") and _legacy_templating():
             # Legacy Core adds the omit token after merging task variables.
             higher_vars["omit"] = self._legacy_omit_token
         ctx.pop(_HIGH_VARS_KEY, None)
@@ -6858,10 +7320,14 @@ class Runtime:
         )
         keyword_aliases = (bool(task_vars) and _core_at_least(2, 19)
                            and (_looks_templated(task.get("check_mode")) or _looks_templated(task.get("diff"))))
+        # Native legacy scalars normally render eagerly. Debug must keep their
+        # sources until its argument renderer can preserve omit padding.
+        debug_aliases = (special == "debug" and _legacy_templating()
+                         and (ctx.get("__ansiroll_controller_config") or {}).get("DEFAULT_JINJA2_NATIVE") is True)
         ctx.update(self.template_vars(task_vars, ctx, higher_vars=higher_vars,
                                       defer=looped or mixed_lookup or block_template
                                       or lazy_template_vars or include_aliases or keyword_aliases
-                                      or task.get("_missing_literal_unarchive_source")))
+                                      or task.get("_missing_literal_unarchive_source") or debug_aliases))
         ctx.update(higher_vars)
         if "include_selector_inputs" in task and self.vars.get("__ansiroll_controller_config", {}).get(
                 "DEFAULT_HASH_BEHAVIOUR") == "merge":
@@ -7468,7 +7934,7 @@ class Runtime:
         for i, source in enumerate(loop):
             if type(source) is not str or type(items[i]) is not _UnsafeText:
                 continue
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.parse_inline(source)
             if all(isinstance(node, jinja2.nodes.Output) and
                    all(isinstance(part, (jinja2.nodes.Const, jinja2.nodes.TemplateData))
                        for part in node.nodes)
@@ -7996,8 +8462,11 @@ class Runtime:
             self.diff_mode = inherited_diff_mode
             self.become_user = inherited_become_user
         # Module output is data, never a template (Ansible marks it unsafe).
+        debug_display = getattr(res, "debug_display", None)
         res = _ExecutorResult(_mark_unsafe(res), getattr(res, "executor_fields", ()),
                               callback_diagnostics=getattr(res, "callback_diagnostics", None))
+        if debug_display is not None:
+            res.debug_display = debug_display
         if res.get("_ansiroll_action_skipped"):
             # Core 2.19+ catches an action skip outside its attempt loop.
             attempt = None
@@ -8410,7 +8879,17 @@ class Runtime:
         if name == "assert":
             # Its condition expressions are interpreted only by when().
             raw_args = {k: v for k, v in raw_args.items() if k != "that"}
-        args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        legacy_debug = name == "debug" and _legacy_templating()
+        if legacy_debug:
+            # Lazy task variables retain their own scopes. Let member renders
+            # use debug's padding rules without changing variable precedence.
+            with self.templater._legacy_debug_args(self._legacy_omit_token):
+                args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
+        else:
+            if name == "debug" and ctx.get("omit") is _OMIT and _core_at_least(2, 19):
+                # Mapping keys keep Core's representation of the omit value.
+                ctx = {**ctx, "omit": _KEYWORD_OMIT}
+            args = self._render_action_args(raw_args, ctx, args_cache, source_task=task)
         # Ansible accepts the complete module argument dictionary through a
         # single template, representing it internally as `_raw_params`.
         if (
@@ -8427,6 +8906,8 @@ class Runtime:
                 _fail_on_undef(params)
                 raise ValueError("assert args must resolve to a dictionary")
             args = {**params, **{key: value for key, value in args.items() if key != "_variable_params"}}
+        if name == "debug":
+            args = _omit_debug_args(args, self._legacy_omit_token if _legacy_templating() else None)
         authored = task.get("args") or {}
         self._executed_task_args = {**args, "that": authored["that"]} if name == "assert" and "that" in authored else args
         if name == "debug":
@@ -8442,19 +8923,35 @@ class Runtime:
                                     "resolving value for %r: %s" % (key, ex)),
                         }
                     raise
+            argument_error = _debug_argument_error(args)
+            if argument_error is not None:
+                return {"changed": False, "failed": True, "msg": argument_error}
+            # Standalone artifacts run at verbosity zero.
+            if self.on_result is None and _debug_verbosity(args) > 0:
+                return {"changed": False, "failed": False, "skipped": True, "skipped_reason": "Verbosity threshold not met."}
             if "var" in args:
                 key = args["var"]
                 # `var:` takes an expression (often dotted), evaluated against vars.
-                try:
-                    val = self.templater.evaluate(key, ctx)
-                except VarsFilesError:
-                    raise
-                except jinja2.UndefinedError as ex:
-                    val = _captured(str(ex))
-                except Exception:
-                    val = ctx.get(key, self.vars.get(key))
-                return {"changed": False, key: _debug_var_value(val),
-                        "_ansible_verbose_always": True}
+                with self.templater._legacy_debug_args(self._legacy_omit_token if legacy_debug else None):
+                    try:
+                        expression = key
+                        if legacy_debug:
+                            # Legacy Core templates the name as inline text.
+                            expression = _escape_inline_backslashes("{{ %s }}" % key, self.templater.env)[3:-3]
+                        val = self.templater.evaluate(expression, ctx)
+                    except VarsFilesError:
+                        raise
+                    except jinja2.UndefinedError as ex:
+                        val = _captured(str(ex))
+                    except Exception:
+                        val = ctx.get(key, self.vars.get(key))
+                    val = _debug_var_value(val)
+                result = {"changed": False, key: val, "_ansible_verbose_always": True}
+                if self.on_result is None and self.pretty and key in ("_ansible_verbose_always", "_ansible_item_label"):
+                    # Keep the requested value when the executor writes a marker with the same name.
+                    result = _ExecutorResult(result)
+                    result.debug_display = (key, val)
+                return result
             return {
                 "changed": False,
                 "msg": args.get("msg", "Hello world!"),
@@ -8526,7 +9023,7 @@ class Runtime:
         legacy_omit = self._legacy_omit_token if not modern else None
 
         def omitted(value):
-            return isinstance(value, _Omit) or (
+            return value is _KEYWORD_OMIT or isinstance(value, _Omit) or (
                 legacy_omit is not None and isinstance(value, str) and value == legacy_omit)
 
         def finalize(value):
@@ -8596,7 +9093,7 @@ class Runtime:
         # Only the text in an authored Jinja literal can be restored as
         # template source. Never infer trust from the rendered value alone.
         try:
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.parse_inline(source)
         except jinja2.TemplateSyntaxError:
             return value
         nodes = jinja2.nodes
@@ -9312,6 +9809,7 @@ class Runtime:
         return raw, dict(current or default or {})
 
     def _set_hostvars_for_scope(self, ctx, hostvars, current):
+        _hide_modern_omit(current)
         if isinstance(hostvars, _StandaloneHostVarsBinding):
             hostvars.current = current
         else:
@@ -10769,6 +11267,11 @@ def _encode_delegated_key(key):
         return {"complex": [key.real, key.imag]}
     if key is Ellipsis:
         return {"ellipsis": True}
+    # The controller can send back a register containing Core's omit key.
+    # The standalone agent keeps its own marker and needs no Ansible import.
+    core_templating = sys.modules.get("ansible._internal._templating._utils")
+    if key is _KEYWORD_OMIT or key is getattr(core_templating, "Omit", _KEYWORD_OMIT):
+        return {"keyword_omit": True}
     raise TypeError("Unsupported delegated mapping key type %s" % type(key).__name__)
 
 
@@ -10902,9 +11405,11 @@ def _restore_loop_allitems(result, packed, restore):
     return result
 
 
-def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text):
+def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTemplate, native_text=_legacy_native_text,
+                          keyword_omit=_KEYWORD_OMIT):
     if isinstance(key, list):
-        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text) for part in key)
+        return tuple(_decode_delegated_key(part, fact_template=fact_template, native_text=native_text,
+                                           keyword_omit=keyword_omit) for part in key)
     if isinstance(key, dict):
         if "fact_template" in key:
             return fact_template(key["fact_template"])
@@ -10918,6 +11423,8 @@ def _decode_delegated_key(key, *, mapping_key=True, fact_template=_FactKeyTempla
             return complex(*key["complex"])
         if "ellipsis" in key:
             return Ellipsis
+        if "keyword_omit" in key:
+            return keyword_omit
         if "native_text" in key:
             return native_text(*key["native_text"])
         return _decode_iso_datetime(key["datetime"], mapping_key=mapping_key)
@@ -11027,20 +11534,23 @@ def _restore_startup_loop_items(wire, snapshots):
 
 
 def _restore_delegated_mapping_keys(value, mapping_keys, *, fact_template=_FactKeyTemplate,
-                                    native_text=_legacy_native_text):
+                                    native_text=_legacy_native_text, keyword_omit=_KEYWORD_OMIT):
     # Decode inner mappings before changing the keys used to reach them.
     for path, keys in reversed(mapping_keys):
         container = value
         for key in path:
             container = container[key]
-        entries = {_decode_delegated_key(key, fact_template=fact_template, native_text=native_text): container[str(index)]
-                   for index, key in enumerate(keys)}
+        entries = {
+            _decode_delegated_key(key, fact_template=fact_template, native_text=native_text,
+                                  keyword_omit=keyword_omit): container[str(index)]
+            for index, key in enumerate(keys)
+        }
         container.clear()
         container.update(entries)
     return value
 
 
-def _public_loop_payload(value):
+def _public_loop_payload(value, *, json_keys=False):
     packed = _pack_include_value(value)
     # Walk the same paths as the typed codec, but use JSON-safe keys for
     # display. Preserve existing text keys even when a typed key spells one.
@@ -11052,11 +11562,12 @@ def _public_loop_payload(value):
         text_keys = {str(key) for key in decoded if isinstance(key, str)}
         display = {}
         for i, key in enumerate(decoded):
-            name = str(key)
+            key_text = json.dumps(key) if json_keys and (key is None or isinstance(key, (int, float))) else str(key)
+            name = key_text
             if not isinstance(key, str):
                 suffix = 1
                 while name in text_keys or name in display:
-                    name = "%s (%d)" % (key, suffix)
+                    name = "%s (%d)" % (key_text, suffix)
                     suffix += 1
             display[name] = container[str(i)]
         container.clear()
@@ -11145,6 +11656,9 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
     """Return the serializable part of a task context for controller actions."""
     safe = {}
     scope = templater._play_var_scope(ctx, strict=False) if templater is not None else ctx
+    modern_template = template_metadata is not None and _core_at_least(2, 19)
+    template_markers = (_UnavailableControllerVault, _KeywordOmit) if modern_template else (
+        _UnavailableControllerVault,)
     for key, value in (ctx or {}).items():
         if key in ("vars", _DEFER_LOOKUP_NAMES, _TEMPLATE_FILE_TEXT):
             continue
@@ -11181,9 +11695,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                         isinstance(value, (_LazyTplDict, _LazyTplList)) and value._dynamic):
                     value = templater.resolve_variable(key, value, scope)
                     eager_snapshot = resolve_keys is None
-            unavailable_vault = template_metadata is not None and _contains_wire_types(
-                value, (_UnavailableControllerVault,))
-            if eager_snapshot and not unavailable_vault:
+            if modern_template and key == "omit" and (value is _OMIT or value is _KEYWORD_OMIT):
+                # The file renderer must use the same marker as the unpacked keys.
+                safe[key] = None
+                template_metadata[key] = {"undefined": [], "scalars": [((), {"keyword_omit": True})]}
+                continue
+            typed_template = template_metadata is not None and _contains_wire_types(value, template_markers)
+            if eager_snapshot and not typed_template:
                 value = _delegate_template_value(value)
             # Materialize lazy values once so sending the frame cannot
             # resolve the same context a second time.
@@ -11193,13 +11711,13 @@ def _delegate_vars(ctx, templater=None, resolve_keys=None, deferred=None, *,
                 if any(packed.values()):
                     metadata[key] = packed
             elif template_metadata is not None and (
-                    unavailable_vault or (template_native_text and (
+                    typed_template or (template_native_text and (
                         _contains_typed_mapping_keys(value)
                         or _contains_wire_types(value, (_LegacyNativeText,) + _WIRE_SCALAR_TYPES)))):
                 packed = _pack_delegated_value(
                     value, preserve_scalars=template_native_text,
                     native_text_type=_LegacyNativeText if template_native_text else None,
-                    preserve_unsafe=unavailable_vault and eager_snapshot)
+                    preserve_unsafe=typed_template and eager_snapshot)
                 safe[key] = packed.pop("value")
                 template_metadata[key] = packed
             else:

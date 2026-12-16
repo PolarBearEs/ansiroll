@@ -169,6 +169,351 @@ def test_deferred_vars_file_does_not_embed_controller_environment(tmp_path, monk
         }]
 
 
+@pytest.mark.parametrize("include", [False, True])
+def test_standalone_replays_inventory_filenames(tmp_path, include):
+    playbook = tmp_path / "play.yml"
+    (tmp_path / "profiles").mkdir()
+    (tmp_path / "tasks").mkdir()
+    for name in ("local", "worker"):
+        (tmp_path / "profiles" / (name + ".yml")).write_text(f"selected: {name}\n")
+        (tmp_path / "tasks" / (name + ".yml")).write_text(f"- debug: {{msg: task-{name}}}\n")
+    extra_task = "    - include_tasks: \"tasks/{{ inventory_hostname_short | default('local') }}.yml\"\n"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars_files:
+    - "profiles/{{ inventory_hostname_short | default('local') }}.yml"
+  tasks:
+    - assert: {that: selected == 'worker'}
+""" + (extra_task if include else ""))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    shutil.rmtree(tmp_path / "profiles")
+    shutil.rmtree(tmp_path / "tasks")
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=30, env=dict(os.environ, ANSIROLL_HOST="worker.example"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    if include:
+        assert "task-worker" in result.stdout
+        assert "task-local" not in result.stdout
+
+
+def test_standalone_replays_inventory_include_inside_known_parent(tmp_path):
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "wrapper.yml").write_text(
+        '- include_tasks: "{{ inventory_hostname_short | default(\'local\') }}.yml"\n')
+    (profiles / "worker.yml").write_text("- debug: {msg: selected-worker}\n")
+    (profiles / "local.yml").write_text("- fail: {msg: selected-hostless-default}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars: {task_dir: profiles}
+  tasks:
+    - include_tasks: '{{ task_dir }}/wrapper.yml'
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=30, env=dict(os.environ, ANSIROLL_HOST="worker.example"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "selected-worker" in result.stdout
+
+
+def test_standalone_replays_inventory_selector_from_role_defaults(tmp_path):
+    defaults = tmp_path / "roles" / "fixture" / "defaults"
+    defaults.mkdir(parents=True)
+    (defaults / "main.yml").write_text("profile_file: 'profiles/{{ inventory_hostname_short }}.yml'\n")
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "worker.yml").write_text("selected: worker\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  roles: [fixture]
+  vars_files: ['{{ profile_file }}']
+  tasks:
+    - assert: {that: selected == 'worker'}
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=30, env=dict(os.environ, ANSIROLL_HOST="worker.example"))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("has_later_file", [False, True])
+@pytest.mark.parametrize("leading", [False, True])
+def test_standalone_replays_inventory_vars_file_as_fallback(tmp_path, has_later_file, leading):
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "warm.yml").write_text("selected: compile-choice\n")
+    (tmp_path / "warm").mkdir()
+    (tmp_path / "warm" / "settings.yml").write_text("selected: compile-choice\n")
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    (worker / "settings.yml").write_text("selected: inventory\n")
+    (tmp_path / "suffix.yml").write_text("unused: true\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars: {stage: warm}
+  vars_files:
+    - ['EARLIER', '{{ inventory_hostname_short }}/settings.yml']
+LATER  tasks:
+    - assert: {that: selected == 'inventory'}
+""".replace("LATER", "    - suffix.yml\n" if has_later_file else "").replace(
+        "EARLIER", "{{ stage }}/settings.yml" if leading else "profiles/{{ stage }}.yml"))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_HOST="worker.example", ANSIROLL_EXTRA_VARS='{"stage": "cold"}'),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_inventory_selector_replays_after_deferred_override_is_removed(tmp_path):
+    (tmp_path / "first-warm.yml").write_text("inventory_hostname_short: alias\n")
+    (tmp_path / "first-cold.yml").write_text("unused: true\n")
+    for host in ("alias", "worker"):
+        directory = tmp_path / host
+        directory.mkdir()
+        (directory / "settings.yml").write_text(f"selected: {host}\n")
+        (directory / "tasks.yml").write_text(f"- debug: {{msg: include-{host}}}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars: {stage: warm}
+  vars_files:
+    - 'first-{{ stage }}.yml'
+    - '{{ inventory_hostname_short }}/settings.yml'
+  tasks:
+    - assert: {that: selected == 'worker'}
+    - include_tasks: '{{ inventory_hostname_short }}/tasks.yml'
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_HOST="worker.example", ANSIROLL_EXTRA_VARS='{"stage": "cold"}'),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "include-worker" in result.stdout
+
+
+@pytest.mark.parametrize("member", ["profile.settings", "profile['settings']"])
+def test_standalone_inventory_selector_projects_mapping_aliases_and_mutable_components(tmp_path, member):
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "worker-cold.yml").write_text("selected: cold\n")
+    (profiles / "tasks-worker-cold.yml").write_text("- debug: {msg: include-cold}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    suffix: warm
+    profile:
+      settings: "profiles/{{ inventory_hostname_short }}-{{ suffix }}.yml"
+      tasks: "profiles/tasks-{{ inventory_hostname_short }}-{{ suffix }}.yml"
+  vars_files:
+    - "{{ MEMBER }}"
+  tasks:
+    - assert: {that: selected == 'cold'}
+    - include_tasks: "{{ profile['tasks'] }}"
+""".replace("MEMBER", member))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_HOST="worker.example", ANSIROLL_EXTRA_VARS='{"suffix": "cold"}'),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "include-cold" in result.stdout
+
+
+def test_standalone_inventory_selector_projects_default_filter_operands(tmp_path):
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "dev.yml").write_text("selected: dev\n")
+    (profiles / "worker.yml").write_text("selected: worker\n")
+    (profiles / "tasks-dev.yml").write_text("- debug: {msg: include-dev}\n")
+    (profiles / "tasks-worker.yml").write_text("- debug: {msg: include-worker}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars:
+    profile_file: "profiles/{{ inventory_hostname_short | default('dev') }}.yml"
+    tasks_file: "profiles/tasks-{{ inventory_hostname_short | default('dev') }}.yml"
+  vars_files:
+    - "{{ profile_file | default('profiles/dev.yml') }}"
+  tasks:
+    - assert: {that: selected == 'worker'}
+    - include_tasks:
+        file: "{{ tasks_file | d(default_value='profiles/tasks-dev.yml') }}"
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    shutil.rmtree(profiles)
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_HOST="worker.example"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "include-worker" in result.stdout
+
+
+def test_standalone_inventory_selector_projects_nested_conditional_paths(tmp_path):
+    for group in ("worker", "default"):
+        directory = tmp_path / "profiles" / group
+        directory.mkdir(parents=True)
+        (directory / "settings.yml").write_text(f"selected: {group}\n")
+        (directory / "tasks.yml").write_text(f"- debug: {{msg: include-{group}}}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars: {use_group: true}
+  vars_files:
+    - "{{ ('profiles/' ~ group_names[0] ~ '/settings.yml') if use_group else 'profiles/default/settings.yml' }}"
+  tasks:
+    - assert: {that: selected == 'worker'}
+    - include_tasks: "{{ ('profiles/' ~ group_names[0] ~ '/tasks.yml') if use_group else 'profiles/default/tasks.yml' }}"
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_EXTRA_VARS='{"group_names": ["worker"]}'),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "include-worker" in result.stdout
+
+
+def test_standalone_inventory_include_preserves_parent_and_vars_file_selection(tmp_path):
+    wrapper = tmp_path / "worker"
+    phases = wrapper / "phases"
+    phases.mkdir(parents=True)
+    (phases / "cleanup.yml").write_text("- debug: {msg: selected-cleanup}\n")
+    (wrapper / "wrapper.yml").write_text("""- include_tasks: '{{ inventory_hostname_short }}.yml'
+- include_tasks: 'phases/{{ phase }}.yml'
+""")
+    (wrapper / "worker.yml").write_text("- debug: {msg: selected-worker}\n")
+    (tmp_path / "profile-worker.yml").write_text("phase: cleanup\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars_files:
+    - 'profile-{{ inventory_hostname_short }}.yml'
+  tasks:
+    - include_tasks: '{{ inventory_hostname_short }}/wrapper.yml'
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                            text=True, timeout=30, env=dict(os.environ, ANSIROLL_HOST="worker.example"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "selected-worker" in result.stdout
+    assert "selected-cleanup" in result.stdout
+
+
+@pytest.mark.parametrize(("expression", "selected"), [
+    ("group_names[0] | regex_search('[a-z]+$')", "prod"),
+    ("group_names[0] | regex_replace('^stage-', '')", "prod"),
+    ("group_names[0] | profile_filter", "custom"),
+])
+def test_standalone_inventory_vars_file_is_available_before_setup(tmp_path, expression, selected):
+    plugin_dir = tmp_path / "filter_plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "profile.py").write_text("""class FilterModule:
+    def filters(self):
+        return {"profile_filter": lambda value: "custom"}
+""")
+    for name in ("prod", "custom"):
+        profile = tmp_path / "profiles" / name
+        profile.mkdir(parents=True)
+        (profile / "settings.yml").write_text(f"setup_profile: {name}\n")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: true
+  environment:
+    ANSIROLL_TEST_SETUP_PROFILE: '{{ setup_profile }}'
+  vars_files:
+    - "{{ 'profiles/' ~ (EXPRESSION) ~ '/settings.yml' }}"
+  tasks:
+    - assert:
+        that:
+          - setup_profile == 'SELECTED'
+          - ansible_facts.env.ANSIROLL_TEST_SETUP_PROFILE == 'SELECTED'
+""".replace("EXPRESSION", expression).replace("SELECTED", selected))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=45,
+        env=dict(os.environ, ANSIROLL_EXTRA_VARS=json.dumps({"group_names": ["stage-prod"]})),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_standalone_inventory_candidate_bundle_uses_approved_roots(tmp_path, monkeypatch):
+    playdir = tmp_path / "play"
+    playdir.mkdir()
+    playbook = playdir / "play.yml"
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars_files:
+    - ["profiles/{{ inventory_hostname_short }}.yml", fallback.yml]
+  tasks: []
+""")
+    (playdir / "fallback.yml").write_text("fallback: true\n")
+    profiles = playdir / "profiles"
+    profiles.mkdir()
+    outside = tmp_path / "outside.yml"
+    outside.write_text("outside: synthetic-fixture\n")
+    (profiles / "linked.yml").symlink_to(outside)
+    (profiles / "local.yml").write_text(
+        'unused: "{{ lookup(\'env\', \'ANSIROLL_TEST_INVENTORY_CANDIDATE\') }}"\n')
+    monkeypatch.setenv("ANSIROLL_TEST_INVENTORY_CANDIDATE", "synthetic-controller-value")
+    source = compile_playbook(str(playbook))[0]
+    play, = _compiled_plays(source, playdir)
+    files = play["deferred_vars_files"][0]["files"]
+    assert set(files) == {str(profiles / "local.yml"), str(playdir / "fallback.yml")}
+    assert "ANSIROLL_TEST_INVENTORY_CANDIDATE" not in play.get("controller_env", {})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(source)
+    result = subprocess.run(
+        [sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, ANSIROLL_HOST="linked.example"),
+    )
+    assert result.returncode != 0
+    assert "selected a path outside its approved sources" in result.stderr
+
+
+@pytest.mark.parametrize("source", ["compile-extra", "static-file"])
+def test_standalone_inventory_file_respects_fixed_group(tmp_path, source):
+    playbook = tmp_path / "play.yml"
+    initial = "    - groups.yml\n" if source == "static-file" else ""
+    if initial:
+        (tmp_path / "groups.yml").write_text("group_names: [fixed]\n")
+    playbook.write_text("""- hosts: all
+  gather_facts: false
+  vars_files:
+FIRST    - "profiles/{{ group_names[0] }}/settings.yml"
+  tasks:
+    - assert: {that: chosen == 'fixed'}
+""".replace("FIRST", initial))
+    for name in ("fixed", "launch"):
+        profile = tmp_path / "profiles" / name
+        profile.mkdir(parents=True)
+        (profile / "settings.yml").write_text(f"chosen: {name}\n")
+    extra = {"group_names": ["fixed"]} if source == "compile-extra" else {}
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook), extra_vars=extra)[0])
+    launcher = ("import runpy, sys; runpy.run_path(sys.argv[1], run_name='__main__', "
+                "init_globals={'_INJECTED_VARS': {'group_names': ['launch']}})")
+    result = subprocess.run([sys.executable, "-c", launcher, str(artifact)], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_unreadable_deferred_vars_file_reports_an_error_only_when_selected(tmp_path, monkeypatch):
     import builtins
 
@@ -3725,6 +4070,72 @@ def test_vars_file_replay_does_not_cache_templated_vars_lookup_terms():
     assert runtime._pre_setup_template_inputs(dynamic, {"first": "a"}, selector=True) is None
 
 
+@pytest.mark.parametrize(("alias", "path", "expected"), [
+    ("{{ 'fast' }}", ("fast",), 1),
+    (" {{- 'fast' -}} ", ("fast",), 1),
+    (" {{ 'fast' }} ", (" fast ",), 2),
+    ("{{ 'fast' }}\n", ("fast\n",), 3),
+    ("{{ 'fast' }}\n\n", ("fast\n\n",), 5),
+    (" {{- 'fast' -}}\n", ("fast\n",), 3),
+    ("{{ 0 }}\n", (0,), 4),
+])
+def test_selector_input_paths_respect_inline_alias_whitespace(alias, path, expected):
+    runtime = Runtime({}, "", {})
+    context = {"key": alias, "choices": {"fast": 1, " fast ": 2, "fast\n": 3, 0: 4, "fast\n\n": 5}}
+    source = "{{ choices[key] }}"
+    paths = set()
+
+    assert runtime._pre_setup_template_inputs(source, context, paths=paths, selector=True) == context
+    assert paths == {("key", ()), ("choices", path)}
+    assert runtime.templater.render_string(source, context) == expected
+
+
+def test_legacy_native_selector_input_paths_preserve_padded_integer_keys(monkeypatch):
+    from ansiroll import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    runtime = Runtime({}, "", {})
+    context = {
+        "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": True},
+        "profile": "{{ 0 }} ",
+        "settings": [23, "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}"],
+    }
+    source = "{{ settings[profile] }}"
+    paths = set()
+
+    assert runtime._pre_setup_template_inputs(source, context, paths=paths, selector=True) is not None
+    assert paths == {("profile", ()), ("settings", (0,))}
+    assert runtime.templater.render_string(source, context) == 23
+
+
+@pytest.mark.parametrize("profile", [" {{- 'fast' -}} ", "{{ 'fast' }}\n", "{{ 'fast' }}\n\n"])
+def test_standalone_gather_timeout_ignores_unused_member_with_whitespace_alias(tmp_path, monkeypatch, profile):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""
+- hosts: localhost
+  vars_files: ['settings-{{ mode }}.yml']
+  gather_timeout: '{{ settings[profile] }}'
+  tasks: []
+""")
+    (tmp_path / "settings-local.yml").write_text(json.dumps({
+        "profile": profile,
+        "settings": {
+            "fast": 23,
+            "fast\n": 23,
+            "fast\n\n": 23,
+            "unused": "{{ lookup('env', 'ANSIROLL_UNUSED_GATHER_TIMEOUT') }}",
+        },
+    }))
+    source, _ = compile_playbook(str(playbook))
+    plan = _compiled_plays(source, tmp_path)[0]
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"mode": "local"})
+    called = []
+    monkeypatch.setattr(runtime, "run_module",
+                        lambda action, args, **kwargs: called.append((action, args)) or {"ansible_facts": {}})
+    runtime.run_play(plan)
+    assert called == [("ansible.builtin.setup", {"gather_timeout": 23})]
+
+
 def test_standalone_replays_later_vars_file_after_launch_selected_earlier_file(tmp_path):
     playbook = tmp_path / "play.yml"
     playbook.write_text("""- hosts: localhost
@@ -5213,6 +5624,45 @@ def test_timeout_vars_file_retains_role_defaults_for_alternate_selector_arm(tmp_
     assert called == [("ansible.builtin.setup", {"gather_timeout": 45})]
 
 
+def test_controller_timeout_tracks_branch_selected_by_configured_null_text(tmp_path, monkeypatch):
+    from ansible import constants as C
+    from ansiroll.loader import _core_version
+
+    if _core_version() < (2, 19):
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", False)
+    monkeypatch.setattr(C, "DEFAULT_NULL_REPRESENTATION", "NULL")
+    monkeypatch.setenv("ANSIROLL_TIMEOUT_SUFFIX", "x")
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(json.dumps([{
+        "hosts": "localhost",
+        "vars": {"nullable": None, "key": "{{ nullable }}\n", "first": 23, "second": 80},
+        "gather_timeout": (
+            "{{ (first if key == 'NULL' else second) + (lookup('env', 'ANSIROLL_TIMEOUT_SUFFIX') | length) }}"
+        ),
+        "tasks": [],
+    }]))
+    source, _ = compile_playbook(str(playbook))
+    plan = _compiled_plays(source, tmp_path)[0]
+    legacy = _core_version() < (2, 19)
+    selected, unused = ("first", "second") if legacy else ("second", "first")
+    assert plan["gather_timeout"] == (24 if legacy else 81)
+
+    for name in (selected, unused):
+        frames = []
+        calls = []
+        runtime = Runtime({}, "", {"inventory_hostname": "localhost"},
+                          extra_vars={name: 45}, on_result=frames.append)
+        monkeypatch.setattr(
+            runtime, "run_module", lambda action, args, **kwargs: calls.append((action, args)) or {"ansible_facts": {}}
+        )
+        runtime.run_play(plan)
+        if name == unused:
+            assert calls == [("ansible.builtin.setup", {"gather_timeout": plan["gather_timeout"]})]
+        else:
+            assert not calls
+            assert "cannot be rendered before setup" in frames[0]["result"]["msg"]
+
+
 def test_controller_timeout_uses_local_computed_key_invalidation(tmp_path, monkeypatch):
     monkeypatch.setenv("ANSIROLL_TIMEOUT_SUFFIX", "x")
     playbook = tmp_path / "play.yml"
@@ -5808,6 +6258,252 @@ def test_extra_vars_support_key_value_json_and_file(tmp_path):
         "name": "example", "enabled": "true", "typed": True,
         "from_file": 3, "override": "file",
     }
+
+
+@pytest.mark.parametrize("action", ["debug", "ansible.builtin.debug", "ansible.legacy.debug"])
+def test_standalone_debug_displays_messages_and_censors_no_log(tmp_path, monkeypatch, action):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Display a sample message
+      {action}: {{msg: visible sample payload}}
+    - name: Censor a sample message
+      {action}: {{msg: hidden sample payload}}
+      no_log: true
+""")
+    source, _ = compile_playbook(str(playbook))
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(source)
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert '"msg": "visible sample payload"' in proc.stdout
+    assert '"censored":' in proc.stdout
+    assert "hidden sample payload" not in proc.stdout + proc.stderr
+
+
+def test_standalone_qualified_debug_preserves_display_boundaries(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    threshold: 1
+    _sample: explicit variable fixture
+    _ansible_sample: prefixed variable fixture
+  tasks:
+    - ansible.builtin.debug:
+        msg: above threshold fixture
+        verbosity: "{{ threshold }}"
+    - ansible.builtin.debug:
+        msg: default threshold fixture
+        verbosity: "{{ missing_threshold | default(omit) }}"
+    - ansible.builtin.debug:
+        msg: "{{ item.label }}"
+      loop: [{label: selected fixture, other: unselected fixture}]
+      loop_control:
+        label: "{{ item.label }}"
+    - ansible.builtin.debug:
+        msg: "{{ {('one', 'two'): 'tuple value fixture'} }}"
+    - ansible.builtin.debug:
+        var: _sample
+    - ansible.builtin.debug:
+        var: _ansible_sample
+    - ansible.builtin.debug:
+        var: _ansible_verbose_always
+      vars: {_ansible_verbose_always: exposed marker-name fixture}
+    - ansible.builtin.debug:
+        var: _ansible_verbose_always
+      vars: {_ansible_verbose_always: censored marker-name fixture}
+      no_log: true
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "above threshold fixture" not in proc.stdout
+    assert '"msg": "default threshold fixture"' in proc.stdout
+    assert "(item=selected fixture)" in proc.stdout
+    assert "unselected fixture" not in proc.stdout
+    assert '"msg": "selected fixture"' in proc.stdout
+    assert "tuple value fixture" in proc.stdout
+    assert '"_sample": "explicit variable fixture"' in proc.stdout
+    assert '"_ansible_sample": "prefixed variable fixture"' in proc.stdout
+    assert '"_ansible_verbose_always": "exposed marker-name fixture"' in proc.stdout
+    assert "censored marker-name fixture" not in proc.stdout + proc.stderr
+
+
+def test_standalone_debug_does_not_display_the_loop_label_as_the_requested_var(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    _ansible_item_label: requested value fixture
+  tasks:
+    - ansible.builtin.debug: {var: _ansible_item_label}
+      loop: [one]
+      loop_control:
+        label: label fixture
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "(item=label fixture)" in proc.stdout
+    assert '"_ansible_item_label": "requested value fixture"' in proc.stdout
+
+
+@pytest.mark.parametrize("verbosity", ['"2.0"', "0.5", "null"])
+def test_standalone_debug_matches_native_verbosity_conversion(tmp_path, monkeypatch, verbosity):
+    playbook = f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: conversion fixture
+        verbosity: {verbosity}
+"""
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True,
+                          text=True, timeout=30)
+
+    assert (proc.returncode == 0) == (linear.returncode == 0), (
+        proc.stdout + proc.stderr + linear.stdout + linear.stderr
+    )
+    if linear.returncode == 0:
+        assert ("conversion fixture" in proc.stdout) == ("conversion fixture" in linear.stdout)
+
+
+@pytest.mark.parametrize(("arguments", "kind"), [
+    pytest.param("msg: fixture message, var: omitted_fixture", "conflict", id="conflicting-options"),
+    pytest.param("var: true", "type", id="boolean-name"),
+    pytest.param("var: [one, two]", "type", id="list-name"),
+    pytest.param("fixture_option: fixture", "unsupported", id="unsupported-option"),
+    pytest.param('msg: fixture message, var: "{{ omit }}"', None, id="omit-before-validation"),
+    pytest.param("var: null", None, id="null-name"),
+])
+def test_standalone_debug_validates_finalized_arguments_before_verbosity(tmp_path, monkeypatch, arguments, kind):
+    from ansiroll.loader import _core_version
+
+    playbook = f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug: {{{arguments}, verbosity: 1}}
+"""
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    compiled = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+
+    failures = {
+        "conflict": "mutually exclusive" if _core_version() >= (2, 15) else "incompatible options",
+        "type": "is not a string" if _core_version() >= (2, 19) else None,
+        "unsupported": "fixture_option",
+    }
+    message = failures.get(kind)
+    if message:
+        assert linear.returncode == 2, linear.stdout + linear.stderr
+        assert compiled.returncode == 1, compiled.stdout + compiled.stderr
+        assert message in linear.stdout and message in compiled.stdout
+    else:
+        assert linear.returncode == compiled.returncode == 0
+        assert "skipping:" in linear.stdout and "skipping:" in compiled.stdout
+
+
+def test_standalone_debug_verbosity_does_not_treat_ordinary_omit_override_as_token(tmp_path, monkeypatch):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: above threshold fixture
+        verbosity: 1
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", '{"omit": 1}')
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "skipping: [localhost]" in proc.stdout
+    assert "above threshold fixture" not in proc.stdout
+
+
+def test_standalone_debug_rejects_verbosity_that_resembles_a_legacy_omit_token(tmp_path, monkeypatch):
+    literal_token = "__omit_place_holder__" + "a" * 40
+    group_vars = tmp_path / "group_vars"
+    group_vars.mkdir()
+    (group_vars / "all.yml").write_text(json.dumps({"omit": literal_token}))
+    playbook = tmp_path / "play.yml"
+    playbook.write_text(f"""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: invalid verbosity fixture
+        verbosity: "{literal_token}"
+""")
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(playbook))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "invalid verbosity fixture" not in proc.stdout
+
+
+@pytest.mark.parametrize("override", ["disabled", 1])
+@pytest.mark.parametrize("source", ["launch", "group_vars"])
+def test_standalone_debug_preserves_legacy_omit_in_verbosity(tmp_path, monkeypatch, override, source):
+    from ansiroll.loader import _core_version
+
+    if _core_version() >= (2, 19):
+        pytest.skip("legacy Core adds the omit token after merging extra vars")
+    playbook = """- hosts: localhost
+  gather_facts: false
+  tasks:
+    - ansible.builtin.debug:
+        msg: direct omit fixture
+        verbosity: "{{ omit }}"
+    - ansible.builtin.debug:
+        msg: aliased omit fixture
+        verbosity: "{{ threshold }}"
+      vars:
+        threshold: "{{ omit }}"
+"""
+    extra = {}
+    if source == "group_vars":
+        group_vars = tmp_path / "group_vars"
+        group_vars.mkdir()
+        (group_vars / "all.yml").write_text(json.dumps({"omit": override}))
+    else:
+        extra["omit"] = override
+    linear = _run_strategy_play(tmp_path, playbook, "-c", "local", "-e", json.dumps(extra),
+                                environment={"ANSIBLE_STRATEGY": "linear"})
+    artifact = tmp_path / "compiled.py"
+    artifact.write_text(compile_playbook(str(tmp_path / "play.yml"))[0])
+    monkeypatch.delenv("ANSIROLL_RAW", raising=False)
+    monkeypatch.setenv("ANSIROLL_EXTRA_VARS", json.dumps(extra))
+    proc = subprocess.run([sys.executable, str(artifact)], cwd=tmp_path,
+                          capture_output=True, text=True, timeout=30)
+
+    assert linear.returncode == proc.returncode == 0, linear.stdout + linear.stderr + proc.stdout + proc.stderr
+    for message in ("direct omit fixture", "aliased omit fixture"):
+        assert message in linear.stdout
+        assert message in proc.stdout
 
 
 def test_compiled_simple_runs_and_matches(tmp_path):

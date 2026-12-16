@@ -99,6 +99,242 @@ def _assert_parity(tmp_path, playbook, files=None, use_strategy=False):
 
 
 @pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("legacy_native", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Jinja native mode")),
+], ids=["default", "legacy-native"])
+def test_inline_template_whitespace_matches_linear(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    cases = [
+        ("{{ 'value' }}\n", "value\n"),
+        (" \t{{ 'value' }} \t", " \tvalue \t"),
+        (" \t{{- 'value' }} \n", "value \n"),
+        (" \t{{ 'value' -}} \n", " \tvalue\n"),
+        (" \t{{- 'value' -}}  ", "value"),
+        ("{{ 'value' }}\n\n", "value\n\n"),
+        ("{% set value = 'ok' %}\n{{ value }}", "ok"),
+        ("{% set value = 'ok' %}\n\n{{ value }}", "\nok"),
+        ("{% set value = 'ok' -%}\n\n{{ value }}", "ok"),
+        ("{% set value = 'ok' %}\n{{ value }}{% set unused = 1 %}\n", "ok\n"),
+        ("{{ 'a' }}{# note #}\n{{ 'b' }}", "ab"),
+        ("{{ 'a' }}{# note +#}\n{{ 'b' }}", "a\nb"),
+        ("{{ 42 }}\n", 42 if MODERN_TEMPLATING or legacy_native else "42\n"),
+        (" {{ 42 }}", " 42"),
+        ("{{ [1, 2] }}\n", [1, 2]),
+        ("{{ [1, 2] }} ", "[1, 2] " if MODERN_TEMPLATING else [1, 2]),
+        (" \t{{- [1, 2] -}} \n", [1, 2]),
+        (" {{ [1, 2] }}", " [1, 2]"),
+    ]
+    if MODERN_TEMPLATING:
+        cases.extend([
+            (" {{ missing | default(omit) }}\n", " \n"),
+            (" {{ none }} ", " None " if Version(__version__) < Version("2.19.1") else "  "),
+            ("{{ [1, omit, {'gone': omit, 'keep': (2, omit)}] }} ", "[1, {'keep': [2]}] "),
+            ("{{ {omit: 4} }} ", "{<<Omit>>: 4} "),
+        ])
+    elif legacy_native:
+        expected = '"hello"' if Version(__version__) >= Version("2.14.1") else "hello"
+        cases.append(("{{ '\"hello\"' }} ", expected))
+    if not MODERN_TEMPLATING:
+        cases.append(("{{ range(2) }} ", [0, 1]))
+        if not legacy_native:
+            early_conversion = Version(__version__) < Version("2.13")
+            cases.extend([
+                ("{{ 'True' }}\n", "True\n" if early_conversion else True),
+                ("{{ 'False' }}\n", "False\n" if early_conversion else False),
+                ("{{ 'True' }}\n\n", "True\n\n"),
+                ("{{ 'True' | string }}\n", "True\n"),
+                ("{{ [1] }}\n \n", [1] if early_conversion else "[1]\n \n"),
+                ("{{ [1] | string }}\n \n", "[1]\n \n"),
+                ("{% if true %}{{ 'True' }}{% endif -%}\n", "True\n" if early_conversion else True),
+                ("{% if true %}{{ 'False' }}{% endif -%}\n", "False\n" if early_conversion else False),
+                ("{% if true %}{{ 'True' | string }}{% endif -%}\n", "True\n"),
+                ("{% if true %} {{ 'True' }}{% endif -%}\n", " True\n"),
+                ("{% if true %}{{ 'True' | string }}{{ '' }}{% endif -%}\n",
+                 "True\n" if early_conversion else True),
+                ("{% set text %}{{ 'True' | string }}{% endset %}{{ text }}\n", "True\n"),
+            ])
+        if not legacy_native and Version(__version__) < Version("2.13"):
+            cases.extend([
+                ("{{ [1] | string }} ", "[1] "),
+                ("{{ [missing] }} ", "[AnsibleUndefined] "),
+            ])
+    if Version(__version__) >= Version("2.16"):
+        cases.append(("{{ '{[]: 1}' }} ", "{[]: 1} "))
+    tasks = []
+    for source, _ in cases:
+        tasks.extend([
+            {"set_fact": {"rendered": source}},
+            {"debug": {"msg": "{{ rendered | to_json }}"}},
+        ])
+    playbook = json.dumps([{"hosts": "localhost", "gather_facts": False, "tasks": tasks}])
+    messages, _ = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
+    assert [json.loads(message) for message in messages] == [expected for _, expected in cases]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_collections_reject_undefined_members(tmp_path, monkeypatch, use_strategy):
+    if Version(__version__) < Version("2.13"):
+        # Legacy non-native concatenation through 2.12 stringifies Undefined
+        # inside a collection. Exercise the native mode's recursive check.
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    _, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        rendered: "{{ [{'key': missing}] }} "
+""", use_strategy=use_strategy)
+    assert recap[3] == "1"
+
+
+@pytest.mark.parametrize("legacy_native", [False, True])
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_mapping_views_match_core(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if MODERN_TEMPLATING and legacy_native:
+        pytest.skip("modern Core has a single mode")
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        labels: "{{ {'prod': 'ready'}.keys() }} "
+        pairs: "{{ {'prod': 'ready'}.items() }} "
+        values: "{{ {'prod': 'ready'}.values() }} "
+    - debug:
+        msg: "{{ [labels | list, pairs | list, values | list] | to_json }}"
+""", use_strategy=use_strategy)
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_bytes_decode_only_top_level_segments(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ 'hello'.encode() }} "
+    - debug:
+        msg: " {{ ['hello'.encode()] }} "
+""", use_strategy=use_strategy)
+    assert messages == ["hello ", " [b'hello'] "]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern padded inline container output")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_inline_output_reads_shared_containers_once(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    data:
+      stamp: "{{ lookup('pipe', 'printf x >> ' ~ ((playbook_dir ~ '/lookups') | quote) ~ '; printf ready') }}"
+  tasks:
+    - debug:
+        msg: " {{ [data] * 2 }} "
+""", use_strategy=use_strategy)
+    assert messages == [" [{'stamp': 'ready'}, {'stamp': 'ready'}] "]
+    assert (tmp_path / "lookups").read_text() == "xx"
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_padded_boolean_conditions_match_linear(tmp_path, use_strategy):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars: {enabled: true, disabled: false}
+  tasks:
+    - debug: {msg: enabled}
+      when: ' {{ enabled }} '
+    - debug: {msg: disabled}
+      when: ' {{ disabled }} '
+""", use_strategy=use_strategy)
+    assert messages == ["enabled"]
+    assert recap[4] == "1"
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy native conditions can use non-booleans")
+def test_padded_legacy_native_conditions_keep_typed_values(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", "True")
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", True)
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: integer}
+      when: ' {{ 1 }} '
+    - debug: {msg: "null"}
+      when: ' {{ none }} '
+""")
+    assert messages == ["integer"]
+    assert recap[4] == "1"
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("legacy_native", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Jinja native mode")),
+], ids=["default", "legacy-native"])
+def test_inline_null_restores_legacy_text_newlines(tmp_path, monkeypatch, use_strategy, legacy_native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(legacy_native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", legacy_native)
+    playbook = json.dumps([{"hosts": "localhost", "gather_facts": False, "tasks": [{
+        "debug": {"msg": "{{ [plain, trimmed, direct] | to_json }}"},
+        "vars": {"plain": "{{ none }}\n", "trimmed": "{{ none -}}\n", "nullable": None,
+                 "direct": "{{ nullable }}\n"},
+    }]}])
+    messages, _ = _assert_parity(tmp_path, playbook, use_strategy=use_strategy)
+    expected = None if MODERN_TEMPLATING or legacy_native else "\n"
+    assert [json.loads(message) for message in messages] == [[expected, expected, None]]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
+def test_ordinary_inline_blocks_preserve_output_types(tmp_path, monkeypatch, use_strategy, native):
+    if MODERN_TEMPLATING and not native:
+        pytest.skip("Core 2.19 and later always uses native templating")
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    if not MODERN_TEMPLATING:
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ [sequence, mapping, flag, number, absent, converted, conditional,
+          captured, multiline, mixed_literal, suffix] | to_json }}
+      vars:
+        sequence: '{% set v = [1, 2] %}{{ v }}'
+        mapping: '{% set v = {"answer": 7} %}{{ v }}'
+        flag: '{% set v = true %}{{ v }}'
+        number: '{% set v = 7 %}{{ v }}'
+        absent: '{% set v = none %}{{ v }}'
+        converted: '{% set v = [1, 2] %}{{ v | string }}'
+        conditional: '{% if flag %}{{ [1, 2] }}{% endif %}'
+        captured: '{% set v %}{{ [1, 2] }}{% endset %}{{ v }}'
+        multiline: |
+          {% set v = [1, 2] %}
+          {{ v }}
+        mixed_literal: >-
+          {% set v = "['x', true]" %}{{ v }}
+        suffix: '{% set v = [1, 2] %}{{ v }}!'
+""", use_strategy=use_strategy)
+    assert [json.loads(message) for message in messages] == [[
+        [1, 2], {"answer": 7}, True, 7 if native else "7", None if native else "",
+        "[1, 2]", [1, 2], [1, 2], [1, 2], "['x', true]" if native else ["x", True], "[1, 2]!",
+    ]]
+
+
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
 @pytest.mark.parametrize("native", [False, True], ids=["non-native", "native"])
 def test_now_alias_respects_native_templating(tmp_path, monkeypatch, use_strategy, native):
     monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
@@ -2670,6 +2906,20 @@ def test_template_file_newline_mode_does_not_affect_later_expressions():
     assert templater.render_string(source, {}) == "a\nb"
 
 
+def test_inline_block_defaults_do_not_change_explicit_file_or_legacy_keyword_settings(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.18.0")
+    templater = runtime.Runtime({}, "", {}).templater
+    source = "{% set value = 'ok' %}\n{{ value }}\n"
+    keyword_ctx = runtime.Runtime._check_mode_template_context({})
+
+    assert templater.render_string(source, {}) == "ok\n"
+    assert templater.render_string(source, keyword_ctx) == "\nok\n"
+    assert templater.render_string(source, {}, file_newline="\n", file_options=(("trim_blocks", False),)) == "\nok\n"
+    assert templater.render_string(source, {}) == "ok\n"
+
+
 @pytest.mark.skipif(not Version("2.13") <= Version(__version__) < Version("2.19"),
                     reason="legacy native finalizer for template files")
 @pytest.mark.parametrize("delegated", [False, True], ids=["standalone", "delegated"])
@@ -2922,6 +3172,8 @@ def test_magic_variable_mappings_flatten_without_recursion(tmp_path, expression)
           - all_vars.msg | type_debug == 'dict'
           - all_vars.msg.hostvars is defined
           - all_vars.msg['__ansiroll_label'] == 'user-provided'
+          - "'omit' not in all_vars.msg"
+          - "'omit' not in all_vars.msg.hostvars.localhost"
           - "'__ansiroll_controller_config' not in all_vars.msg"
           - "%s"
           - all_vars.msg.nested.leaf == 'sample'
@@ -5521,6 +5773,364 @@ runpy.run_path(sys.argv[1], run_name='__main__')
     assert _summary(proc.stdout) == _ansible(playbook, tmp_path)
 
 
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [
+    pytest.param(False, marks=pytest.mark.skipif(MODERN_TEMPLATING, reason="modern Core always uses native Jinja")),
+    True,
+], ids=["legacy-text", "native"])
+def test_debug_omits_rendered_arguments(tmp_path, monkeypatch, use_strategy, native):
+    if not MODERN_TEMPLATING:
+        monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+        monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: "{{ omit }}"}
+      register: bare
+    - debug: {msg: "{{ missing | default(omit) }}"}
+    - debug: {msg: fallback, var: "{{ omit }}"}
+    - debug:
+        msg:
+          drop: "{{ omit }}"
+          keep: [first, "{{ omit }}", {drop: "{{ omit }}", keep: last}]
+      register: nested
+    - debug:
+        msg: >-
+          {{ bare.msg }} / {{ nested.msg.keys() | list | join(',') }} /
+          {{ nested.msg.keep | length }} / {{ nested.msg.keep[-1].keys() | list | join(',') }}
+    - debug: {msg: "__omit_place_holder__ansiroll"}
+""", use_strategy=use_strategy)
+
+    item_count = 2 if MODERN_TEMPLATING else 3
+    assert messages == [
+        "Hello world!", "Hello world!", "fallback",
+        f"Hello world! / keep / {item_count} / keep", "__omit_place_holder__ansiroll",
+    ]
+    assert recap == ("6", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+@pytest.mark.parametrize("native", [False, True], ids=["text", "native"])
+def test_debug_legacy_omit_preserves_rendered_padding(tmp_path, monkeypatch, use_strategy, native):
+    monkeypatch.setenv("ANSIBLE_JINJA2_NATIVE", str(native))
+    monkeypatch.setattr(C, "DEFAULT_JINJA2_NATIVE", native)
+    path = _write(tmp_path, r"""
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: '{{ omit }} '}
+      register: padded
+    - debug: {msg: "{% if true %}{{ omit }}{% endif -%}\n"}
+      register: block_padded
+    - debug: {msg: '{{ note }}'}
+      vars:
+        note: '{{ omit }} '
+      register: scalar_msg
+    - debug: {var: note}
+      vars:
+        note: '{{ omit }} '
+      register: scalar_var
+    - debug: {msg: '{{ options.note }}'}
+      vars:
+        options: {note: '{{ omit }} '}
+      register: alias_padded
+    - debug: {var: options.note}
+      vars:
+        options: {note: '{{ omit }} '}
+      register: var_padded
+    - debug: {msg: '{{ options }}'}
+      vars:
+        options: {note: '{{ omit }} ', bare: '{{ omit }}'}
+      register: mapping_padded
+    - debug:
+        msg:
+          leading: ' {{ omit }}'
+          trailing: '{{ omit }} '
+          newline: "{{ omit }}\n"
+          trimmed_newline: "{{ omit -}}\n"
+          tab: "{{ omit }}\t"
+          trimmed: ' {{- omit -}} '
+          bare: '{{ omit }}'
+      register: saved
+    - assert:
+        that:
+          - padded.msg == (omit ~ ' ')
+          - block_padded.msg == (omit ~ '\n')
+          - scalar_msg.msg == (omit ~ ' ')
+          - scalar_var.note == (omit ~ ' ')
+          - alias_padded.msg == (omit ~ ' ')
+          - var_padded['options.note'] == (omit ~ ' ')
+          - mapping_padded.msg.note == (omit ~ ' ')
+          - mapping_padded.msg.bare is undefined
+          - saved.msg.leading == (' ' ~ omit)
+          - saved.msg.trailing == (omit ~ ' ')
+          - saved.msg.newline == (omit ~ '\n')
+          - saved.msg.trimmed_newline == (omit ~ '\n')
+          - saved.msg.tab == (omit ~ '\t')
+          - saved.msg.trimmed is undefined
+          - saved.msg.bare is undefined
+""")
+    _, expected = _ansible(path, tmp_path)
+    if use_strategy:
+        _, actual = _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll")
+    else:
+        _, actual = _ansiroll(path, tmp_path)
+    assert actual == expected == ("9", "0", "0", "0", "0", "0", "0")
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core uses a string omit token")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_legacy_omit_survives_concatenation_and_later_plays(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: "{{ omit ~ '' }}"
+        verbosity: "{{ omit ~ '' }}"
+    - set_fact: {saved: "x{{ omit }}"}
+    - debug: {msg: "{{ saved[1:] }}"}
+      when: saved == ('x' ~ omit)
+    - set_fact: {omit: ready}
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: ready}
+    - debug: {msg: "{{ omit }}"}
+""", use_strategy=use_strategy)
+    assert messages == ["Hello world!", "Hello world!", "ready", "Hello world!"]
+
+
+@pytest.mark.skipif(MODERN_TEMPLATING, reason="legacy Core generates an omit token per run")
+def test_legacy_omit_is_not_specialized_when_tree_shaking(tmp_path):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  vars:
+    frozen_alias: "{{ omit }}"
+  tasks:
+    - debug: {msg: direct}
+      when: omit != 'ordinary'
+    - debug: {msg: indirect}
+      when: alias != 'ordinary'
+    - debug: {msg: frozen}
+      when: frozen_alias != 'ordinary'
+""")
+    extra_vars = {"omit": "ordinary", "alias": "{{ omit }}"}
+    linear = subprocess.run(
+        ansible_playbook_command() + ["-i", "localhost,", "-c", "local",
+                                     "-e", json.dumps(extra_vars), str(playbook)],
+        cwd=tmp_path, env=_env(), capture_output=True, text=True, timeout=120,
+    )
+    assert linear.returncode == 0, linear.stdout + linear.stderr
+    expected = _summary(linear.stdout, linear.stderr)
+    assert expected[0] == ["direct", "indirect", "frozen"]
+
+    source, _ = compile_playbook(str(playbook), extra_vars=extra_vars, tree_shake=True,
+                                 freeze_playbook_vars=True)
+    script = tmp_path / "compiled.py"
+    script.write_text(source)
+    environment = {**_env(), "ANSIROLL_EXTRA_VARS": '{"omit": "runtime"}'}
+    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=environment,
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    assert _summary(compiled.stdout, compiled.stderr) == expected
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core removes omit from rendered text")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_omit_preserves_literal_padding(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg:
+          keep: "{{ omit }} "
+          drop: "{{ omit -}} "
+      register: result
+    - debug: {msg: "{{ result.msg | to_json }}"}
+    - debug:
+        msg: |
+          status: {{ 42 }}
+      register: status
+    - debug: {msg: "status length={{ status.msg | length }}"}
+""", use_strategy=use_strategy)
+    assert json.loads(messages[0]) == {"keep": " "}
+    assert messages[1:] == ["status: 42\n", "status length=11"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_reads_fact_keys_saved_as_omit(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        mapping: "{{ {omit: 'kept', '__omit_place_holder__ansiroll': 'literal'} }}"
+    - debug:
+        msg: "{{ mapping[omit] }}/{{ mapping['__omit_place_holder__ansiroll'] }}"
+""", use_strategy=use_strategy)
+    assert messages == ["kept/literal"]
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+def test_delegated_template_reads_fact_keys_saved_as_omit(tmp_path):
+    path = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - set_fact:
+        mapping: "{{ {'__omit_place_holder__ansiroll': 'literal', omit: 'kept'} }}"
+    - template:
+        src: sample.j2
+        dest: "{{ playbook_dir }}/rendered.txt"
+      delegate_to: localhost
+""", {"sample.j2": "{{ mapping[omit] }}/{{ mapping['__omit_place_holder__ansiroll'] }}"})
+    output = tmp_path / "rendered.txt"
+    native = _ansible(path, tmp_path)
+    assert output.read_text() == "kept/literal"
+    output.unlink()
+    assert _ansible(path, tmp_path, strategy="ansiroll.core.ansiroll") == native
+    assert output.read_text() == "kept/literal"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+@pytest.mark.parametrize("mode", ["pretty", "framed", "strategy"])
+def test_debug_displays_modern_omit_keys_without_changing_register(tmp_path, mode):
+    from ansiroll.runtime import RESULT_MARKER
+
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: '{{ {omit: "kept", true: "yes", none: "missing"} }}'
+      register: saved
+    - debug:
+        var: saved.msg[omit]
+      register: access
+    - set_fact:
+        extracted: '{{ saved.msg[omit] }}'
+        present: '{{ omit in saved.msg }}'
+        method: '{{ saved.msg.get(omit, "missing") }}'
+    - assert:
+        that:
+          - access['saved.msg[omit]'] == 'kept'
+          - saved.msg[omit] == 'kept'
+          - extracted == 'kept'
+          - present is true
+          - method == 'kept'
+    - debug:
+        msg: '{{ {true: "yes", none: "missing"} }}'
+    - debug: {var: omit}
+      register: saved_omit
+    - assert:
+        that:
+          - saved_omit.omit is string
+          - saved_omit.omit == '<<Omit>>'
+          - saved_omit.omit | length == 8
+    - set_fact:
+        copied_debug_msg: '{{ saved.msg }}'
+    - assert:
+        that: copied_debug_msg[omit] == 'kept'
+""")
+    if mode == "strategy":
+        compiled = _ansible(playbook, tmp_path, strategy="ansiroll.core.ansiroll", raw=True)
+        assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+        assert _summary(compiled.stdout, compiled.stderr)[1][0] == "9"
+        return
+
+    script = tmp_path / "compiled.py"
+    script.write_text(compile_playbook(str(playbook))[0])
+    env = {**_env(), "ANSIROLL_RAW": "1" if mode == "framed" else "0"}
+    compiled = subprocess.run([sys.executable, str(script)], cwd=tmp_path, env=env,
+                              capture_output=True, text=True, timeout=120)
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    if mode == "framed":
+        results = [json.loads(line[len(RESULT_MARKER) + 1:])["result"]
+                   for line in compiled.stdout.splitlines() if line.startswith(RESULT_MARKER)]
+        assert results[0]["msg"] == {"<<Omit>>": "kept", "true": "yes", "null": "missing"}
+        assert results[1]["saved.msg[omit]"] == "kept"
+        assert results[4]["msg"] == {"true": "yes", "null": "missing"}
+        assert results[5]["omit"] == "<<Omit>>"
+        assert results[7]["ansible_facts"]["copied_debug_msg"]["<<Omit>>"] == "kept"
+    else:
+        assert '"<<Omit>>": "kept"' in compiled.stdout
+        assert '"true": "yes"' in compiled.stdout
+        assert '"null": "missing"' in compiled.stdout
+        assert '"saved.msg[omit]": "kept"' in compiled.stdout
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+def test_debug_registered_omit_key_crosses_controller_and_agent_plays(tmp_path):
+    playbook = _write(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  strategy: ansiroll.core.ansiroll
+  tasks:
+    - debug:
+        msg: '{{ {omit: "typed", "<<Omit>>": "literal"} }}'
+      register: saved
+- hosts: localhost
+  gather_facts: false
+  strategy: linear
+  tasks:
+    - assert:
+        that:
+          - omit in saved.msg
+          - saved.msg[omit] == 'typed'
+          - saved.msg['<<Omit>>'] == 'literal'
+- hosts: localhost
+  gather_facts: false
+  strategy: ansiroll.core.ansiroll
+  tasks:
+    - assert:
+        that:
+          - omit in saved.msg
+          - saved.msg[omit] == 'typed'
+          - saved.msg['<<Omit>>'] == 'literal'
+""")
+    result = _ansible(playbook, tmp_path, raw=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _summary(result.stdout, result.stderr)[1][0] == "3"
+
+
+@pytest.mark.skipif(not MODERN_TEMPLATING, reason="modern Core uses a typed omit sentinel")
+@pytest.mark.parametrize("use_strategy", [False, True], ids=["standalone", "strategy"])
+def test_debug_var_omits_nested_registered_values(tmp_path, use_strategy):
+    messages, _ = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        var: '[omit, {"drop": omit, "keep": [omit, "nested"]}, "last"]'
+      register: saved
+    - debug:
+        msg: '{{ saved.values() | select("sequence") | reject("string") | first | to_json }}'
+""", use_strategy=use_strategy)
+    assert json.loads(messages[-1]) == [{"keep": ["nested"]}, "last"]
+
+
+def test_debug_verbosity_skip_register_preserves_success_status(tmp_path):
+    messages, recap = _assert_parity(tmp_path, """
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug: {msg: hidden at verbosity zero, verbosity: 1}
+      register: saved
+      loop: [fixture]
+    - debug: {msg: registered skip}
+      when: saved.results[0].skipped and not saved.results[0].failed
+""")
+    assert messages == ["registered skip"]
+    assert recap[4] == "1"
+
+
 def test_debug_nested_undefined_survives_generated_result_reporting(tmp_path):
     from ansible.release import __version__
     from packaging.version import Version
@@ -6195,3 +6805,72 @@ def test_vars_files_names_ignore_set_fact_and_register_from_earlier_plays(tmp_pa
     - debug: msg="{{ pick }} {{ tier }}"
 """, {"vars/sf.yml": "pick: from_set_fact\n", "vars/pv.yml": "pick: from_play\n", "vars/hi.yml": "pick: from_reg\n"})
     assert msgs == ["none", "from_play sf"]
+
+
+def test_inline_template_backslashes_follow_ansible(tmp_path):
+    messages, recap = _assert_parity(tmp_path, r'''
+- hosts: localhost
+  gather_facts: false
+  vars:
+    tab_value: "before\tafter"
+    marker: rendered
+  tasks:
+    - debug:
+        msg: '{{ "before\tafter" }}'
+    - debug:
+        msg: '{{ "before\\tafter" }}'
+    - debug:
+        msg: "{{ 'before\tafter' }}"
+    - debug:
+        msg: '{{ tab_value }}'
+    - debug:
+        msg: 'outside\t{{ "inside\t" }}{% set value = "block\tvalue" %}{{ value }}'
+    - debug:
+        msg: '{{ "demo_suffix" | regex_replace("^(.*)_suffix$", "\1") }}'
+    - debug:
+        var: '"C:\temp" | regex_replace("\w:(.*)", "\1")'
+      register: shown
+    - debug:
+        msg: '{{ shown.values() | select("string") | list | to_json }}'
+    - debug:
+        msg: condition matched
+      when: '"before\tafter" == tab_value'
+    - debug:
+        msg: '{{ "before\"after" }}'
+      ignore_errors: true
+    - debug:
+        msg: '{{ item }}'
+      loop:
+        - '{{ "{{ marker }} C:\xyz" }}'
+''')
+    expected = [r"before\tafter", r"before\\tafter", "before\tafter", "before\tafter",
+                "outside\\tinside\\tblock\tvalue", "demo",
+                r'["\u0001"]' if MODERN_TEMPLATING else r'["\\temp"]', "condition matched"]
+    if MODERN_TEMPLATING:
+        expected.append(r'before\"after')
+    expected.append(r"{{ marker }} C:\xyz" if MODERN_TEMPLATING else r"rendered C:\xyz")
+    assert messages == expected
+    assert recap == ("11", "0", "0", "0", "0", "0", "0" if MODERN_TEMPLATING else "1")
+
+
+@pytest.mark.parametrize("prefix", ["", "prefix="], ids=["expression", "mixed"])
+def test_template_file_backslashes_follow_jinja(tmp_path, prefix):
+    source = prefix + r'{{ "before\tafter" }}'
+    playbook = _write(tmp_path, '''
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: 'SOURCE'
+    - template:
+        src: input.j2
+        dest: '{{ playbook_dir }}/output'
+    - debug:
+        msg: 'SOURCE'
+'''.replace("SOURCE", source), {"input.j2": source})
+    output = tmp_path / "output"
+    expected = _ansible(playbook, tmp_path)
+    assert output.read_bytes() == (prefix + "before\tafter").encode()
+    output.unlink()
+    assert _ansiroll(playbook, tmp_path) == expected
+    assert output.read_bytes() == (prefix + "before\tafter").encode()

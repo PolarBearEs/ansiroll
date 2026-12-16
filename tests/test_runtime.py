@@ -84,6 +84,81 @@ def test_omitted_become_does_not_render_comment_only_data(monkeypatch, source):
         rt._execution_flag(task, "become_override", rt.ctx(), False)
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_legacy_padded_inline_resolves_collection_members_once(monkeypatch, native):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    runtime = Runtime({}, "", {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": native}})
+    calls = []
+
+    def probe():
+        calls.append(1)
+        return "first" if len(calls) == 1 else "second"
+
+    runtime.templater.env.globals["probe"] = probe
+    result = runtime.templater.render_string(" {{ data }} ", runtime.ctx({"data": {"member": "{{ probe() }}"}}))
+    assert calls == [1]
+    assert "first" in str(result)
+
+
+def test_legacy_selector_distinguishes_direct_null_from_evaluated_null(monkeypatch):
+    from ansiroll.runtime import _selector_alias_value
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.16.20")
+    variables = {"nullable": None, "__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    assert _selector_alias_value("{{ nullable }}\n", variables, {}) is None
+    assert _selector_alias_value("{{ none }}\n", variables, {}) == "\n"
+
+@pytest.mark.parametrize("version", ["2.13.13", "2.16.20", "2.18.20"])
+@pytest.mark.parametrize("source", [
+    "prefix {{ missing }}{{ probe() }}",
+    "{% set fragment %}{{ missing }}{{ probe() }}{% endset %}{{ fragment }}",
+    "{% macro fragment() %}{{ [missing] }}{{ probe() }}{% endmacro %}{{ fragment() }}",
+], ids=["output", "capture", "macro"])
+def test_legacy_inline_validation_stops_before_later_segments(monkeypatch, version, source):
+    from jinja2 import UndefinedError
+
+    from ansiroll.runtime import _fail_on_undef
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    runtime = Runtime({}, "", {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}})
+    calls = []
+
+    def probe():
+        calls.append(True)
+        raise ValueError("later segment")
+
+    runtime.templater.env.globals["probe"] = probe
+    with pytest.raises(UndefinedError, match="missing"):
+        _fail_on_undef(runtime.templater.render_string(source, runtime.ctx()))
+    assert not calls
+
+
+
+@pytest.mark.parametrize(("version", "expected"), [
+    ("2.10.17", "True\n"),
+    ("2.12.10", "True\n"),
+    ("2.13.13", True),
+    ("2.16.20", True),
+    ("2.18.20", True),
+])
+def test_legacy_inline_and_selector_convert_boolean_text_at_the_same_stage(monkeypatch, version, expected):
+    from ansiroll.runtime import _selector_alias_value
+
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", version)
+    ctx = {"__ansiroll_controller_config": {"DEFAULT_JINJA2_NATIVE": False}}
+    source = "{{ 'True' }}\n"
+    assert _selector_alias_value(source, ctx, ()) == expected
+    templater = Runtime({}, "", {}).templater
+    assert templater.render_string(source, ctx) == expected
+    assert templater.render_string("{{ flag | lower == 'true' }}", dict(ctx, flag=source)) is (expected is True)
+    assert templater.render_string("{{ flag }}\n", dict(ctx, flag="{{ 'True' | string }}")) == "True\n"
+
+    block = "{% if true %}{{ 'True' }}{% endif -%}\n"
+    assert templater.render_string("{{ flag | lower == 'true' }}", dict(ctx, flag=block)) is (expected is True)
+    protected = "{% if true %}{{ 'True' | string }}{% endif %}"
+    assert templater.render_string("{{ flag }}\n", dict(ctx, flag=protected)) == "True\n"
+
+
 @pytest.mark.parametrize("keyword", ["{{ omit }}", None])
 def test_become_rejects_inventory_value_rendered_to_null(monkeypatch, keyword):
     from ansiroll import runtime
@@ -651,7 +726,10 @@ def test_legacy_vars_copy_iteration_and_direct_reads_share_mutations(monkeypatch
                 "{% set entry = (copied.items() | selectattr('0', 'equalto', 'payload') | first)[1] %}"
                 "{% set changed = entry.update(added=2) %}{% set appended = entry.nested.append(3) %}"
                 "{{ [copied.payload.added, payload.nested, entry] | " + filter_name + " }}")
-    assert json.loads(runtime.template(template, runtime._task_ctx(task, {}))) == [
+    result = runtime.template(template, runtime._task_ctx(task, {}))
+    if filter_name == "to_json":
+        result = json.loads(result)
+    assert result == [
         2, [1, 3], {"added": 2, "child": literal, "nested": [1, 3]},
     ]
 
@@ -1299,7 +1377,7 @@ class FilterModule:
         "dict": "{{ {'values': hostvars.h.values()} | dump_hostvars }}",
         "hostvars_copy": ("{% set snapshot = hostvars.h.copy() %}"
                           "{% set unused = snapshot.update({'values': hostvars.h.values()}) %}"
-                          "{{ snapshot | dump_hostvars }}"),
+                          "{{ snapshot | dump_hostvars | string }}"),
     }
     result = json.loads(runtime.template(templates[container], ctx))
     values = result if container == "list" else result["values"]
@@ -1307,7 +1385,8 @@ class FilterModule:
     assert "value/tail" in values
 
 
-def test_custom_jinja_tests_receive_hostvars_lists_without_loading_other_bindings():
+def test_custom_jinja_tests_receive_hostvars_lists_without_loading_other_bindings(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     hostvars = {"h": {"original": 17}, "other": {"value": 23}}
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": hostvars})
     runtime.templater.register_plugins([{"kind": "test", "name": "python_list", "source": """
@@ -1328,10 +1407,11 @@ class TestModule:
     expression = ("{% set snapshot = hostvars.h.copy() %}"
                   "{% set unused = snapshot.update({'nested': hostvars.other.values()}) %}"
                   "{{ snapshot is nested_list }}")
-    assert runtime.template(expression, ctx) == "True"
+    assert runtime.template(expression, ctx) is True
 
 
-def test_custom_filter_leaves_unread_hostvars_entries_lazy():
+def test_custom_filter_leaves_unread_hostvars_entries_lazy(monkeypatch):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": {"h": {"original": 17}}})
     runtime.templater.register_plugins([{"kind": "filter", "name": "original", "source": """
 class FilterModule:
@@ -1343,7 +1423,7 @@ class FilterModule:
     template = ("{% set snapshot = hostvars.h.copy() %}"
                 "{% set unused = snapshot.update({'nested': hostvars.h.values()}) %}"
                 "{{ snapshot | original_hostvar }}")
-    assert runtime.template(template, runtime._task_ctx(task, {})) == "17"
+    assert runtime.template(template, runtime._task_ctx(task, {})) == 17
 
 
 @pytest.mark.parametrize("method", ["values", "items"])
@@ -1400,7 +1480,8 @@ class FilterModule:
     ("{% if false %}{% block selected %}{{ hostvars.h.values()[0] }}{% endblock %}{% endif %}"
      "{{ self.selected | invoke_callback }}"),
 ], ids=["macro", "recursive_loop", "block"])
-def test_custom_filter_jinja_callback_keeps_hostvars_entries_lazy(template):
+def test_custom_filter_jinja_callback_keeps_hostvars_entries_lazy(monkeypatch, template):
+    monkeypatch.setattr("ansiroll.runtime._ANSIROLL_CORE_VERSION", "2.21.1")
     runtime = Runtime({}, "", {"inventory_hostname": "h", "hostvars": {"h": {"original": 17}}})
     runtime.templater.register_plugins([{"kind": "filter", "name": "invoke", "source": """
 class FilterModule:
@@ -1411,7 +1492,7 @@ class FilterModule:
     task = _task("1", "Invoke a Jinja callback from a filter", "debug", loop=["sample"],
                  vars={"unused": "{{ lookup('unused') }}/tail"})
     result = runtime.template(template, runtime._task_ctx(task, {"item": "sample"}))
-    assert result == "17"
+    assert result == 17
 
 
 def test_custom_filter_lookahead_keeps_filtered_loop_predicates_lazy():
@@ -1519,12 +1600,17 @@ def test_lazy_hostvars_entries_support_list_operations(expression, expected):
     ("nested", [["h"], [17], ["17/tail"], [_OMIT]]),
 ])
 def test_loop_lookups_consume_lazy_hostvars_values(plugin, expected):
+    from ansiroll.runtime import _core_at_least
+
     runtime = Runtime({}, "", {"inventory_hostname": "h"})
     runtime.templater._lookup_loaded["source"] = lambda terms, variables: [17]
     task = _task("1", "Pass hostvar values to a lookup", "debug", vars={
         "alias": "{{ lookup('source') }}", "mixed": "{{ lookup('source') }}/tail",
     })
     expression = "{{ query('" + plugin + "', hostvars[inventory_hostname].values()) }}"
+    if _core_at_least(2, 19):
+        # Omit is a template global and does not appear in modern hostvars.
+        expected = expected[:-1]
     assert runtime.template(expression, runtime._task_ctx(task, {})) == expected
 
 
@@ -1538,6 +1624,19 @@ def test_lazy_hostvars_entries_keep_mutations_on_the_list():
                   "{% set unused = values.append('extra') %}"
                   "{{ values[-1] }}/{{ current.values()[-1] == 'extra' }}")
     assert runtime.template(expression, ctx) == "extra/False"
+
+
+def test_legacy_native_debug_alias_is_not_exported_to_hostvars(monkeypatch):
+    from ansiroll import runtime
+
+    monkeypatch.setattr(runtime, "_ANSIROLL_CORE_VERSION", "2.18.20")
+    frames = []
+    rt = Runtime({}, "", {"inventory_hostname": "h", "label": "inventory"}, on_result=frames.append)
+    task = _task("1", "Show label", "debug", args={"msg": "{{ label }}/{{ hostvars.h.label }}"},
+                 loop=["first", "second"], vars={"label": "{{ item }}"})
+    rt.run_play({"tasks": [task], "controller_config": {"DEFAULT_JINJA2_NATIVE": True}, "gather_facts": False})
+    assert [frame["result"]["msg"] for frame in frames if frame["is_item"]] == [
+        "first/inventory", "second/inventory"]
 
 
 def test_hostvars_item_membership_surfaces_matching_entry_render_failure():
@@ -1592,7 +1691,7 @@ def test_json_preserves_independently_mutated_list_views(filter_name):
     expression = ("{% set a = data['values'] %}{% set b = data['values'] %}"
                   "{% set unused = a.append(2) %}{{ [a, b] | " + filter_name + " }}")
     result = runtime.template(expression, {"data": {"values": [1]}})
-    assert json.loads(result) == [[1, 2], [1]]
+    assert (json.loads(result) if isinstance(result, str) else result) == [[1, 2], [1]]
 
 
 def test_template_writes_nested_hostvars_entries(monkeypatch):
@@ -3458,6 +3557,21 @@ def test_literal_false_when_short_circuits_undefined_loop_once():
     assert frames[0]["status"] == "skipped"
     assert frames[0]["is_item"] is False
     assert rt.vars["result"]["skipped"] is True
+
+
+
+@pytest.mark.parametrize("source", ["{{ 1 / 0 }}", "{{ 1 / 0 }} ", " {{ 1 / 0 }}"])
+def test_inline_expression_error_identifies_task_argument(source):
+    from ansiroll.runtime import _core_at_least
+
+    task = _task("1", "bad payload", "debug", args={"msg": source})
+    _rt, frames = run([task])
+    assert frames[0]["status"] == "failed"
+    message = frames[0]["result"]["msg"]
+    assert "division by zero" in message
+    assert "ZeroDivisionError" not in message
+    if _core_at_least(2, 19):
+        assert "msg" in message
 
 
 def test_literal_false_when_does_not_hide_loop_evaluation_error():
