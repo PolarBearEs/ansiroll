@@ -54,14 +54,12 @@ _ROLE_PATH_RE = re.compile(r"{{\s*role_path\s*}}")
 _ROLE_DIRECTORY_SEARCH_FLAG = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
 _STANDALONE_INVENTORY_SELECTORS = frozenset(("inventory_hostname", "inventory_hostname_short", "group_names"))
 _USES_PLAYBOOK_DIR_RE = re.compile(r"({{|{%)((?!}}|%}).)*(?<![.\w])playbook_dir\b", re.S)
-_ENV_LOOKUP_RE = re.compile(
-    r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?env["']\s*,\s*["']"""
-    r"""([A-Za-z_][A-Za-z0-9_]*)["']"""
+_CONTROLLER_LOOKUP_RE = (
+    r"""\b(?:lookup|query|q)\s*\(\s*["'](?:ansible\.(?:builtin|legacy)\.)?%s["']"""
+    r"""((?:\s*,\s*["']%s["'])+)"""
 )
-_CONFIG_LOOKUP_RE = re.compile(
-    r"""lookup\s*\(\s*["'](?:ansible\.builtin\.)?config["']\s*,\s*["']"""
-    r"""([A-Z][A-Z0-9_]*)["']"""
-)
+_ENV_LOOKUP_RE = re.compile(_CONTROLLER_LOOKUP_RE % ("env", r"[A-Za-z_]\w*"))
+_CONFIG_LOOKUP_RE = re.compile(_CONTROLLER_LOOKUP_RE % ("config", r"[A-Z][A-Z0-9_]*"))
 
 
 def _vault_secrets(vault_password_file=None):
@@ -493,7 +491,7 @@ def _capture_setup_files(play, terms_by_alias):
 def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
                                  selector=False, allow_controller=False, computed=None, paths=None,
                                  unknown_lookup=None, retain_mutable=False, lookups=None, alternate_values=None,
-                                 vars_lookup_allowed=None):
+                                 vars_lookup_allowed=None, dynamic_vars=False):
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
@@ -533,7 +531,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
             method = call.node
             if not allow_controller and not (
                 isinstance(method, nodes.Getattr) and method.attr in scalar_methods
-                or selector and _is_literal_vars_lookup(call)
+                or selector and _is_literal_vars_lookup(call, dynamic=dynamic_vars)
                 and (vars_lookup_allowed is None or vars_lookup_allowed(call.args[0].value))
             ):
                 return None
@@ -1197,7 +1195,8 @@ def _controller_lookup_names(value, pattern, *, trusted_only=False):
     while pending:
         item = pending.pop()
         if isinstance(item, str) and (not trusted_only or is_trusted_as_template(item)):
-            names.update(pattern.findall(item))
+            found = {name for terms in pattern.findall(item) for name in re.findall(r"\w+", terms)}
+            names.update(found - _dead_branch_lookup_terms(item) if found else ())
         elif isinstance(item, (dict, list, tuple)) and id(item) not in seen:
             seen.add(id(item))
             if isinstance(item, dict):
@@ -1206,6 +1205,23 @@ def _controller_lookup_names(value, pattern, *, trusted_only=False):
             else:
                 pending.extend(item)
     return names
+
+
+def _dead_branch_lookup_terms(source):
+    """Lookup terms used only in inline branches that a constant condition rules out."""
+    from jinja2 import Environment, TemplateSyntaxError, nodes
+
+    try:
+        parsed = Environment().parse(source)
+    except TemplateSyntaxError:
+        return set()
+    dead = {id(call) for node in parsed.find_all(nodes.CondExpr) if isinstance(node.test, nodes.Const)
+            for branch in [node.expr2 if node.test.value else node.expr1] if branch is not None
+            for call in (branch, *branch.find_all(nodes.Call))}
+    terms = {True: set(), False: set()}
+    for call in parsed.find_all(nodes.Call) if dead else ():
+        terms[id(call) in dead].update(arg.value for arg in call.args if isinstance(arg, nodes.Const))
+    return terms[True] - terms[False]
 
 
 def _controller_config_values(names):
@@ -1330,6 +1346,12 @@ def _resolved_play_vars(play, all_vars, basedir, unresolved=None, ordered=None, 
                                 controller_inputs["controller_only"] = True
                             if required_plugins:
                                 controller_inputs["jinja_plugins"] = required_plugins
+                            if portable is None and not _vars_file_has_dynamic_directory(filename):
+                                # Runtime can resolve computed vars lookup terms once their inputs are known.
+                                replayable = _gather_timeout_dependencies(
+                                    filename, inputs, _GATHER_STRING_METHODS, selector=True, dynamic_vars=True)
+                                if replayable is not None:
+                                    defer_for_order |= bool(dependencies[1] - extra_replacements - selector_magic.keys())
                     if unresolved and dependencies is not None:
                         earlier = _deferred_vars_files(
                             play, basedir, unresolved[scanned:], inventory_models=inventory_models, offset=scanned)
@@ -2940,8 +2962,6 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                 include._parent = task._parent
                 include.args = dict(args, apply=dict(args["apply"]))
                 parent = include.build_parent_block()
-                if render_apply and parent.vars:
-                    parent._ansiroll_apply_filename_vars = _compile_apply_filename_vars(task, parent.vars, includes)
             roots = [os.path.realpath(basedir)]
             if role is not None:
                 roots.append(os.path.realpath(role._role_path))
@@ -2956,8 +2976,12 @@ def _expand_include_tasks(task, raw_fname, fname, path, actions, basedir, only_t
                     loader=task._loader)
         except Exception:
             return None
-        includes.record_writes(blocks)
         nested_includes = _register_included(blocks)
+        if parent is not task and render_apply and parent.vars:
+            # Compiling must not run controller lookups for an include that may be skipped.
+            parent._ansiroll_apply_filename_vars = (
+                _compile_apply_filename_vars(task, parent.vars, includes, portable=True) if nested_includes else {})
+        includes.record_writes(blocks)
         if raw_fname != fname and all(
             ((nested.args or {}).get("_raw_params") or (nested.args or {}).get("file")) == raw_fname
             and _include_scope_key(nested) == scope

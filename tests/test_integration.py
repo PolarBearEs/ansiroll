@@ -420,7 +420,12 @@ def test_standalone_inventory_include_preserves_parent_and_vars_file_selection(t
     ("group_names[0] | regex_replace('^stage-', '')", "prod"),
     ("group_names[0] | profile_filter", "custom"),
 ])
-def test_standalone_inventory_vars_file_is_available_before_setup(tmp_path, expression, selected):
+def test_standalone_inventory_vars_file_is_available_before_setup(tmp_path, monkeypatch, expression, selected):
+    from ansible.plugins.loader import filter_loader
+
+    # Compiling registers this playbook's filters in the process-wide loader.
+    monkeypatch.setattr(filter_loader, "_extra_dirs", list(filter_loader._extra_dirs))
+    monkeypatch.setattr(filter_loader, "_paths", filter_loader._paths)
     plugin_dir = tmp_path / "filter_plugins"
     plugin_dir.mkdir()
     (plugin_dir / "profile.py").write_text("""class FilterModule:
@@ -671,6 +676,25 @@ def test_discarded_static_vars_file_lookup_is_omitted(tmp_path, monkeypatch):
     assert plan["vars"]["value"] == "last"
     assert "ordered_vars_files" not in plan
     assert "ANSIROLL_TEST_SHADOWED_ENV" not in plan.get("controller_env", {})
+
+
+@pytest.mark.parametrize("function", ["lookup", "query", "q"])
+def test_every_literal_controller_lookup_term_is_captured(tmp_path, monkeypatch, function):
+    for name in ("ONE", "TWO", "OTHER"):
+        monkeypatch.setenv("ANSIROLL_TEST_" + name, name.lower())
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: >-
+          {{ FUNCTION('env', 'ANSIROLL_TEST_ONE', "ANSIROLL_TEST_TWO", default='ANSIROLL_TEST_OTHER') }}
+          {{ FUNCTION('env', 'ANSIROLL_TEST_OTHER') if false else 'unused' }}
+          {{ FUNCTION('ansible.builtin.config', 'DEFAULT_FORKS', 'DEFAULT_ROLES_PATH') }}
+""".replace("FUNCTION", function))
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    assert plan["controller_env"] == {"ANSIROLL_TEST_ONE": "one", "ANSIROLL_TEST_TWO": "two"}
+    assert {"DEFAULT_FORKS", "DEFAULT_ROLES_PATH"} <= plan["controller_config"].keys()
 
 
 # ---- module embedding (cross-version core mechanism) --------------------
@@ -4180,6 +4204,33 @@ def test_ordinary_vars_replay_defers_a_first_selector_with_literal_vars_lookup(t
     runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"profile": "launch"})
     runtime.run_play(plan)
     assert not runtime.failed
+
+
+@pytest.mark.parametrize("selector", ["lookup('vars', which)", "q('vars', names[which])[0]", "chosen_profile"])
+@pytest.mark.parametrize(("which", "picked"), [("first", "normal"), ("second", "alternate")])
+def test_ordinary_vars_replay_follows_a_computed_vars_lookup_term(tmp_path, selector, which, picked):
+    playbook = tmp_path / "play.yml"
+    playbook.write_text("""- hosts: localhost
+  gather_facts: false
+  vars:
+    which: first
+    names: {first: first, second: second}
+    first: normal
+    second: alternate
+    chosen_profile: "{{ lookup('vars', which) }}"
+  vars_files:
+    - "profile-{{ SELECTOR }}.yml"
+    - "settings-{{ tier }}.yml"
+  tasks: []
+""".replace("SELECTOR", selector))
+    for name in ("normal", "alternate"):
+        (tmp_path / f"profile-{name}.yml").write_text(f"tier: {name}\n")
+        (tmp_path / f"settings-{name}.yml").write_text(f"picked: {name}\n")
+    plan = _compiled_plays(compile_playbook(str(playbook))[0], tmp_path)[0]
+    runtime = Runtime({}, "", {"inventory_hostname": "localhost"}, extra_vars={"which": which})
+    runtime.run_play(plan)
+    assert not runtime.failed
+    assert runtime.vars["picked"] == picked
 
 
 def test_ordinary_vars_replay_keeps_the_controller_only_compile_selection(tmp_path):
@@ -8524,13 +8575,15 @@ def test_role_apply_check_mode_matches_native_include_scope(tmp_path, monkeypatc
     assert observed == expected
 
 
+@pytest.mark.parametrize("action", ["include_role", "include_tasks"])
 @pytest.mark.parametrize("nested", [False, True])
-def test_compile_skips_role_apply_lookups(tmp_path, monkeypatch, nested):
+def test_compile_skips_include_apply_lookups(tmp_path, monkeypatch, nested, action):
     from ansible.plugins.loader import lookup_loader
     from ansiroll.loader import _core_version
 
     if _core_version() < (2, 19):
-        pytest.skip("requires native role apply rendering")
+        pytest.skip("requires native apply rendering")
+    target = "name: child" if action == "include_role" else "file: roles/child/tasks/main.yml"
     calls = []
     lookup_type = type(lookup_loader.get("env"))
     monkeypatch.setattr(lookup_type, "run", lambda *args, **kwargs: calls.append(True) or ["child.yml"])
@@ -8544,12 +8597,12 @@ def test_compile_skips_role_apply_lookups(tmp_path, monkeypatch, nested):
   vars:
     file_alias: "{{ lookup('env', 'ANSIROLL_ROLE_APPLY_FILENAME') }}"
   tasks:
-    - include_role:
-        name: child
+    - ACTION:
+        TARGET
         apply:
           vars: {source_file: '{{ file_alias }}'}
       when: false
-""")
+""".replace("ACTION", action).replace("TARGET", target))
     compile_playbook(str(play))
     assert not calls
 
