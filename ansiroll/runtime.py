@@ -759,7 +759,7 @@ def _selector_alias_value(source, variables, aliases):
     if _bare_template_expression(source, lex=env.lex) is None:
         return unknown
     try:
-        body = env.parse(source).body
+        body = env.parse(_escape_inline_backslashes(source, env)).body
     except jinja2.TemplateSyntaxError:
         return unknown
     if len(body) != 1 or not isinstance(body[0], jinja2.nodes.Output):
@@ -4740,6 +4740,36 @@ def _bare_template_expression(text, *, lex=None, verify=False, preserve_outer=Fa
     return None
 
 
+def _escape_inline_backslashes(text, env):
+    """Keep backslashes in inline ``{{ }}`` strings literal, like Ansible.
+
+    Jinja still interprets escapes in ``{% %}`` and in template files.
+    """
+    if "\\" not in text or "{{" not in text:
+        return text
+    parts = []
+    in_variable = False
+    try:
+        for _, kind, value in env.lex(text):
+            if kind == "variable_begin":
+                in_variable = True
+            elif kind == "variable_end":
+                in_variable = False
+            elif in_variable and kind == "string":
+                quote = value[0]
+                value = value[1:-1].replace("\\", "\\\\")
+                if not _legacy_templating():
+                    # Legacy Core parses the doubled text again, so an escaped
+                    # quote ends the string there.
+                    value = value.replace(quote, "\\" + quote)
+                value = quote + value + quote
+            parts.append(value)
+    except jinja2.TemplateSyntaxError:
+        # Rendering reports the error when the variable is consumed.
+        return text
+    return "".join(parts)
+
+
 class _AnsirollTemplate(jinja2.Template):
     def new_context(self, vars=None, shared=False, locals=None):
         # Ansible through 2.14 can bind a typed loop index. Jinja's
@@ -5261,6 +5291,9 @@ class _Templater:
             return _lazy_wrap(_mark_unsafe(value, preserve_views=True), self._runtime, ctx)
         return value
 
+    def parse_inline(self, text):
+        return self.env.parse(_escape_inline_backslashes(text, self.env))
+
     def _has_lookup_call(self, text):
         if not _looks_templated(text) or not self._LOOKUP_CALL.search(text):
             return False
@@ -5268,7 +5301,7 @@ class _Templater:
             nodes = jinja2.nodes
             has_lookup = defer_lookup = False
             try:
-                pending = [(self.env.parse(text), False, False)]
+                pending = [(self.parse_inline(text), False, False)]
                 while pending:
                     node, in_lookup, composed = pending.pop()
                     if (isinstance(node, nodes.Call) and isinstance(node.node, nodes.Name)
@@ -5399,6 +5432,8 @@ class _Templater:
         return self._inline_block_environments[key]
 
     def _render_string(self, text, ctx, strict=False, *, file_newline=None, file_options=(), file_header=False):
+        if file_newline is None:
+            text = _escape_inline_backslashes(text, self.env)
         stripped = text.strip()
         keyword_template = ctx.get(_CHECK_MODE_TEMPLATE) if file_newline is None else None
         legacy_debug_omit = self._legacy_debug_omit_token if file_newline is None else None
@@ -6127,7 +6162,7 @@ class Runtime:
             return False
         nodes = jinja2.nodes
         try:
-            parsed = self.templater.env.parse(condition.strip())
+            parsed = self.templater.parse_inline(condition.strip())
         except jinja2.TemplateError:
             return False
         if len(parsed.body) != 1 or not isinstance(parsed.body[0], nodes.Output):
@@ -7193,7 +7228,7 @@ class Runtime:
                 return None
             ancestors = (*ancestors, (origin, remaining))
             try:
-                expression = self.templater.env.parse(source)
+                expression = self.templater.parse_inline(source)
             except jinja2.TemplateSyntaxError:
                 return None
             analysis = _selector_scope(expression, ctx)
@@ -7899,7 +7934,7 @@ class Runtime:
         for i, source in enumerate(loop):
             if type(source) is not str or type(items[i]) is not _UnsafeText:
                 continue
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.parse_inline(source)
             if all(isinstance(node, jinja2.nodes.Output) and
                    all(isinstance(part, (jinja2.nodes.Const, jinja2.nodes.TemplateData))
                        for part in node.nodes)
@@ -8899,7 +8934,11 @@ class Runtime:
                 # `var:` takes an expression (often dotted), evaluated against vars.
                 with self.templater._legacy_debug_args(self._legacy_omit_token if legacy_debug else None):
                     try:
-                        val = self.templater.evaluate(key, ctx)
+                        expression = key
+                        if legacy_debug:
+                            # Legacy Core templates the name as inline text.
+                            expression = _escape_inline_backslashes("{{ %s }}" % key, self.templater.env)[3:-3]
+                        val = self.templater.evaluate(expression, ctx)
                     except VarsFilesError:
                         raise
                     except jinja2.UndefinedError as ex:
@@ -9054,7 +9093,7 @@ class Runtime:
         # Only the text in an authored Jinja literal can be restored as
         # template source. Never infer trust from the rendered value alone.
         try:
-            parsed = self.templater.env.parse(source)
+            parsed = self.templater.parse_inline(source)
         except jinja2.TemplateSyntaxError:
             return value
         nodes = jinja2.nodes

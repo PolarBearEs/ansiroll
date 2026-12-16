@@ -136,7 +136,7 @@ def parse_playbook(path, vault_password_file=None, *, extra_vars=None, on_playbo
     if extra_vars:
         # Ansible can share its cached CLI extra vars across variable managers.
         vm._extra_vars = combine_vars(vm.extra_vars, extra_vars)
-    loader.on_playbook_open = on_playbook_open
+    loader.on_playbook_open = loader.on_playbook_import = on_playbook_open
     pb = Playbook.load(path, variable_manager=vm, loader=loader)
 
     pb_dir = os.path.abspath(getattr(pb, "_basedir", None)
@@ -497,7 +497,8 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
     from ansible import constants as C
     from jinja2 import Environment, TemplateSyntaxError, nodes
 
-    from .runtime import (_is_literal_vars_lookup, _selector_input_paths, _selector_projection_cycle, _selector_scope,
+    from .runtime import (_escape_inline_backslashes, _is_literal_vars_lookup, _selector_input_paths,
+                          _selector_projection_cycle, _selector_scope,
                           _selector_template_sources, _setup_builtin_lookup)
 
     env = Environment()
@@ -522,7 +523,7 @@ def _gather_timeout_dependencies(source, variables, scalar_methods=(), *,
             return None
         ancestors = (*ancestors, (origin, remaining))
         try:
-            expression = env.parse(source)
+            expression = env.parse(_escape_inline_backslashes(source, env))
         except TemplateSyntaxError:
             if retain_mutable:
                 continue
@@ -594,6 +595,7 @@ def _make_rewriting_loader(DataLoader):
         def __init__(self):
             super().__init__()
             self.on_playbook_open = None
+            self.on_playbook_import = None
             self._deferred_import_fields = {}
 
         def _get_file_contents(self, file_name):
@@ -623,12 +625,21 @@ def _make_rewriting_loader(DataLoader):
 
             return self._decrypt_if_vault_data(Origin(path=path).tag(data))
 
-        def load_from_file(self, *args, **kwargs):
+        def load_from_file(self, file_name, *args, **kwargs):
             # Playbooks, task files, and vars files can have the same YAML shape.
             reader = sys._getframe(1).f_code
             playbook = reader is playbook_reader
             role_tasks = reader is role_reader and sys._getframe(1).f_locals.get("subdir") in ("tasks", "handlers")
-            data = super(RewritingDataLoader, self).load_from_file(*args, **kwargs)
+            if playbook and self.on_playbook_open is None and self.on_playbook_import is not None:
+                # The entry playbook was observed when it was opened.
+                path = self.path_dwim(file_name)
+                try:
+                    info = os.stat(path)
+                except OSError:
+                    pass  # The load below reports the error.
+                else:
+                    self.on_playbook_import(path, info)
+            data = super(RewritingDataLoader, self).load_from_file(file_name, *args, **kwargs)
             if not (playbook or role_tasks or reader in task_readers):
                 return data
             return _rewrite_includes(data, playbook=playbook, defer_import_fields=self._defer_import_fields)
@@ -1423,7 +1434,7 @@ def _vars_filename_template_environment():
 
 def _vars_filename_controller_requirements(source, portable, *, paths=None, jinja_plugin_allowed=None):
     from jinja2 import nodes, TemplateSyntaxError
-    from .runtime import _selector_template_sources
+    from .runtime import _escape_inline_backslashes, _selector_template_sources
 
     env = _vars_filename_template_environment()
     values = portable[0] if portable is not None else {}
@@ -1434,7 +1445,7 @@ def _vars_filename_controller_requirements(source, portable, *, paths=None, jinj
     missing_tests = set()
     for candidate in sources:
         try:
-            parsed = env.parse(candidate)
+            parsed = env.parse(_escape_inline_backslashes(candidate, env))
         except TemplateSyntaxError:
             return True, {}
         for kind, node_type, supported, missing in (
@@ -2134,6 +2145,8 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
     """Follow Jinja variable references through known values."""
     from jinja2 import Environment, TemplateSyntaxError, meta, nodes
 
+    from .runtime import _escape_inline_backslashes
+
     env = Environment(optimized=False)
     env.globals.clear()
     env.filters.clear()
@@ -2153,7 +2166,7 @@ def _depends_on_vars(value, variables, matches, *, callable_globals=(), allow_pl
         if not _is_templated(value):
             return False
         try:
-            parsed = env.parse(value)
+            parsed = env.parse(_escape_inline_backslashes(value, env))
         except TemplateSyntaxError:
             return False
         if not allow_plugins and next(parsed.find_all((nodes.Filter, nodes.Test)), None) is not None:

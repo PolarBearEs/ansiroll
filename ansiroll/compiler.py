@@ -449,7 +449,7 @@ def _condition_value(condition, variables, templater):
     try:
         from jinja2 import meta as jinja_meta
         source = str(condition) if trusted else "{{ (%s) }}" % condition
-        parsed = templater.env.parse(source)
+        parsed = templater.parse_inline(source) if trusted else templater.env.parse(source)
         # Jinja's undeclared-variable scan compiles and can fold constant
         # filter operands in this AST. Check for runtime filters first.
         if _uses_nondeterministic_filter(parsed):
@@ -539,8 +539,9 @@ def _runtime_dependent(value, variables, env, _seen=None):
     if not isinstance(value, str) or ("{{" not in value and "{%" not in value):
         return False
     from jinja2 import nodes
+    from .runtime import _escape_inline_backslashes
     try:
-        parsed = env.parse(value)
+        parsed = env.parse(_escape_inline_backslashes(value, env))
     except Exception:
         return False
     def depends(name):

@@ -6805,3 +6805,72 @@ def test_vars_files_names_ignore_set_fact_and_register_from_earlier_plays(tmp_pa
     - debug: msg="{{ pick }} {{ tier }}"
 """, {"vars/sf.yml": "pick: from_set_fact\n", "vars/pv.yml": "pick: from_play\n", "vars/hi.yml": "pick: from_reg\n"})
     assert msgs == ["none", "from_play sf"]
+
+
+def test_inline_template_backslashes_follow_ansible(tmp_path):
+    messages, recap = _assert_parity(tmp_path, r'''
+- hosts: localhost
+  gather_facts: false
+  vars:
+    tab_value: "before\tafter"
+    marker: rendered
+  tasks:
+    - debug:
+        msg: '{{ "before\tafter" }}'
+    - debug:
+        msg: '{{ "before\\tafter" }}'
+    - debug:
+        msg: "{{ 'before\tafter' }}"
+    - debug:
+        msg: '{{ tab_value }}'
+    - debug:
+        msg: 'outside\t{{ "inside\t" }}{% set value = "block\tvalue" %}{{ value }}'
+    - debug:
+        msg: '{{ "demo_suffix" | regex_replace("^(.*)_suffix$", "\1") }}'
+    - debug:
+        var: '"C:\temp" | regex_replace("\w:(.*)", "\1")'
+      register: shown
+    - debug:
+        msg: '{{ shown.values() | select("string") | list | to_json }}'
+    - debug:
+        msg: condition matched
+      when: '"before\tafter" == tab_value'
+    - debug:
+        msg: '{{ "before\"after" }}'
+      ignore_errors: true
+    - debug:
+        msg: '{{ item }}'
+      loop:
+        - '{{ "{{ marker }} C:\xyz" }}'
+''')
+    expected = [r"before\tafter", r"before\\tafter", "before\tafter", "before\tafter",
+                "outside\\tinside\\tblock\tvalue", "demo",
+                r'["\u0001"]' if MODERN_TEMPLATING else r'["\\temp"]', "condition matched"]
+    if MODERN_TEMPLATING:
+        expected.append(r'before\"after')
+    expected.append(r"{{ marker }} C:\xyz" if MODERN_TEMPLATING else r"rendered C:\xyz")
+    assert messages == expected
+    assert recap == ("11", "0", "0", "0", "0", "0", "0" if MODERN_TEMPLATING else "1")
+
+
+@pytest.mark.parametrize("prefix", ["", "prefix="], ids=["expression", "mixed"])
+def test_template_file_backslashes_follow_jinja(tmp_path, prefix):
+    source = prefix + r'{{ "before\tafter" }}'
+    playbook = _write(tmp_path, '''
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - debug:
+        msg: 'SOURCE'
+    - template:
+        src: input.j2
+        dest: '{{ playbook_dir }}/output'
+    - debug:
+        msg: 'SOURCE'
+'''.replace("SOURCE", source), {"input.j2": source})
+    output = tmp_path / "output"
+    expected = _ansible(playbook, tmp_path)
+    assert output.read_bytes() == (prefix + "before\tafter").encode()
+    output.unlink()
+    assert _ansiroll(playbook, tmp_path) == expected
+    assert output.read_bytes() == (prefix + "before\tafter").encode()
